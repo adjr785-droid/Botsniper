@@ -1,235 +1,651 @@
-import os, time, sqlite3, requests, ccxt, threading
+import os, re, time, sqlite3, requests, ccxt, threading
 from flask import Flask
 
-# --- CONFIGURATION ---
+# ---------------- CONFIGURATION (environment) ----------------
 API_KEY = os.getenv("BITGET_API_KEY")
 API_SECRET = os.getenv("BITGET_API_SECRET")
 API_PASSPHRASE = os.getenv("BITGET_API_PASSPHRASE")
 TG_TOKEN = os.getenv("TG_TOKEN")
-TG_CHAT_ID = os.getenv("TG_CHAT_ID")
+TG_CHAT_ID = str(os.getenv("TG_CHAT_ID", "")).strip()
 GROQ_KEY = os.getenv("GROQ_API_KEY")
+DB_PATH = os.getenv("DB_PATH", "sniper.db")                       # point to a Render persistent disk to keep trades across restarts
+SELL_LEFTOVERS = os.getenv("SELL_LEFTOVERS", "0") == "1"          # 1 = explicitly sell coins already in the account at start
+ADOPT_UNTRACKED = os.getenv("ADOPT_UNTRACKED", "1") == "1"        # 0 = ignore coins the bot does not track
+EXCLUDE_COINS = {c.strip().upper() for c in os.getenv("EXCLUDE_COINS", "BGB").split(",") if c.strip()}   # never sold or managed
 
-# --- AGGRESSIVE 20% DAILY SETTINGS ---
-TRADE_SIZE_USDT = 5.0        # $5 per trade (never less than MIN_TRADE_USDT)
-MIN_TRADE_USDT = 5.0
-SELL_LEFTOVERS = os.getenv("SELL_LEFTOVERS", "1") == "1"   # 1 = sell coins you already hold when the bot starts; set to 0 on Render after the first run
-MAX_OPEN_POSITIONS = 3       # Max 3 coins at once
-STOP_LOSS_PCT = 3.0          # Tight 3% stop loss
-TRAILING_STOP_PCT = 2.0      # 2% trailing stop
-TARGET_PROFIT_PCT = 20.0     # 20% Take Profit target
+# ---------------- STRATEGY: small steady gains, strict loss control ----------------
+MIN_TRADE_USDT = 5.0            # never trade less than 5 USDT
+RISK_PER_TRADE_PCT = 0.5        # lose at most ~0.5% of the account if the stop is hit
+MAX_TRADE_PCT_OF_EQUITY = 20.0  # one trade never uses more than 20% of the account
+MAX_OPEN_POSITIONS = 3
+STOP_LOSS_PCT = 1.5             # stop below entry (also placed on the exchange)
+TP1_PCT = 2.5                   # take half the position at +2.5%
+TP1_SELL_FRACTION = 0.5
+TRAIL_PCT = 1.0                 # after the first take-profit: trail the rest 1% under the peak (never below breakeven)
+DAILY_LOSS_LIMIT_PCT = 2.0      # stop opening trades for the day after losing 2% of the account
+MIN_24H, MAX_24H = 1.5, 25.0    # 24H Change window (no chasing big spikes)
+MIN_VOLUME_USDT = 5_000_000
+RSI_MIN, RSI_MAX = 45.0, 68.0   # 1h RSI (Wilder)
+MAX_EXTENSION_PCT = 3.0         # price at most 3% above the 10-candle average (buy pullbacks, not tops)
+LOOP_SECONDS = 20               # position check interval
+SCAN_SECONDS = 60               # market scan interval
+GEMINI_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+HOURLY_BALANCE = os.getenv("HOURLY_BALANCE", "1") == "1"      # hourly balance message
+BTC_RSI_MIN = 45.0              # BTC safety filter: no new buys while BTC 1h RSI is below this ...
+BTC_DROP_1H_PCT = 1.5           # ... or BTC fell more than this % in the last hour
+BREAKER_ERRORS, BREAKER_WINDOW = 5, 600     # circuit breaker: 5 errors in 10 minutes pauses buying
+KEYBOARD = {"keyboard": [["💼 Portfolio", "🔎 Markets"], ["💬 Chat", "⚙️ System"]], "resize_keyboard": True, "is_persistent": True}
+STABLES = {'USDT', 'USDC', 'DAI', 'FDUSD', 'TUSD', 'USDD', 'USDE'}
 
 exchange = ccxt.bitget({
-    'apiKey': API_KEY, 
-    'secret': API_SECRET, 
-    'password': API_PASSPHRASE, 
+    'apiKey': API_KEY, 'secret': API_SECRET, 'password': API_PASSPHRASE,
     'enableRateLimit': True,
-    'options': {'createMarketBuyOrderRequiresPrice': False}   # Bitget: a market buy takes the USDT amount
+    'options': {'createMarketBuyOrderRequiresPrice': False}      # Bitget: a market buy takes the USDT amount
 })
-
 app = Flask(__name__)
 BOT_PAUSED = False
+PENDING = {"action": None, "t": 0}
+STATE = {"chat": [], "btc_blocked": None, "errors": [], "rl": [], "breaker": False, "best": None, "last_stop_check": 0, "chat_mode": False}
+LOCK = threading.RLock()
 
-def send_alert(msg):
+def log(*a): print(*a, flush=True)
+
+def send_alert(msg, kb=None):
     if not TG_TOKEN or not TG_CHAT_ID: return
     try:
-        requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", 
-                      json={"chat_id": TG_CHAT_ID, "text": msg}, timeout=5)
-    except Exception as e: print(f"TG SEND ERR: {e}", flush=True)
+        body = {"chat_id": TG_CHAT_ID, "text": str(msg)[:4000]}
+        if kb: body["reply_markup"] = kb
+        requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", json=body, timeout=8)
+    except Exception as e: log(f"TG SEND ERR: {e}")
+
+def note_error(kind, e=None):
+    """Circuit breaker + rate-limit monitor: 5 real errors in 10 minutes pause new buying (stops keep working)."""
+    now = time.time(); msg = str(e or "")
+    if "429" in msg or "rate limit" in msg.lower() or "too many" in msg.lower():
+        STATE["rl"] = [x for x in STATE["rl"] if now - x < 3600] + [now]; return
+    STATE["errors"] = [x for x in STATE["errors"] if now - x < BREAKER_WINDOW] + [now]
+    if len(STATE["errors"]) >= BREAKER_ERRORS and not STATE["breaker"]:
+        STATE["breaker"] = True; global BOT_PAUSED; BOT_PAUSED = True
+        send_alert(f"🛑 CIRCUIT BREAKER: {BREAKER_ERRORS} errors in 10 minutes (last: {kind}). New buying is paused; stops still work. Send /resume when fixed.")
+
+def inline(rows): return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in r] for r in rows]}
+
+# ---------------- DATABASE (same table the dashboard reads) ----------------
+def conn():
+    c = sqlite3.connect(DB_PATH); c.row_factory = sqlite3.Row; return c
+
+def init_db():
+    c = conn()
+    c.execute('''CREATE TABLE IF NOT EXISTS positions (symbol TEXT PRIMARY KEY, entry_price REAL, quantity REAL, stop_loss REAL, peak_price REAL, opened_at INTEGER, tp1_done INTEGER DEFAULT 0)''')
+    try: c.execute("ALTER TABLE positions ADD COLUMN tp1_done INTEGER DEFAULT 0")
+    except Exception: pass
+    c.execute('''CREATE TABLE IF NOT EXISTS daily (day TEXT PRIMARY KEY, start_equity REAL, pnl REAL)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS trades (ts INTEGER, symbol TEXT, entry REAL, exit REAL, qty REAL, pnl REAL, reason TEXT)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)''')
+    c.commit(); c.close()
+
+def kv_get(k, d=None):
+    c = conn(); r = c.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone(); c.close(); return r['v'] if r else d
+
+def kv_set(k, v):
+    c = conn(); c.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (k, str(v))); c.commit(); c.close()
+
+def log_trade(sym, entry, px, qty, pnl, reason):
+    c = conn(); c.execute("INSERT INTO trades VALUES (?,?,?,?,?,?,?)", (int(time.time()), sym, entry, px, qty, pnl, reason)); c.commit(); c.close()
+
+def get_positions():
+    c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM positions")]; c.close(); return rows
+
+def add_position(sym, entry, qty, sl):
+    c = conn(); c.execute("INSERT OR REPLACE INTO positions (symbol,entry_price,quantity,stop_loss,peak_price,opened_at,tp1_done) VALUES (?,?,?,?,?,?,0)", (sym, entry, qty, sl, entry, int(time.time()))); c.commit(); c.close()
+
+def update_position(sym, **kw):
+    if not kw: return
+    c = conn(); c.execute(f"UPDATE positions SET {','.join(k+'=?' for k in kw)} WHERE symbol=?", (*kw.values(), sym)); c.commit(); c.close()
+
+def remove_position(sym, reason=""):
+    c = conn(); c.execute("DELETE FROM positions WHERE symbol=?", (sym,)); c.commit(); c.close()
+
+def today(): return time.strftime("%Y-%m-%d", time.gmtime())
+
+def equity():
+    """Value the whole spot wallet, not only bot-tracked positions; fail closed if material holdings cannot be valued."""
+    try:
+        bal = exchange.fetch_balance()
+        totals = bal.get('total') or {}
+        eq = float(totals.get('USDT', 0) or 0)
+        for coin, amount in totals.items():
+            amount = float(amount or 0)
+            coin = str(coin).upper()
+            if amount <= 0 or coin == 'USDT': continue
+            if coin in STABLES:
+                eq += amount
+                continue
+            sym = f"{coin}/USDT"
+            if sym not in exchange.markets:
+                raise ValueError(f"Cannot value wallet holding {coin}: no USDT market")
+            ticker = exchange.fetch_ticker(sym)
+            price = ticker.get('last')
+            if not price or float(price) <= 0:
+                raise ValueError(f"Cannot value wallet holding {coin}: price unavailable")
+            eq += amount * float(price)
+        return eq
+    except Exception as e:
+        log(f"equity err {e}"); return 0.0
+
+def daily_row():
+    c = conn(); r = c.execute("SELECT * FROM daily WHERE day=?", (today(),)).fetchone()
+    if not r:
+        c.execute("INSERT INTO daily VALUES (?,?,0)", (today(), equity())); c.commit()
+        r = c.execute("SELECT * FROM daily WHERE day=?", (today(),)).fetchone()
+    r = dict(r); c.close(); return r
+
+def record_pnl(pnl):
+    daily_row(); c = conn(); c.execute("UPDATE daily SET pnl=pnl+? WHERE day=?", (pnl, today())); c.commit(); c.close()
+
+def trading_allowed():
+    if BOT_PAUSED: return False
+    d = daily_row()
+    return not (d['start_equity'] > 0 and d['pnl'] <= -d['start_equity'] * DAILY_LOSS_LIMIT_PCT / 100)
+
+# ---------------- INDICATORS ----------------
+def rsi_wilder(closes, n=14):
+    if len(closes) < n + 1: return None
+    ch = [closes[i] - closes[i-1] for i in range(1, len(closes))]
+    ag = sum(max(0, x) for x in ch[:n]) / n; al = sum(max(0, -x) for x in ch[:n]) / n
+    for x in ch[n:]:
+        ag = (ag * (n - 1) + max(0, x)) / n; al = (al * (n - 1) + max(0, -x)) / n
+    return 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
+
+def check_setup(sym):
+    """Uptrend (price > MA5 > MA10), RSI window, and not stretched: a pullback entry in a rising coin."""
+    try:
+        closes = [x[4] for x in exchange.fetch_ohlcv(sym, '1h', limit=60)]
+        if len(closes) < 20: return False, None, None
+        price = closes[-1]; ma5 = sum(closes[-5:]) / 5; ma10 = sum(closes[-10:]) / 10
+        rsi = rsi_wilder(closes); ext = (price / ma10 - 1) * 100
+        ok = price > ma5 > ma10 and rsi is not None and RSI_MIN <= rsi <= RSI_MAX and ext <= MAX_EXTENSION_PCT
+        return ok, rsi, ext
+    except Exception as e:
+        log(f"setup err {sym}: {e}"); return False, None, None
+
+def btc_ok():
+    """Market safety: BTC 1h RSI at least BTC_RSI_MIN and no sharp 1h drop. Alerts when the state changes."""
+    try:
+        closes = [x[4] for x in exchange.fetch_ohlcv('BTC/USDT', '1h', limit=60)]
+        rsi = rsi_wilder(closes); drop = (closes[-1] / closes[-2] - 1) * 100
+        ok = rsi is not None and rsi >= BTC_RSI_MIN and drop > -BTC_DROP_1H_PCT
+        prev = STATE["btc_blocked"]
+        if prev is not None and prev == ok: send_alert(f"₿ BTC filter {'cleared: buying allowed' if ok else 'ON: new buying blocked'} (RSI {rsi:.0f}, 1h {drop:+.1f}%)")
+        STATE["btc_blocked"] = not ok; STATE["btc"] = (rsi, drop); return ok
+    except Exception as e:
+        note_error("btc", e)
+        if STATE.get("btc_blocked") is not True:
+            send_alert("⚠️ BTC safety data unavailable; new buying is blocked until the market check succeeds.")
+        STATE["btc_blocked"] = True
+        STATE["btc"] = None
+        return False
 
 def ask_ai(symbol, change, volume, rsi):
-    if not GROQ_KEY: return "BUY", "No AI key"
-    prompt = f"Coin: {symbol}. 24h Change: {change:.1f}%. Volume: ${volume/1e6:.1f}M. 1h RSI: {rsi:.1f}. Is this a valid breakout or a dangerous pump-and-dump? Reply EXACTLY as:\nDECISION: [BUY or SKIP]\nREASON: [1 short sentence]"
+    """Second opinion. Only an explicit 'DECISION: BUY' counts; anything unclear is SKIP. No key = rules only."""
+    if not GROQ_KEY: return "BUY", "No AI key (rules only)"
+    prompt = (f"Coin: {symbol}. 24h change: {change:.1f}%. Volume: ${volume/1e6:.1f}M. 1h RSI: {rsi:.1f}. "
+              "The coin is in a short-term uptrend and not stretched. Is a small long trade (target +2.5%, stop -1.5%) reasonable, or is this a pump-and-dump? "
+              "Reply EXACTLY as:\nDECISION: BUY or SKIP\nREASON: one short sentence")
     try:
         r = requests.post("https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
-            json={"model": "llama-3.3-70b-versatile", "messages": [{"role": "user", "content": prompt}], "temperature": 0.2},
-            timeout=10)
+            json={"model": "llama-3.3-70b-versatile", "messages": [{"role": "user", "content": prompt}], "temperature": 0.2}, timeout=12)
         text = r.json()['choices'][0]['message']['content']
-        decision = "BUY" if "BUY" in text.upper() else "SKIP"
-        reason = text.split("REASON:")[-1].strip() if "REASON:" in text else "No reason"
-        return decision, reason
-    except Exception as e: 
-        print(f"AI ERR: {e}", flush=True)
-        return "SKIP", "AI unavailable"
-
-def init_db():
-    conn = sqlite3.connect("sniper.db")
-    c = conn.cursor()
-    c.execute('''CREATE TABLE IF NOT EXISTS positions (symbol TEXT PRIMARY KEY, entry_price REAL, quantity REAL, stop_loss REAL, peak_price REAL, opened_at INTEGER)''')
-    conn.commit(); conn.close()
-
-def get_positions():
-    conn = sqlite3.connect("sniper.db"); c = conn.cursor()
-    c.execute("SELECT * FROM positions"); rows = c.fetchall(); conn.close()
-    return rows
-
-def add_position(symbol, entry, qty, sl):
-    conn = sqlite3.connect("sniper.db"); c = conn.cursor()
-    c.execute("INSERT OR REPLACE INTO positions VALUES (?, ?, ?, ?, ?, ?)", (symbol, entry, qty, sl, entry, int(time.time())))
-    conn.commit(); conn.close()
-
-def remove_position(symbol, reason):
-    conn = sqlite3.connect("sniper.db"); c = conn.cursor()
-    c.execute("DELETE FROM positions WHERE symbol=?", (symbol,))
-    conn.commit(); conn.close()
-
-def calculate_rsi(symbol):
-    try:
-        ohlcv = exchange.fetch_ohlcv(symbol, '1h', limit=20)
-        closes = [x[4] for x in ohlcv]
-        gains = [max(0, closes[i] - closes[i-1]) for i in range(1, len(closes))]
-        losses = [max(0, closes[i-1] - closes[i]) for i in range(1, len(closes))]
-        avg_gain = sum(gains) / 14
-        avg_loss = sum(losses) / 14
-        if avg_loss == 0: return 100
-        return 100 - (100 / (1 + (avg_gain / avg_loss)))
-    except: return 50
-
-# --- SELL THE COINS YOU ALREADY HOLD ---
-def sell_existing_coins():
-    print("🔄 Selling coins already in the account...", flush=True)
-    try:
-        exchange.load_markets()
-        totals = exchange.fetch_balance().get('total', {})
-        sold, failed = [], []
-        for coin, amount in totals.items():
-            if not amount or amount <= 0 or coin in ['USDT', 'USDC', 'DAI']: continue
-            symbol = f"{coin}/USDT"
-            if symbol not in exchange.markets: continue
-            try:
-                price = exchange.fetch_ticker(symbol)['last']
-                if amount * price < 1.0: continue          # dust
-                for trig in (False, True):                 # free the coin from any open or stop orders
-                    try:
-                        for o in exchange.fetch_open_orders(symbol, params={'trigger': True} if trig else {}):
-                            exchange.cancel_order(o['id'], symbol, {'trigger': True} if trig else {})
-                    except Exception: pass
-                time.sleep(1)
-                free = exchange.fetch_balance()['free'].get(coin, 0)
-                qty = float(exchange.amount_to_precision(symbol, free))
-                if qty <= 0: failed.append(coin); continue
-                exchange.create_market_sell_order(symbol, qty)
-                remove_position(symbol, "Sold existing")
-                sold.append(f"{coin} (~${qty*price:.2f})")
-            except Exception as e:
-                failed.append(coin); print(f"Sell existing error {coin}: {e}", flush=True)
-        if sold: send_alert("🔴 SOLD EXISTING COINS:\n" + ", ".join(sold))
-        if failed: send_alert("⚠️ Could not sell: " + ", ".join(failed))
-        if not sold and not failed: send_alert("No existing coins to sell.")
+        m = re.search(r'DECISION:\s*\**\s*(BUY|SKIP)', text.upper())
+        reason = text.split("REASON:")[-1].strip() if "REASON:" in text.upper() else "No reason"
+        return (m.group(1) if m else "SKIP"), reason
     except Exception as e:
-        print(f"Sell-existing Error: {e}", flush=True)
-        send_alert(f"⚠️ Sell-existing error:\n{str(e)[:100]}")
+        log(f"AI ERR: {e}"); return "SKIP", "AI unavailable"
 
-# --- TELEGRAM COMMANDS ---
-def listen_telegram():
+# ---------------- ORDERS ----------------
+def cancel_orders(sym):
+    for trig in (False, True):
+        try:
+            for o in exchange.fetch_open_orders(sym, params={'trigger': True} if trig else {}):
+                try: exchange.cancel_order(o['id'], sym, {'trigger': True} if trig else {})
+                except Exception as e: log(f"cancel err {sym}: {e}")
+        except Exception: pass
+
+def place_stop(sym, qty, price):
+    try:
+        qty = float(exchange.amount_to_precision(sym, qty)); price = float(exchange.price_to_precision(sym, price))
+        if qty <= 0: return None
+        o = exchange.create_order(sym, 'market', 'sell', qty, None, {'triggerPrice': price}); return o.get('id')
+    except Exception as e:
+        log(f"stop err {sym}: {e}"); return None
+
+def fill_info(o, sym, fallback_qty=0.0):
+    px, filled = o.get('average') or o.get('price'), o.get('filled')
+    if not px or not filled:
+        try:
+            time.sleep(1); o2 = exchange.fetch_order(o['id'], sym)
+            px = o2.get('average') or o2.get('price') or px; filled = o2.get('filled') or filled; o = o2
+        except Exception: pass
+    if not px: px = exchange.fetch_ticker(sym)['last']
+    if not filled: filled = fallback_qty
+    fee = 0.0; coin = sym.split('/')[0]
+    for f in ([o.get('fee')] if o.get('fee') else []) + list(o.get('fees') or []):
+        if f and f.get('currency') == coin: fee += float(f.get('cost') or 0)
+    return float(px), float(filled), fee
+
+def market_sell(sym, qty):
+    """Sell up to qty of what is actually free. Returns (avg_price, filled) or (None, 0)."""
+    cancel_orders(sym); time.sleep(0.7)
+    coin = sym.split('/')[0]
+    free = float(exchange.fetch_balance()['free'].get(coin, 0) or 0)
+    q = float(exchange.amount_to_precision(sym, min(qty, free)))
+    if q <= 0: return None, 0.0
+    o = exchange.create_market_sell_order(sym, q)
+    px, filled, _ = fill_info(o, sym, q)
+    return px, filled
+
+def position_size():
+    eq = equity(); free = float(exchange.fetch_balance()['free'].get('USDT', 0) or 0)
+    spend = (eq * RISK_PER_TRADE_PCT / 100) / (STOP_LOSS_PCT / 100)       # size so a stop-out costs ~0.5% of the account
+    spend = min(spend, eq * MAX_TRADE_PCT_OF_EQUITY / 100)
+    return round(min(spend, free * 0.99), 2)
+
+def open_trade(sym, chg, rsi, reason):
+    spend = position_size()
+    if spend < MIN_TRADE_USDT: log(f"Not enough USDT for a {MIN_TRADE_USDT} trade"); return False
+    o = exchange.create_market_buy_order(sym, spend)
+    px, filled, fee = fill_info(o, sym, spend / exchange.fetch_ticker(sym)['last'])
+    qty = max(0.0, filled - fee)
+    sl = px * (1 - STOP_LOSS_PCT / 100)
+    add_position(sym, px, qty, sl)
+    sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym)
+    send_alert(f"🟢 BUY {sym}\nSpent ${spend:.2f} @ {px:.6g}\n24H {chg:+.1f}% | RSI {rsi:.0f}\nStop {sl:.6g} ({'verified on exchange' if sid else 'NOT confirmed on exchange, bot watching'}) | Target +{TP1_PCT}%\n🧠 {reason}")
+    return True
+
+# ---------------- VERIFIED EXCHANGE STOP ----------------
+def stop_open(sym):
+    """True only if a sell trigger order for this coin is really open on the exchange (not just 'sent')."""
+    try: return any(o.get('side') == 'sell' for o in exchange.fetch_open_orders(sym, params={'trigger': True}))
+    except Exception as e: note_error("stop check", e); return None
+
+def ensure_stop(p):
+    """Place the stop when missing and VERIFY it is open. Alerts if it cannot be confirmed."""
+    sym = p['symbol']
+    st = stop_open(sym)
+    if st is None or st: return st
+    for _ in range(3):
+        place_stop(sym, p['quantity'], p['stop_loss']); time.sleep(1)
+        if stop_open(sym): send_alert(f"🛡 Stop re-placed and verified: {sym} @ {p['stop_loss']:.6g}"); return True
+    send_alert(f"⚠️ NO EXCHANGE STOP on {sym}! The bot still watches it, but the stop is not on Bitget."); return False
+
+def verify_stops():
+    if time.time() - STATE["last_stop_check"] < 60: return
+    STATE["last_stop_check"] = time.time()
+    for p in get_positions(): ensure_stop(p)
+
+# ---------------- MANAGE OPEN POSITIONS ----------------
+def exit_position(p, price, why, qty=None):
+    sym = p['symbol']; q = qty if qty else p['quantity']
+    px, filled = market_sell(sym, q)
+    if px is None:
+        send_alert(f"⚠️ SELL NOT CONFIRMED for {sym}; position remains tracked and will be checked again.")
+        return
+    pnl = (px - p['entry_price']) * filled; record_pnl(pnl); log_trade(sym, p['entry_price'], px, filled, pnl, why)
+    if qty and qty < p['quantity'] - 1e-12: update_position(sym, quantity=p['quantity'] - filled)
+    else: remove_position(sym, why)
+    send_alert(f"{'🟢' if pnl >= 0 else '🔴'} {why} {sym} @ {px:.6g}\nPnL: ${pnl:.2f}")
+
+def manage_positions():
+    pos = get_positions()
+    if not pos: return
+    try: totals = exchange.fetch_balance().get('total', {})
+    except Exception as e: log(f"balance err {e}"); totals = None
+    for p in pos:
+        sym = p['symbol']
+        try:
+            price = exchange.fetch_ticker(sym)['last']; coin = sym.split('/')[0]
+            if totals is not None and float(totals.get(coin, 0) or 0) * price < 1.0:      # sold by the exchange stop
+                pnl = (p['stop_loss'] - p['entry_price']) * p['quantity']; record_pnl(pnl); log_trade(sym, p['entry_price'], p['stop_loss'], p['quantity'], pnl, "exchange stop"); remove_position(sym, "exchange stop")
+                send_alert(f"🔴 STOP HIT {sym} (exchange order)\nPnL about ${pnl:.2f}"); continue
+            peak = max(p['peak_price'] or p['entry_price'], price)
+            if peak != p['peak_price']: update_position(sym, peak_price=peak)
+            if not p['tp1_done']:
+                if price <= p['stop_loss']: exit_position(p, price, "STOP")
+                elif price >= p['entry_price'] * (1 + TP1_PCT / 100):
+                    qty = p['quantity'] * TP1_SELL_FRACTION
+                    exit_position(p, price, f"TAKE PROFIT +{TP1_PCT}% (half)", qty=qty)
+                    left = [x for x in get_positions() if x['symbol'] == sym]
+                    if left:
+                        be = p['entry_price'] * 1.002                       # rest is protected at breakeven
+                        update_position(sym, tp1_done=1, stop_loss=be); place_stop(sym, left[0]['quantity'], be)
+            else:
+                trail = max(p['stop_loss'], peak * (1 - TRAIL_PCT / 100))
+                if price <= trail: exit_position(p, price, "TRAILING EXIT")
+        except Exception as e: log(f"Manage error {sym}: {e}"); note_error("manage", e)
+
+# ---------------- SCAN FOR NEW TRADES ----------------
+def scan_and_buy():
+    if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS or not btc_ok(): return
+    tickers = exchange.fetch_tickers(); cands = []
+    held = {p['symbol'] for p in get_positions()}
+    for sym, t in tickers.items():
+        base = sym.split('/')[0]
+        if not sym.endswith('/USDT') or ':' in sym or base in STABLES or base in EXCLUDE_COINS or sym in held: continue
+        if re.search(r'\d+[LS]$', base): continue
+        pct = t.get('percentage') or 0; vol = t.get('quoteVolume') or 0
+        if MIN_24H < pct < MAX_24H and vol > MIN_VOLUME_USDT and t.get('last'): cands.append((sym, pct, vol))
+    cands.sort(key=lambda x: x[2], reverse=True)
+    for sym, chg, vol in cands[:12]:
+        ok, rsi, ext = check_setup(sym)
+        if not ok: continue
+        STATE["best"] = (sym, chg, rsi, time.time())
+        decision, reason = ask_ai(sym, chg, vol, rsi)
+        if decision == "BUY":
+            try:
+                if open_trade(sym, chg, rsi, reason): return
+            except Exception as e: log(f"Buy error {sym}: {e}"); note_error("buy", e)
+
+# ---------------- EXISTING COINS ----------------
+def held_coins():
+    out = []
+    totals = exchange.fetch_balance().get('total', {})
+    for coin, amount in totals.items():
+        if not amount or amount <= 0 or coin in STABLES or coin.upper() in EXCLUDE_COINS: continue
+        sym = f"{coin}/USDT"
+        if sym not in exchange.markets: continue
+        try: price = exchange.fetch_ticker(sym)['last']
+        except Exception: continue
+        if amount * price >= 1.0: out.append((sym, coin, float(amount), price))
+    return out
+
+def sell_existing_coins():
+    log("Selling coins already in the account...")
+    try:
+        sold, failed = [], []
+        for sym, coin, amount, price in held_coins():
+            try:
+                px, filled = market_sell(sym, amount)
+                if px is None: failed.append(coin); continue
+                remove_position(sym, "sold"); sold.append(f"{coin} (~${filled*px:.2f})")
+            except Exception as e: failed.append(coin); log(f"sell existing err {coin}: {e}")
+        if sold: send_alert("🔴 SOLD COINS:\n" + ", ".join(sold))
+        if failed: send_alert("⚠️ Could not sell: " + ", ".join(failed))
+        if not sold and not failed: send_alert("No coins to sell.")
+    except Exception as e: send_alert(f"⚠️ Sell error: {str(e)[:100]}")
+
+def adopt_untracked():
+    """Coins held but not tracked (e.g. after a restart wiped the database) get a real entry price from trade history and a stop."""
+    try:
+        tracked = {p['symbol'] for p in get_positions()}; adopted = []
+        for sym, coin, amount, price in held_coins():
+            if sym in tracked: continue
+            entry = price
+            try:
+                buys = [t for t in exchange.fetch_my_trades(sym, limit=50) if t['side'] == 'buy']
+                need, cost = amount, 0.0
+                for t in reversed(buys):
+                    q = min(need, t['amount']); cost += q * t['price']; need -= q
+                    if need <= 1e-12: break
+                if need <= amount * 0.05 and amount - need > 0: entry = cost / (amount - need)
+            except Exception: pass
+            sl = min(entry, price) * (1 - STOP_LOSS_PCT / 100)
+            add_position(sym, entry, amount, sl); place_stop(sym, amount, sl); adopted.append(f"{coin}@{entry:.6g}")
+        if adopted: send_alert("🔄 Now tracking with a stop: " + ", ".join(adopted))
+    except Exception as e: log(f"adopt err {e}")
+
+def sell_all_positions():
+    n = 0
+    for p in get_positions():
+        try: exit_position(p, 0, "SELL ALL"); n += 1
+        except Exception as e: log(f"sellall err {e}")
+    send_alert(f"Done. Sold {n} tracked position(s).")
+
+# ---------------- HOLDINGS / MARKETS SCREENS ----------------
+def verdict(sym):
+    """One word for a held coin: SELL when the trend broke (price below MA5 below MA10) or RSI is weak, else HOLD."""
+    try:
+        closes = [x[4] for x in exchange.fetch_ohlcv(sym, '1h', limit=40)]
+        price = closes[-1]; ma5 = sum(closes[-5:]) / 5; ma10 = sum(closes[-10:]) / 10; rsi = rsi_wilder(closes)
+        if price < ma5 < ma10 or (rsi is not None and rsi < 40): return "SELL", rsi
+        return "HOLD", rsi
+    except Exception: return "HOLD", None
+
+def holdings_text():
+    try: bal = exchange.fetch_balance()
+    except Exception as e: return f"❌ Could not read the account: {str(e)[:120]}"
+    free = float(bal['free'].get('USDT', 0) or 0); lines = ["💼 PORTFOLIO", "━━━━━━━━━━"]; coins_val = 0.0
+    pos = {p['symbol']: p for p in get_positions()}
+    for sym, coin, amount, price in held_coins():
+        val = amount * price; coins_val += val; p = pos.get(sym); v, rsi = verdict(sym)
+        if p:
+            pnl = (price - p['entry_price']) * amount
+            l2 = f"{(price/p['entry_price']-1)*100:+.2f}% (${pnl:+.2f}) | Entry {p['entry_price']:.6g} | Stop {p['stop_loss']:.6g}"
+        else: l2 = "Not tracked by the bot"
+        lines += [f"{'🟢' if p and price >= p['entry_price'] else '⚪'} {coin} ${val:.2f}", l2, f"RSI {rsi:.0f} | ➜ {v}" if rsi is not None else f"➜ {v}", ""]
+    d = daily_row()
+    lines += [f"💰 Total ${free + coins_val:.2f} | Cash ${free:.2f} | Coins ${coins_val:.2f}", f"Today PnL ${d['pnl']:+.2f}"]
+    rc = kv_get("reserve")
+    if rc:
+        try: lines.append(f"🛡 RESERVE {rc} ${float(bal['total'].get(rc, 0) or 0) * exchange.fetch_ticker(rc + '/USDT')['last']:.2f} (never traded by the bot)")
+        except Exception: lines.append(f"🛡 RESERVE {rc}")
+    b = STATE.get("best")
+    if b and time.time() - b[3] < 900 and f"{b[0]}" not in pos: lines.append(f"{b[0].split('/')[0]} ➜ BUY")
+    return "\n".join(lines)
+
+def markets_text():
+    try:
+        t = exchange.fetch_tickers(); rows = []
+        for sym, x in t.items():
+            base = sym.split('/')[0]
+            if sym.endswith('/USDT') and ':' not in sym and base not in STABLES and (x.get('quoteVolume') or 0) > MIN_VOLUME_USDT and x.get('percentage') is not None:
+                rows.append((base, x['percentage'], x['quoteVolume']))
+        up = sorted(rows, key=lambda r: r[1], reverse=True)[:6]; dn = sorted(rows, key=lambda r: r[1])[:6]
+        f = lambda r: f"{r[0]:<7}{r[1]:+6.1f}%  ${r[2]/1e6:.0f}M"
+        out = ["🔎 MARKETS (24H Change)", "", "Gainers"] + [f(r) for r in up] + ["", "Losers"] + [f(r) for r in dn]
+        bt = STATE.get("btc")
+        if bt: out += ["", f"₿ BTC RSI {bt[0]:.0f} | 1h {bt[1]:+.1f}% | {'buying BLOCKED' if STATE['btc_blocked'] else 'buying allowed'}"]
+        b = STATE.get("best")
+        if b and time.time() - b[3] < 900: out.append(f"Best setup now: {b[0]} (24H {b[1]:+.1f}%, RSI {b[2]:.0f})")
+        return "\n".join(out)
+    except Exception as e: return f"❌ Markets error: {str(e)[:120]}"
+
+def stats_text():
+    c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM trades")]; c.close()
+    if not rows: return "📊 No closed trades yet."
+    wins = [r for r in rows if r['pnl'] > 0]; tot = sum(r['pnl'] for r in rows); wk = sum(r['pnl'] for r in rows if time.time() - r['ts'] < 7 * 86400)
+    return f"📊 STATS\nTrades {len(rows)} | Win rate {len(wins)/len(rows)*100:.0f}%\nTotal PnL ${tot:+.2f} | 7 days ${wk:+.2f}\nBest ${max(r['pnl'] for r in rows):+.2f} | Worst ${min(r['pnl'] for r in rows):+.2f}"
+
+def system_text():
+    d = daily_row(); now = time.time()
+    return (f"⚙️ SYSTEM\nTrading: {'PAUSED' + (' (circuit breaker)' if STATE['breaker'] else '') if BOT_PAUSED else ('daily loss limit hit' if not trading_allowed() else 'active')}\n"
+            f"BTC filter: {'BLOCKING' if STATE['btc_blocked'] else 'ok'}\nOpen {len(get_positions())}/{MAX_OPEN_POSITIONS} | Today PnL ${d['pnl']:+.2f}\n"
+            f"Errors (10 min): {len([x for x in STATE['errors'] if now-x < BREAKER_WINDOW])} | Rate-limit hits (1 h): {len([x for x in STATE['rl'] if now-x < 3600])}\n"
+            f"Reserve: {kv_get('reserve') or 'none'}")
+
+def system_panel():
+    send_alert(system_text(), inline([[("⏸ Pause", "sys:pause"), ("▶️ Resume", "sys:resume")], [("📊 Stats", "sys:stats"), ("📋 Status", "sys:status")], [("🛑 Break (sell all)", "sys:break")]]))
+
+# ---------------- RESERVE + BREAK ----------------
+def do_break():
+    """Sell every position and held coin to USDT, move it into the reserve coin (if set), and pause trading."""
     global BOT_PAUSED
-    offset = 0
+    BOT_PAUSED = True; sell_all_positions(); sell_existing_coins()
+    rc = kv_get("reserve")
+    if rc:
+        try:
+            usdt = float(exchange.fetch_balance()['free'].get('USDT', 0) or 0) * 0.99
+            if usdt >= 5: exchange.create_market_buy_order(f"{rc}/USDT", round(usdt, 2)); send_alert(f"🛡 Moved ${usdt:.2f} into reserve {rc}.")
+        except Exception as e: send_alert(f"⚠️ Reserve buy failed: {str(e)[:100]}")
+    send_alert("🛑 BREAK on: everything sold, buying paused. /resume to trade again.")
+
+def reserve_cmd(arg):
+    arg = arg.strip().upper()
+    if not arg: send_alert(f"🛡 Reserve: {kv_get('reserve') or 'none'}\n/reserve COIN sets it (e.g. /reserve BTC). /reserve none clears it. /reserve out sells it to USDT."); return
+    if arg == "NONE": kv_set("reserve", ""); send_alert("Reserve cleared."); return
+    if arg == "OUT":
+        rc = kv_get("reserve")
+        if rc:
+            try:
+                q = float(exchange.fetch_balance()['free'].get(rc, 0) or 0)
+                if q > 0: exchange.create_market_sell_order(f"{rc}/USDT", float(exchange.amount_to_precision(f"{rc}/USDT", q))); send_alert(f"Reserve {rc} sold to USDT.")
+            except Exception as e: send_alert(f"⚠️ {str(e)[:100]}")
+        return
+    if f"{arg}/USDT" not in exchange.markets: send_alert(f"No {arg}/USDT market."); return
+    kv_set("reserve", arg); EXCLUDE_COINS.add(arg); send_alert(f"🛡 Reserve set to {arg}. The bot never trades it. /break moves everything into it.")
+
+# ---------------- CHAT ROOM: three AIs ----------------
+def chat_context():
+    pos = get_positions(); lines = []
+    for p in pos:
+        try: px = exchange.fetch_ticker(p['symbol'])['last']; lines.append(f"{p['symbol']} entry {p['entry_price']:.6g} now {px:.6g} ({(px/p['entry_price']-1)*100:+.2f}%) stop {p['stop_loss']:.6g}")
+        except Exception: lines.append(p['symbol'])
+    bt = STATE.get("btc"); d = daily_row()
+    return (f"Open positions: {'; '.join(lines) or 'none'}. Today PnL ${d['pnl']:+.2f}. BTC: " + (f"RSI {bt[0]:.0f}, 1h {bt[1]:+.1f}%, filter {'BLOCKING' if STATE['btc_blocked'] else 'ok'}" if bt else "n/a") +
+            f". Rules: risk 0.5%/trade, stop {STOP_LOSS_PCT}%, first target +{TP1_PCT}%, trail {TRAIL_PCT}%.")
+
+def groq_voice(model):
+    def f(msgs):
+        r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
+                          json={"model": model, "messages": msgs, "temperature": 0.4, "max_tokens": 900}, timeout=40)
+        if r.status_code == 429: raise RuntimeError("rate limit, try again shortly")
+        if not r.ok: raise RuntimeError(f"HTTP {r.status_code}")
+        return (r.json()["choices"][0]["message"]["content"] or "").strip()
+    return f
+
+def gemini_voice():
+    def f(msgs):
+        sysm = "\n".join(m["content"] for m in msgs if m["role"] == "system")
+        con = [{"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["content"]}]} for m in msgs if m["role"] != "system"]
+        r = None
+        for model in ("gemini-2.5-flash", "gemini-2.0-flash"):
+            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
+                              json={"system_instruction": {"parts": [{"text": sysm}]}, "contents": con, "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900}}, timeout=40)
+            if r.ok or r.status_code not in (429, 404, 400, 503): break
+        if r.status_code == 429: raise RuntimeError("rate limit, try again shortly")
+        if not r.ok: raise RuntimeError(f"HTTP {r.status_code}")
+        return "".join(x.get("text", "") for x in ((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or []).strip()
+    return f
+
+def chat_voices():
+    v = []
+    if GROQ_KEY: v.append(("🧠 Groq · Llama", groq_voice("llama-3.3-70b-versatile")))
+    if GEMINI_KEY: v.append(("✨ Gemini", gemini_voice()))
+    if GROQ_KEY: v.append(("⚡ Groq · GPT-OSS", groq_voice("openai/gpt-oss-20b")))
+    return v
+
+def chat_room(text):
+    voices = chat_voices()
+    if not voices: send_alert("No AI key set (GROQ_API_KEY / GEMINI_API_KEY)."); return
+    system = ("You are the user's trading partner in a private chat room inside their Bitget bot, together with two other AIs. Answer briefly. For buy/sell/hold questions use: My lean (BUY/WAIT/HOLD/SELL + one line), For, Against. "
+              "Use only the data given; say 'not in my data' otherwise; never promise profit; you are advisory only and cannot trade. Bot data: " + chat_context())
+    msgs = [{"role": "system", "content": system}] + STATE["chat"][-10:] + [{"role": "user", "content": text}]
+    new = [{"role": "user", "content": text}]
+    for i, (name, fn) in enumerate(voices):
+        try:
+            ans = fn(msgs)
+            if not ans: raise RuntimeError("empty answer")
+            msgs.append({"role": "assistant", "content": f"[{name}] {ans[:1200]}"}); new.append(msgs[-1])
+            send_alert(f"{name}\n{ans[:3500]}", inline([[("🗑 New chat", "chat:new")]]) if i == len(voices) - 1 else None)
+        except Exception as e:
+            note_error("chat", e); send_alert(f"{name}\n⚠️ {str(e)[:120]}")
+    STATE["chat"] = (STATE["chat"] + new)[-12:]
+
+# ---------------- DAILY SUMMARY + HOURLY BALANCE ----------------
+def periodic_reports():
+    now = time.gmtime()
+    if now.tm_hour >= 22 and kv_get("summary_day") != today():
+        kv_set("summary_day", today()); d = daily_row(); c = conn(); n = c.execute("SELECT COUNT(*), COALESCE(SUM(pnl),0) FROM trades WHERE ts>=?", (int(time.time()) - 86400,)).fetchone(); c.close()
+        send_alert(f"🌙 DAILY SUMMARY {today()}\nTrades closed: {n[0]} | PnL ${n[1]:+.2f}\nOpen positions: {len(get_positions())}\n" + stats_text())
+    if HOURLY_BALANCE and time.time() - float(kv_get("hour_t", 0) or 0) >= 3600:
+        kv_set("hour_t", time.time()); send_alert("⏰ HOURLY\n" + holdings_text())
+
+# ---------------- TELEGRAM (only YOUR chat can command the bot) ----------------
+BUTTONS = {"💼 portfolio": "/portfolio", "🔎 markets": "/markets", "💬 chat": "/chat", "⚙️ system": "/system"}
+
+def handle_command(txt):
+    global BOT_PAUSED
+    raw = txt.strip(); low = raw.lower(); low = BUTTONS.get(low, low); cmd, _, arg = low.partition(" ")
+    if cmd == "/start": send_alert("🤖 Sniper Bot ready. Use the buttons below.\n/portfolio /markets /chat /system\n/stats /pause /resume /reserve /break /sellall /sellexisting /confirm", KEYBOARD)
+    elif cmd in ("/portfolio", "/holdings", "/status"): send_alert(holdings_text(), KEYBOARD)
+    elif cmd == "/markets": send_alert(markets_text(), KEYBOARD)
+    elif cmd == "/system": system_panel()
+    elif cmd == "/stats": send_alert(stats_text())
+    elif cmd == "/chat": STATE["chat_mode"] = True; send_alert("💬 CHAT ROOM\nJust type your question. Groq, Gemini and GPT-OSS answer in turn and remember the conversation. /newchat starts over.")
+    elif cmd == "/newchat": STATE["chat"] = []; send_alert("🗑 New chat.")
+    elif cmd == "/balance":
+        try: send_alert(f"💰 Free USDT: ${exchange.fetch_balance()['free'].get('USDT', 0):.2f}")
+        except Exception as e: send_alert(f"❌ Bitget API error: {str(e)[:150]}")
+    elif cmd == "/pause": BOT_PAUSED = True; send_alert("⏸ Paused (no new buys; stops still work).")
+    elif cmd == "/resume": BOT_PAUSED = False; STATE["breaker"] = False; STATE["errors"] = []; send_alert("▶️ Resumed.")
+    elif cmd == "/reserve": reserve_cmd(arg)
+    elif cmd in ("/sellall", "/sellexisting", "/break"):
+        PENDING.update(action=cmd, t=time.time()); send_alert("⚠️ Send /confirm within 2 minutes to continue.")
+    elif cmd == "/confirm":
+        if PENDING["action"] and time.time() - PENDING["t"] < 120:
+            a = PENDING["action"]; PENDING.update(action=None)
+            with LOCK:
+                if a == "/sellall": sell_all_positions()
+                elif a == "/break": do_break()
+                else: sell_existing_coins()
+        else: send_alert("Nothing to confirm.")
+    elif not raw.startswith("/") and len(raw) >= 2: chat_room(raw)      # plain words go to the three AIs
+    else: send_alert("Unknown command. Use the buttons or /start.")
+
+def handle_callback(data):
+    if data == "sys:pause": handle_command("/pause")
+    elif data == "sys:resume": handle_command("/resume")
+    elif data == "sys:stats": handle_command("/stats")
+    elif data == "sys:status": handle_command("/portfolio")
+    elif data == "sys:break": handle_command("/break")
+    elif data == "chat:new": handle_command("/newchat")
+
+def listen_telegram():
+    last = None
     while True:
         try:
-            url = f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates?offset={offset+1}&timeout=30"
+            url = f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates?timeout=30" + (f"&offset={last+1}" if last is not None else "")
             r = requests.get(url, timeout=35).json()
             if not r.get("ok"): time.sleep(5); continue
             for upd in r["result"]:
-                offset = upd["update_id"]
-                if "message" in upd and "text" in upd["message"]:
-                    txt = upd["message"]["text"].lower()
-                    if txt == "/start": send_alert("🤖 Sniper Bot Active.\n/status\n/balance\n/pause\n/resume\n/sellexisting")
-                    elif txt == "/status":
-                        pos = get_positions()
-                        if not pos: send_alert("🛑 No open trades.")
-                        else:
-                            msg = "📈 *OPEN TRADES*\n"
-                            for p in pos:
-                                sym, entry, qty = p[0], p[1], p[2]
-                                try:
-                                    price = exchange.fetch_ticker(sym)['last']
-                                    msg += f"🪙 *{sym}*\nEntry: {entry} | Now: {price}\nPnL: ${(price-entry)*qty:.2f}\n\n"
-                                except:
-                                    msg += f"🪙 *{sym}*\nEntry: {entry} | (Price fetch error)\n\n"
-                            send_alert(msg)
-                    elif txt == "/balance":
-                        try:
-                            bal = exchange.fetch_balance()['free'].get('USDT', 0)
-                            send_alert(f"💰 *Free USDT:* ${bal:.2f}")
-                        except Exception as e:
-                            send_alert(f"❌ *Bitget API Error:*\n`{str(e)[:150]}`\n\nPlease check your API keys on Render.")
-                    elif txt == "/sellexisting": sell_existing_coins()
-                    elif txt == "/pause": BOT_PAUSED = True; send_alert("⏸ Paused.")
-                    elif txt == "/resume": BOT_PAUSED = False; send_alert("▶️ Resumed.")
-        except Exception as e:
-            print(f"TG Listener ERR: {e}", flush=True)
-            time.sleep(5)
+                last = upd["update_id"]
+                cb = upd.get("callback_query")
+                if cb:
+                    if str((cb.get("message") or {}).get("chat", {}).get("id", "")) == TG_CHAT_ID:        # only YOUR chat
+                        try: requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/answerCallbackQuery", json={"callback_query_id": cb["id"]}, timeout=5)
+                        except Exception: pass
+                        handle_callback(cb.get("data", ""))
+                    continue
+                m = upd.get("message") or {}
+                if str(m.get("chat", {}).get("id", "")) != TG_CHAT_ID: continue      # ignore everyone else
+                if m.get("text"):
+                    try: handle_command(m["text"])
+                    except Exception as e: log(f"cmd err: {e}"); note_error("command", e)
+        except Exception as e: log(f"TG Listener ERR: {e}"); time.sleep(5)
 
-# --- 20% DAILY ENGINE ---
+# ---------------- MAIN ENGINE ----------------
 def run_bot():
-    global BOT_PAUSED
-    init_db()
-    if SELL_LEFTOVERS: sell_existing_coins()   # sell coins already held (set SELL_LEFTOVERS=0 after the first run)
-    print("🚀 20% Aggressive Bot Started.", flush=True)
+    init_db(); exchange.load_markets()
+    rc = kv_get("reserve")
+    if rc: EXCLUDE_COINS.add(rc)
+    if SELL_LEFTOVERS: sell_existing_coins()
+    elif ADOPT_UNTRACKED: adopt_untracked()
+    send_alert("🚀 Bot started.", KEYBOARD); last_scan = 0
     while True:
         try:
-            # 1. Manage Open Positions
-            for pos in get_positions():
-                sym, entry, qty, sl, peak = pos[0], pos[1], pos[2], pos[3], pos[4]
-                try:
-                    price = exchange.fetch_ticker(sym)['last']
-                    if price > peak: peak = price
-                    trail = peak * (1 - TRAILING_STOP_PCT / 100)
-                    
-                    if price <= trail or price <= sl:
-                        exchange.create_market_sell_order(sym, float(exchange.amount_to_precision(sym, min(qty, exchange.fetch_balance()['free'].get(sym.split('/')[0], qty)))))
-                        remove_position(sym, "Stop/Trail")
-                        send_alert(f"🔴 SOLD {sym} @ {price}\nPnL: ${(price-entry)*qty:.2f}")
-                    elif price >= entry * (1 + TARGET_PROFIT_PCT / 100):
-                        exchange.create_market_sell_order(sym, float(exchange.amount_to_precision(sym, min(qty, exchange.fetch_balance()['free'].get(sym.split('/')[0], qty)))))
-                        remove_position(sym, "Take Profit")
-                        send_alert(f"🟢 TAKE PROFIT (+20%) {sym} @ {price}\nPnL: ${(price-entry)*qty:.2f}")
-                    else:
-                        conn = sqlite3.connect("sniper.db"); c = conn.cursor()
-                        c.execute("UPDATE positions SET peak_price=? WHERE symbol=?", (peak, sym))
-                        conn.commit(); conn.close()
-                except Exception as e:
-                    print(f"Manage Error for {sym}: {e}", flush=True)
-
-            # 2. Find New Trades
-            if not BOT_PAUSED and len(get_positions()) < MAX_OPEN_POSITIONS:
-                tickers = exchange.fetch_tickers()
-                movers = []
-                for sym, t in tickers.items():
-                    if sym.endswith('/USDT') and 5.0 < (t.get('percentage') or 0) < 100.0 and (t.get('quoteVolume') or 0) > 5000000:
-                        movers.append((sym, t['percentage'], t['quoteVolume'], t['last']))
-                
-                movers.sort(key=lambda x: x[1], reverse=True)
-                
-                for sym, chg, vol, price in movers[:3]:
-                    if any(p[0] == sym for p in get_positions()): continue
-                    rsi = calculate_rsi(sym)
-                    if 50.0 <= rsi <= 70.0:
-                        decision, reason = ask_ai(sym, chg, vol, rsi)
-                        if decision == "BUY":
-                            spend = max(TRADE_SIZE_USDT, MIN_TRADE_USDT)
-                            qty = spend / price
-                            try:
-                                exchange.create_market_buy_order(sym, spend)
-                                sl = price * (1 - STOP_LOSS_PCT / 100)
-                                add_position(sym, price, qty, sl)
-                                send_alert(f"🟢 *AI BUY:* {sym} @ {price}\nVol: {chg:.1f}% | RSI: {rsi:.1f}\n🧠 AI: {reason}")
-                                break
-                            except Exception as e: print(f"Buy error: {e}", flush=True)
-        except Exception as e:
-            print(f"Loop Error: {e}", flush=True)
-        time.sleep(60) 
+            with LOCK:
+                manage_positions(); verify_stops(); periodic_reports()
+                if time.time() - last_scan >= SCAN_SECONDS: last_scan = time.time(); scan_and_buy()
+        except Exception as e: log(f"Loop Error: {e}"); note_error("loop", e)
+        time.sleep(LOOP_SECONDS)
 
 @app.route('/')
 def home(): return "Sniper Bot is running 24/7!"
 
 if __name__ == "__main__":
-    print("=== STARTING APP ===", flush=True)
-    if not TG_TOKEN: print("WARNING: TG_TOKEN is missing!", flush=True)
-    if not TG_CHAT_ID: print("WARNING: TG_CHAT_ID is missing!", flush=True)
-    if not GROQ_KEY: print("WARNING: GROQ_API_KEY is missing!", flush=True)
-    if not API_PASSPHRASE: print("WARNING: BITGET_API_PASSPHRASE is missing!", flush=True)
-    
+    log("=== STARTING APP ===")
+    for k, v in (("TG_TOKEN", TG_TOKEN), ("TG_CHAT_ID", TG_CHAT_ID), ("GROQ_API_KEY", GROQ_KEY), ("BITGET_API_PASSPHRASE", API_PASSPHRASE)):
+        if not v: log(f"WARNING: {k} is missing!")
     threading.Thread(target=run_bot, daemon=True).start()
     threading.Thread(target=listen_telegram, daemon=True).start()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
