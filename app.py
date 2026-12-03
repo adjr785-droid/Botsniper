@@ -1,4 +1,5 @@
 import os, re, json, math, html, time, sqlite3, requests, ccxt, threading
+from concurrent.futures import ThreadPoolExecutor
 from flask import Flask
 
 # ---------------- CONFIGURATION ----------------
@@ -44,15 +45,6 @@ AUDIT_SECONDS = 300
 HANG_RESTART = os.getenv("HANG_RESTART", "1") == "1"
 STABLES = {'USDT', 'USDC', 'DAI', 'FDUSD', 'TUSD', 'USDD', 'USDE'}
 
-# ---------------- MOMENTUM SCREENER ----------------
-MOMENTUM_SCAN_SECONDS   = 900
-MOMENTUM_STABLE_SCANS   = 2
-MOMENTUM_TOP_N          = 5
-MOMENTUM_MIN_VOLUME     = 20_000_000
-MOMENTUM_MIN_SCORE      = 60
-MOMENTUM_MAX_FAKE_RISK  = 40
-MOMENTUM_MAX_CANDIDATES = 40
-
 exchange = ccxt.bitget({
     'apiKey': API_KEY, 'secret': API_SECRET, 'password': API_PASSPHRASE,
     'enableRateLimit': True,
@@ -62,7 +54,6 @@ app = Flask(__name__)
 BOT_PAUSED = False
 PENDING = {"action": None, "t": 0}
 STATE = {"gates": [], "gate_fails": {}, "audit_open": {}, "hb_engine": time.time(), "hb_tg": time.time(), "last_audit": 0, "chat": [], "btc_blocked": None, "errors": [], "rl": [], "breaker": False, "best": None, "last_stop_check": 0, "chat_mode": False}
-STATE.update({"momentum": [], "momentum_streak": {}, "momentum_missed": {}, "momentum_posted": set(), "momentum_last_scan": 0})
 LOCK = threading.RLock()
 
 def log(*a): print(*a, flush=True)
@@ -251,7 +242,7 @@ def ask_ai(symbol, change, volume, rsi):
     try:
         r = requests.post("https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
-            json={"model": "llama-3.3-70b-versatile", "messages": [{"role": "user", "content": prompt}], "temperature": 0.2}, timeout=12)
+            json={"model": "llama-3.3-70b-versatile", "messages": [{"role": "user", "content": prompt}], "temperature": 0.2}, timeout=20)
         text = r.json()['choices'][0]['message']['content']
         m = re.search(r'DECISION:\s*\**\s*(BUY|SKIP)', text.upper())
         reason = text.split("REASON:")[-1].strip() if "REASON:" in text.upper() else "No reason"
@@ -453,9 +444,9 @@ def scan_and_buy():
             except Exception as e: log(f"Buy error {sym}: {e}"); note_error("buy", e)
 
 # ---------------- EXISTING COINS ----------------
-def held_coins():
+def held_coins(bal=None):
     out = []
-    totals = exchange.fetch_balance().get('total', {})
+    totals = (bal or exchange.fetch_balance()).get('total', {})
     for coin, amount in totals.items():
         if not amount or amount <= 0 or coin in STABLES or coin.upper() in EXCLUDE_COINS: continue
         sym = f"{coin}/USDT"
@@ -505,18 +496,29 @@ def sell_all_positions():
     send_alert(f"Done. Sold {n} tracked position(s).", layer="alert")
 
 # ---------------- SCREENS ----------------
+def verdict(sym):
+    try:
+        closes = [x[4] for x in exchange.fetch_ohlcv(sym, '1h', limit=40)]
+        price = closes[-1]; ma5 = sum(closes[-5:]) / 5; ma10 = sum(closes[-10:]) / 10; rsi = rsi_wilder(closes)
+        if price < ma5 < ma10 or (rsi is not None and rsi < 40): return "SELL", rsi
+        return "HOLD", rsi
+    except Exception: return "HOLD", None
+
 def holdings_text():
     try: bal = exchange.fetch_balance()
     except Exception as e: return f"❌ Could not read the account: {str(e)[:120]}"
     free = float(bal['free'].get('USDT', 0) or 0); lines = ["💼 PORTFOLIO", "━━━━━━━━━━"]; coins_val = 0.0
     pos = {p['symbol']: p for p in get_positions()}
-    for sym, coin, amount, price in held_coins():
+    coins = held_coins(bal)
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(coins)))) as ex:
+        verdicts = list(ex.map(lambda c: verdict(c[0]), coins)) if coins else []
+    for (sym, coin, amount, price), (v, rsi) in zip(coins, verdicts):
         val = amount * price; coins_val += val; p = pos.get(sym)
         if p:
             pnl = (price - p['entry_price']) * amount
             l2 = f"{(price/p['entry_price']-1)*100:+.2f}% (${pnl:+.2f}) | Entry {p['entry_price']:.6g} | Stop {p['stop_loss']:.6g}"
         else: l2 = "Not tracked by the bot"
-        lines += [f"{'🟢' if p and price >= p['entry_price'] else '⚪'} {coin} ${val:.2f}", l2, ""]
+        lines += [f"{'🟢' if p and price >= p['entry_price'] else '⚪'} {coin} ${val:.2f}", l2, f"RSI {rsi:.0f} | ➜ {v}" if rsi is not None else f"➜ {v}", ""]
     d = daily_row()
     lines += [f"💰 Total ${free + coins_val:.2f} | Cash ${free:.2f} | Coins ${coins_val:.2f}", f"Today PnL ${d['pnl']:+.2f}"]
     return "\n".join(lines)
@@ -524,7 +526,7 @@ def holdings_text():
 def _px(p): return f"{p:,.2f}" if p >= 100 else (f"{p:.4f}" if p >= 0.1 else f"{p:.6f}")
 
 def _table(title, rows):
-    h = f"{'#':<2} {'Coin':<7} {'Price':>10} {'24H Change':>10} {'Vol':>6}"
+    h = f"{'#':<2} {'Coin':<7} {'Price':>10} {'24H %':>10} {'Vol':>6}"
     body = "\n".join(f"{i:<2} {r[0][:7]:<7} {_px(r[3]):>10} {r[1]:>+9.1f}% {('$%.0fM' % (r[2]/1e6)):>6}" for i, r in enumerate(rows, 1))
     return f"<b>{title}</b>\n<pre>{h}\n{body}</pre>"
 
@@ -602,7 +604,7 @@ def chat_context():
 def groq_voice(model):
     def f(msgs):
         r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
-                          json={"model": model, "messages": msgs, "temperature": 0.4, "max_tokens": 900}, timeout=40)
+                          json={"model": model, "messages": msgs, "temperature": 0.4, "max_tokens": 900}, timeout=20)
         if r.status_code == 429: raise RuntimeError("rate limit, try again shortly")
         if not r.ok: raise RuntimeError(f"HTTP {r.status_code}")
         return (r.json()["choices"][0]["message"]["content"] or "").strip()
@@ -615,7 +617,7 @@ def gemini_voice():
         r = None
         for model in ("gemini-2.5-flash", "gemini-2.0-flash"):
             r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
-                              json={"system_instruction": {"parts": [{"text": sysm}]}, "contents": con, "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900}}, timeout=40)
+                              json={"system_instruction": {"parts": [{"text": sysm}]}, "contents": con, "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900}}, timeout=20)
             if r.ok or r.status_code not in (429, 404, 400, 503): break
         if r.status_code == 429: raise RuntimeError("rate limit, try again shortly")
         if not r.ok: raise RuntimeError(f"HTTP {r.status_code}")
@@ -638,17 +640,30 @@ def chat_room(text):
               "However, for buy/sell/hold questions on their specific open trades, use the real-time data provided below to format your answer as: My lean (BUY/WAIT/HOLD/SELL + one line), For, Against. "
               "Never promise profit; you are advisory only and cannot execute trades. "
               f"Real-time Bot Data: {chat_context()}")
-    msgs = [{"role": "system", "content": system}] + STATE["chat"][-10:] + [{"role": "user", "content": text}]
-    new = [{"role": "user", "content": text}]
-    for i, (name, fn) in enumerate(voices):
+    try: tg_api("sendChatAction", {"chat_id": TG_CHAT_ID, "action": "typing"})
+    except Exception: pass
+
+    def ask(name, fn):
         try:
-            ans = fn(msgs)
-            if not ans: raise RuntimeError("empty answer")
-            msgs.append({"role": "assistant", "content": f"[{name}] {ans[:1200]}"}); new.append(msgs[-1])
+            msgs = [{"role": "system", "content": system}] + STATE["chat"][-10:] + [{"role": "user", "content": text}]
+            return (name, fn(msgs) or None, None)
+        except Exception as e:
+            return (name, None, str(e)[:120])
+
+    results = [None] * len(voices)
+    with ThreadPoolExecutor(max_workers=len(voices)) as ex:
+        futures = [ex.submit(ask, name, fn) for name, fn in voices]
+        for i, f in enumerate(futures):
+            results[i] = f.result()
+
+    new = [{"role": "user", "content": text}]
+    for i, (name, ans, err) in enumerate(results):
+        if err:
+            note_error("chat", err); send_alert(f"💬 {name}\n⚠️ {err}")
+        else:
             kb = inline([[("🗑 Clear", "chat:new")]]) if i == len(voices) - 1 else None
             send_alert(f"💬 {name}\n{ans[:3500]}", kb)
-        except Exception as e:
-            note_error("chat", e); send_alert(f"💬 {name}\n⚠️ {str(e)[:120]}")
+            new.append({"role": "assistant", "content": f"[{name}] {ans[:1200]}"})
     STATE["chat"] = (STATE["chat"] + new)[-12:]
 
 # ---------------- COMMAND HANDLERS ----------------
@@ -658,7 +673,7 @@ def handle_command(txt):
     global BOT_PAUSED
     raw = txt.strip()
     low = raw.lower()
-    low = BUTTONS.get(low, low)                        # keyboard buttons → real commands
+    low = BUTTONS.get(low, low)
     cmd, _, arg = low.partition(" ")
 
     if cmd == "/start": ensure_keyboard(True); show_portfolio()
@@ -701,11 +716,11 @@ def handle_command(txt):
         except Exception as e: send_alert(f"❌ Manual buy error: {e}")
     elif not raw.startswith("/") and len(raw) >= 2:
         if STATE.get("chat_mode"):
-            _L.ctx = "chat"; chat_room(raw)                # chat ONLY in the room
+            _L.ctx = "chat"; chat_room(raw)
         else:
             base = raw.strip().upper()
             if 2 <= len(base) <= 10 and base.isalnum() and base not in STABLES and f"{base}/USDT" in exchange.markets:
-                send_alert(analyze_coin(f"{base}/USDT"))    # coin name → analysis
+                send_alert(analyze_coin(f"{base}/USDT"))
             else:
                 send_alert("Not in chat room. Type a coin name (e.g. SOL) for analysis, or press 💬 Chat to talk to the AI.")
     else: send_alert("Unknown command. Use the buttons or /start.")
@@ -725,6 +740,18 @@ def handle_callback(data, mid=None):
     elif data == "sys:audit": handle_command("/audit")
     elif data == "sys:gates": handle_command("/gates")
     elif data == "chat:new": STATE["chat"] = []; send_alert("🧹 Chat cleared.", inline([[("💼 Portfolio", "pf:r")]]))
+
+def _run_cmd_bg(text):
+    _L.ctx = "out"
+    try: handle_command(text)
+    except Exception as e: log(f"bg cmd err: {e}")
+    finally: _L.ctx = None
+
+def _run_cb_bg(data, mid):
+    _L.ctx = "out"
+    try: handle_callback(data, mid)
+    except Exception as e: log(f"bg cb err: {e}")
+    finally: _L.ctx = None
 
 def listen_telegram():
     last = None
@@ -750,19 +777,12 @@ def listen_telegram():
                     chat_id = str((cb.get("message") or {}).get("chat", {}).get("id", ""))
                     if chat_id == TG_CHAT_ID:
                         tg_api("answerCallbackQuery", {"callback_query_id": cb["id"]})
-                        _L.ctx = "out"
-                        try: handle_callback(cb.get("data", ""), (cb.get("message") or {}).get("message_id"))
-                        except Exception as e: log(f"TG cb {cb.get('data')} failed: {e}")
-                        finally: _L.ctx = None
+                        threading.Thread(target=_run_cb_bg, args=(cb.get("data", ""), (cb.get("message") or {}).get("message_id")), daemon=True).start()
                     continue
                 m = upd.get("message") or {}
                 if str(m.get("chat", {}).get("id", "")) != TG_CHAT_ID: continue
                 if m.get("text"):
-                    try:
-                        _L.ctx = "out"
-                        handle_command(m["text"])
-                    except Exception as e: log(f"TG cmd failed: {e}")
-                    finally: _L.ctx = None
+                    threading.Thread(target=_run_cmd_bg, args=(m["text"],), daemon=True).start()
         except Exception as e:
             log(f"TG Listener ERR: {e}"); time.sleep(5)
 
