@@ -612,8 +612,7 @@ def fake_risk_score(sym, t, o1h):
 
 def momentum_screener():
     """BTC-filtered + RSI-capped + AI-gated. Returns approved only."""
-    if not btc_ok():                       # ← NEW: same BTC gate as pullback
-        return []
+    if not btc_ok(): return []
     try: tickers = exchange.fetch_tickers()
     except Exception as e: log(f"momentum tickers err: {e}"); return []
     cheap = []
@@ -688,7 +687,7 @@ def momentum_scan():
 def scan_and_buy_momentum():
     """Auto-buy top approved momentum pick. ATR-based. Max 1 per day. BTC-filtered."""
     if not MOMENTUM_AUTO_BUY: return False
-    if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS or not btc_ok(): return False  # ← also BTC-gated
+    if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS or not btc_ok(): return False
 
     key = f"momo_count:{today()}"
     try: count = int(kv_get(key, 0) or 0)
@@ -863,9 +862,8 @@ def markets_page(n, force=False):
             if b and time.time() - b[3] < 900: lines.append(f"Best pullback: {b[0]} (24H {b[1]:+.1f}%, RSI {b[2]:.0f})")
             return "\n".join(lines)
         if n == 4:
-            # NEW: respect BTC filter in the display too
             if STATE.get("btc_blocked"):
-                bt = STATE.get("btc")
+                bt = STATE.get("btc") or (0, 0)
                 return (f"{hdr}\n<b>🚀 BUY-ADVICE</b>\n"
                         f"<pre>⏸ BTC filter is ON — new buying blocked.\n"
                         f"BTC RSI {bt[0]:.0f} | 1h {bt[1]:+.1f}%\n"
@@ -949,7 +947,7 @@ def analyze_coin_momentum(r):
             f"RSI 1h {r['rsi']:.0f} | 4h {r['rsi_4h']:.0f}\n"
             f"Flags: {', '.join(r['flags']) if r['flags'] else 'none'}\n"
             f"{ai_line}\n"
-            f"Advise only — auto-buy is handled by scan_and_buy_momentum (if armed).")
+            f"Advise only — auto-buy handled by scan_and_buy_momentum (if armed).")
 
 def stats_text():
     c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM trades")]; c.close()
@@ -961,13 +959,21 @@ def system_text():
     d = daily_row()
     try: momo_today = int(kv_get(f"momo_count:{today()}", 0) or 0)
     except Exception: momo_today = 0
+    chat_len = len(STATE.get("chat") or [])
     return (f"⚙️ SYSTEM\nTrading: {'PAUSED' if BOT_PAUSED else 'active'}\n"
             f"BTC filter: {'BLOCKING' if STATE['btc_blocked'] else 'ok'}\n"
             f"Open {len(get_positions())}/{MAX_OPEN_POSITIONS} | Today PnL ${d['pnl']:+.2f}\n"
-            f"Momentum buys: {momo_today}/{MOMENTUM_MAX_PER_DAY}")
+            f"Momentum buys: {momo_today}/{MOMENTUM_MAX_PER_DAY}\n"
+            f"Chat: {'ON' if STATE.get('chat_mode') else 'off'} · {chat_len} messages in history")
 
 def system_panel(mid=None):
-    show(system_text(), inline([[("⏸ Pause", "sys:pause"), ("▶️ Resume", "sys:resume")], [("📊 Stats", "sys:stats")], [("🩺 Audit", "sys:audit")], [("🛑 Break", "sys:break")], [("💼 Portfolio", "pf:r")]]), None, mid)
+    show(system_text(), inline([
+        [("⏸ Pause", "sys:pause"), ("▶️ Resume", "sys:resume")],
+        [("📊 Stats", "sys:stats"), ("🩺 Audit", "sys:audit")],
+        [("💬 Chat", "sys:chat"), ("🧹 Clear chat", "chat:new")],
+        [("🛑 Break", "sys:break")],
+        [("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0")],
+    ]), None, mid)
 
 def do_break():
     global BOT_PAUSED
@@ -1033,7 +1039,7 @@ def chat_room(text):
     for i, (name, ans, err) in enumerate(results):
         if err: note_error("chat", err); send_alert(f"💬 {name}\n⚠️ {err}")
         else:
-            kb = inline([[("🗑 Clear", "chat:new")]]) if i == len(voices) - 1 else None
+            kb = inline([[("🧹 Clear", "chat:new")]]) if i == len(voices) - 1 else None
             send_alert(f"💬 {name}\n{ans[:3500]}", kb)
             new.append({"role": "assistant", "content": f"[{name}] {ans[:1200]}"})
     STATE["chat"] = (STATE["chat"] + new)[-12:]
@@ -1053,7 +1059,10 @@ def handle_command(txt):
     elif cmd == "/chat":
         if STATE.get("chat_mode"): STATE["chat_mode"] = False; send_alert("🚪 Left chat room.")
         else: STATE["chat_mode"] = True; send_alert("💬 CHAT ROOM — you're in.\nPress 💬 Chat again to leave.")
-    elif cmd == "/newchat": STATE["chat"] = []; send_alert("🧹 Chat cleared.")
+    elif cmd in ("/newchat", "/clearchat"):
+        n = len(STATE.get("chat") or [])
+        STATE["chat"] = []
+        send_alert(f"🧹 Chat cleared ({n} messages removed).", inline([[("⚙️ System", "sys:panel"), ("💼 Portfolio", "pf:r")]]))
     elif cmd == "/stats": send_alert(stats_text())
     elif cmd == "/gates": send_alert(gates_text())
     elif cmd == "/balance":
@@ -1099,6 +1108,7 @@ def handle_callback(data, mid=None):
     elif data == "sys:break": handle_command("/break")
     elif data == "sys:audit": handle_command("/audit")
     elif data == "sys:gates": handle_command("/gates")
+    elif data == "sys:chat": handle_command("/chat")
     elif data.startswith("analyze:"):
         base = data.split(":", 1)[1].upper()
         sym = f"{base}/USDT"
@@ -1107,7 +1117,10 @@ def handle_callback(data, mid=None):
         elif sym in exchange.markets:
             show(analyze_coin(sym), inline([[("🔙 Buy list", "mk:4"), ("💼 Portfolio", "pf:r")]]), None, mid)
     elif data == "moms": show(momentum_text(), momentum_kb(), None, mid)
-    elif data == "chat:new": STATE["chat"] = []; send_alert("🧹 Chat cleared.", inline([[("💼 Portfolio", "pf:r")]]))
+    elif data == "chat:new":
+        n = len(STATE.get("chat") or [])
+        STATE["chat"] = []
+        send_alert(f"🧹 Chat cleared ({n} messages removed).", inline([[("⚙️ System", "sys:panel"), ("💼 Portfolio", "pf:r")]]))
 
 def _run_cmd_bg(text):
     _L.ctx = "out"
@@ -1186,7 +1199,7 @@ def run_bot():
                     last_scan = time.time()
                     scan_and_buy()               # pullback path
                     momentum_scan()              # refresh momentum cache (15-min gate)
-                    scan_and_buy_momentum()      # ← NEW: momentum buy path (60s gate via SCAN_SECONDS)
+                    scan_and_buy_momentum()      # momentum buy path
         except Exception as e: log(f"Loop Error: {e}")
         time.sleep(LOOP_SECONDS)
 
