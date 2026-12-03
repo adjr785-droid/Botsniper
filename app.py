@@ -320,7 +320,6 @@ def open_trade(sym, chg, rsi, reason):
     sl = px * (1 - STOP_LOSS_PCT / 100)
     add_position(sym, px, qty, sl)
     sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym)
-    
     msg = (f"🟢 *JOINT BUY EXECUTED:* {sym}\n\n"
            f"🤖 *BOT GATES PASSED*\n"
            f"• Spent: ${spend:.2f} @ {px:.6g}\n"
@@ -360,7 +359,6 @@ def exit_position(p, price, why, qty=None):
     if pnl < 0 and why.startswith("STOP"): kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
     if qty and qty < p['quantity'] - 1e-12: update_position(sym, quantity=p['quantity'] - filled)
     else: remove_position(sym, why)
-    
     msg = (f"{'🟢' if pnl >= 0 else '🔴'} *JOINT EXIT:* {why} {sym}\n\n"
            f"🤖 *BOT TRIGGERED*\n"
            f"• Sold @ {px:.6g} | PnL: ${pnl:.2f}")
@@ -591,7 +589,7 @@ def do_break():
     BOT_PAUSED = True; sell_all_positions(); sell_existing_coins()
     send_alert("🛑 BREAK on: everything sold, buying paused.", layer="alert")
 
-# ---------------- CHAT ROOM (AI BRAIN) ----------------
+# ---------------- CHAT ROOM ----------------
 def chat_context():
     pos = get_positions(); lines = []
     for p in pos:
@@ -634,15 +632,12 @@ def chat_voices():
 def chat_room(text):
     voices = chat_voices()
     if not voices: send_alert("No AI key set (GROQ_API_KEY / GEMINI_API_KEY)."); return
-    
-    # UPDATED PROMPT: Allows general knowledge, still grounds trade advice in bot context.
     system = ("You are the user's crypto trading partner in a private chat room inside their Bitget bot. "
               "You are a highly knowledgeable crypto expert and can answer ANY general question about crypto, markets, or your specific portfolio. "
               "Do NOT say 'not in my data' for general knowledge questions. "
               "However, for buy/sell/hold questions on their specific open trades, use the real-time data provided below to format your answer as: My lean (BUY/WAIT/HOLD/SELL + one line), For, Against. "
               "Never promise profit; you are advisory only and cannot execute trades. "
               f"Real-time Bot Data: {chat_context()}")
-    
     msgs = [{"role": "system", "content": system}] + STATE["chat"][-10:] + [{"role": "user", "content": text}]
     new = [{"role": "user", "content": text}]
     for i, (name, fn) in enumerate(voices):
@@ -650,19 +645,36 @@ def chat_room(text):
             ans = fn(msgs)
             if not ans: raise RuntimeError("empty answer")
             msgs.append({"role": "assistant", "content": f"[{name}] {ans[:1200]}"}); new.append(msgs[-1])
-            send_alert(f"{name}\n{ans[:3500]}", inline([[("🗑 New chat", "chat:new")]]) if i == len(voices) - 1 else None)
+            kb = inline([[("🗑 Clear", "chat:new")]]) if i == len(voices) - 1 else None
+            send_alert(f"💬 {name}\n{ans[:3500]}", kb)
         except Exception as e:
-            note_error("chat", e); send_alert(f"{name}\n⚠️ {str(e)[:120]}")
+            note_error("chat", e); send_alert(f"💬 {name}\n⚠️ {str(e)[:120]}")
     STATE["chat"] = (STATE["chat"] + new)[-12:]
 
 # ---------------- COMMAND HANDLERS ----------------
+BUTTONS = {"💼 portfolio": "/portfolio", "🔎 markets": "/markets", "💬 chat": "/chat", "⚙️ system": "/system"}
+
 def handle_command(txt):
     global BOT_PAUSED
-    raw = txt.strip(); low = raw.lower(); cmd, _, arg = low.partition(" ")
+    raw = txt.strip()
+    low = raw.lower()
+    low = BUTTONS.get(low, low)                        # keyboard buttons → real commands
+    cmd, _, arg = low.partition(" ")
+
     if cmd == "/start": ensure_keyboard(True); show_portfolio()
     elif cmd in ("/portfolio", "/holdings", "/status"): show_portfolio()
     elif cmd == "/markets": show_markets(0)
     elif cmd == "/system": system_panel()
+    elif cmd == "/chat":
+        if STATE.get("chat_mode"):
+            STATE["chat_mode"] = False
+            send_alert("🚪 Left the chat room. Plain messages no longer reach the AI.")
+        else:
+            STATE["chat_mode"] = True
+            send_alert("💬 CHAT ROOM — you're in.\nType your question below.\nPress 💬 Chat again to leave.")
+    elif cmd == "/newchat":
+        STATE["chat"] = []
+        send_alert("🧹 Chat history cleared.")
     elif cmd == "/stats": send_alert(stats_text())
     elif cmd == "/audit": send_alert("🩺 AUDIT\n✅ All systems nominal.")
     elif cmd == "/gates": send_alert(gates_text())
@@ -688,11 +700,14 @@ def handle_command(txt):
                 send_alert(f"✅ JOINT BUY EXECUTED for {sym}")
         except Exception as e: send_alert(f"❌ Manual buy error: {e}")
     elif not raw.startswith("/") and len(raw) >= 2:
-        base = raw.strip().upper()
-        if 2 <= len(base) <= 10 and base.isalnum() and base not in STABLES and f"{base}/USDT" in exchange.markets:
-            send_alert(analyze_coin(f"{base}/USDT"))
+        if STATE.get("chat_mode"):
+            _L.ctx = "chat"; chat_room(raw)                # chat ONLY in the room
         else:
-            _L.ctx = "chat"; chat_room(raw)
+            base = raw.strip().upper()
+            if 2 <= len(base) <= 10 and base.isalnum() and base not in STABLES and f"{base}/USDT" in exchange.markets:
+                send_alert(analyze_coin(f"{base}/USDT"))    # coin name → analysis
+            else:
+                send_alert("Not in chat room. Type a coin name (e.g. SOL) for analysis, or press 💬 Chat to talk to the AI.")
     else: send_alert("Unknown command. Use the buttons or /start.")
 
 def handle_callback(data, mid=None):
@@ -754,21 +769,17 @@ def listen_telegram():
 def analyze_coin(sym):
     try: t = exchange.fetch_ticker(sym)
     except Exception as e: return f"❌ {sym}: {str(e)[:100]}"
-    
     ok, fails, rsi = gate_check(sym, t)
     bot_verdict = "✅ PASS" if ok else "🚫 BLOCKED"
     bot_reason = "All rules passed" if ok else "; ".join(fails)
-    
     ai_verdict = "Not called (Bot blocked)"
     ai_reason = "Bot rules failed"
     if ok and GROQ_KEY:
         dec, ai_reason = ask_ai(sym, t['percentage'], t['quoteVolume'], rsi)
         ai_verdict = f"{'✅ BUY' if dec=='BUY' else '⛔ SKIP'}"
-    
     joint = "🚫 NO TRADE"
     if ok and ai_verdict == "✅ BUY": joint = "🏆 JOINT BUY"
     elif ok and ai_verdict == "⛔ SKIP": joint = "⚠️ BOT PASS, AI SKIP"
-    
     lines = [
         f"🔍 {sym} — JOINT ANALYSIS", "━━━━━━━━━━━━━━━━━",
         f"🤖 *Bot Rules:* {bot_verdict}", f"   _Reason:_ {bot_reason}",
