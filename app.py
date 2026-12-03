@@ -112,8 +112,23 @@ def note_error(kind, e=None):
 
 def tg_api(method, body):
     if not TG_TOKEN: return {}
-    try: return requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=10).json()
-    except Exception as e: log(f"TG {method} ERR: {e}"); return {}
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=10)
+        try: data = r.json()
+        except Exception: data = {}
+        if not r.ok or not data.get("ok"):
+            log(f"TG {method} FAILED HTTP {r.status_code}: {data.get('description', r.text[:250])}")
+        return data
+    except Exception as e:
+        log(f"TG {method} ERR: {e}")
+        return {}
+
+def prepare_telegram_polling():
+    """Long polling cannot run while a webhook is active; remove it before starting the listener."""
+    if not TG_TOKEN: return
+    r = tg_api("deleteWebhook", {"drop_pending_updates": False})
+    if r.get("ok"): log("Telegram webhook cleared; long polling enabled.")
+    else: log("Telegram webhook setup could not be verified; check the Telegram API log above.")
 
 def show(text, kb=None, mode=None, mid=None):
     """THE FIXED DISPLAY: one message that is edited in place (Portfolio, Markets pages, System) instead of a new message every time."""
@@ -305,13 +320,16 @@ def market_sell(sym, qty):
     return px, filled
 
 def position_size():
-    """Trade in multiples of 5 USDT (risk sizing rounded down, at least 5). Leftover funds under 5 but at least 1.02 USDT are traded as one small order; under 1.02 nothing is traded."""
-    eq = equity(); free = math.floor(float(exchange.fetch_balance()['free'].get('USDT', 0) or 0) * 100) / 100
+    """Size within both the calculated risk budget and available USDT; never force a minimum that exceeds the risk cap."""
+    eq = equity()
+    if eq <= 0: return 0.0
+    free = math.floor(float(exchange.fetch_balance()['free'].get('USDT', 0) or 0) * 100) / 100
     if free < MIN_ORDER_USDT: return 0.0
-    if free < STEP_USDT: return free                                   # use the small remainder
     target = min((eq * RISK_PER_TRADE_PCT / 100) / (STOP_LOSS_PCT / 100), eq * MAX_TRADE_PCT_OF_EQUITY / 100)
-    spend = max(STEP_USDT, math.floor(target / STEP_USDT) * STEP_USDT)
-    return round(min(spend, math.floor(free / STEP_USDT) * STEP_USDT), 2)
+    budget = min(target, free)
+    if budget < MIN_ORDER_USDT: return 0.0
+    spend = math.floor(budget / STEP_USDT) * STEP_USDT if budget >= STEP_USDT else budget
+    return round(spend, 2) if spend >= MIN_ORDER_USDT else 0.0
 
 def open_trade(sym, chg, rsi, reason):
     spend = position_size()
@@ -832,34 +850,57 @@ def handle_callback(data, mid=None):
 
 def listen_telegram():
     last = None
+    if not TG_TOKEN or not TG_CHAT_ID:
+        log("Telegram listener disabled: TG_TOKEN or TG_CHAT_ID is missing.")
+        return
     while True:
         STATE["hb_tg"] = time.time()
         try:
-            url = f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates?timeout=30" + (f"&offset={last+1}" if last is not None else "")
-            r = requests.get(url, timeout=35).json()
-            if not r.get("ok"): time.sleep(5); continue
-            for upd in r["result"]:
+            params = {"timeout": 30}
+            if last is not None: params["offset"] = last + 1
+            response = requests.get(f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates", params=params, timeout=35)
+            try: r = response.json()
+            except Exception: r = {}
+            if response.status_code == 409:
+                log("TG getUpdates HTTP 409: another bot instance is polling this token, or a webhook is still active. Stop duplicate instances.")
+                time.sleep(10); continue
+            if not response.ok or not r.get("ok"):
+                log(f"TG getUpdates FAILED HTTP {response.status_code}: {r.get('description', response.text[:250])}")
+                time.sleep(5); continue
+            for upd in r.get("result", []):
                 last = upd["update_id"]
                 cb = upd.get("callback_query")
                 if cb:
-                    if str((cb.get("message") or {}).get("chat", {}).get("id", "")) == TG_CHAT_ID:        # only YOUR chat
-                        try: requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/answerCallbackQuery", json={"callback_query_id": cb["id"]}, timeout=5)
-                        except Exception: pass
+                    chat_id = str((cb.get("message") or {}).get("chat", {}).get("id", ""))
+                    if chat_id == TG_CHAT_ID:
+                        tg_api("answerCallbackQuery", {"callback_query_id": cb["id"]})
                         _L.ctx = "out"
-                        try: handle_callback(cb.get("data", ""), (cb.get("message") or {}).get("message_id"))
-                        finally: _L.ctx = None
+                        try:
+                            handle_callback(cb.get("data", ""), (cb.get("message") or {}).get("message_id"))
+                        except Exception as e:
+                            log(f"TG callback {cb.get('data')} failed: {e}")
+                            note_error("telegram callback", e)
+                            send_alert(f"⚠️ Button action failed: {str(e)[:180]}", layer="out")
+                        finally:
+                            _L.ctx = None
                     continue
                 m = upd.get("message") or {}
-                if str(m.get("chat", {}).get("id", "")) != TG_CHAT_ID: continue      # ignore everyone else
+                if str(m.get("chat", {}).get("id", "")) != TG_CHAT_ID: continue
                 if m.get("text"):
                     try:
                         _L.ctx = "out"
-                        try: handle_command(m["text"])
-                        finally: was_chat = getattr(_L, "ctx", None) == "chat"; _L.ctx = None
+                        handle_command(m["text"])
                         if m["text"].strip().startswith("/") or m["text"].strip().lower() in BUTTONS:
-                            tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": m.get("message_id")})      # old outputs/commands are deleted automatically
-                    except Exception as e: log(f"cmd err: {e}"); note_error("command", e)
-        except Exception as e: log(f"TG Listener ERR: {e}"); time.sleep(5)
+                            tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": m.get("message_id")})
+                    except Exception as e:
+                        log(f"TG command '{m['text'][:80]}' failed: {e}")
+                        note_error("telegram command", e)
+                        send_alert(f"⚠️ Command failed: {str(e)[:180]}", layer="out")
+                    finally:
+                        _L.ctx = None
+        except Exception as e:
+            log(f"TG Listener ERR: {e}")
+            time.sleep(5)
 
 # ---------------- MAIN ENGINE ----------------
 def run_bot():
@@ -900,5 +941,6 @@ if __name__ == "__main__":
     log("=== STARTING APP ===")
     for k, v in (("TG_TOKEN", TG_TOKEN), ("TG_CHAT_ID", TG_CHAT_ID), ("GROQ_API_KEY", GROQ_KEY), ("BITGET_API_PASSPHRASE", API_PASSPHRASE)):
         if not v: log(f"WARNING: {k} is missing!")
+    prepare_telegram_polling()
     threading.Thread(target=supervisor, daemon=True).start()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
