@@ -1,4 +1,4 @@
-import os, re, math, html, time, sqlite3, requests, ccxt, threading
+import os, re, json, math, html, time, sqlite3, requests, ccxt, threading
 from flask import Flask
 
 # ---------------- CONFIGURATION (environment) ----------------
@@ -57,14 +57,48 @@ LOCK = threading.RLock()
 
 def log(*a): print(*a, flush=True)
 
-def send_alert(msg, kb=None, mode=None):
-    if not TG_TOKEN or not TG_CHAT_ID: return
-    try:
-        body = {"chat_id": TG_CHAT_ID, "text": str(msg)[:4000]}
-        if kb: body["reply_markup"] = kb
-        if mode: body["parse_mode"] = mode
-        requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", json=body, timeout=8)
-    except Exception as e: log(f"TG SEND ERR: {e}")
+_L = threading.local()          # ctx: "out" while answering a tap/command, "chat" inside the chat room, None for the engine (alerts)
+ALERT_KEEP = 6                  # the alerts layer shows the last 6 alerts in ONE message
+
+def raw_send(msg, kb=None, mode=None):
+    if not TG_TOKEN or not TG_CHAT_ID: return None
+    body = {"chat_id": TG_CHAT_ID, "text": str(msg)[:4000]}
+    if kb: body["reply_markup"] = kb
+    if mode: body["parse_mode"] = mode
+    r = tg_api("sendMessage", body)
+    return (r.get("result") or {}).get("message_id") if r.get("ok") else None
+
+def nav_kb(): return inline([[("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0"), ("⚙️ System", "sys:panel")]])
+
+def alert_layer(msg, kb=None):
+    """LAYER 1 (alerts): ONE message holding the last alerts. A new alert is sent fresh (so the phone rings) and the previous alerts message is deleted automatically."""
+    try: ring = json.loads(kv_get("alert_ring", "[]") or "[]")
+    except Exception: ring = []
+    ring = (ring + [f"{time.strftime('%H:%M', time.gmtime(time.time() + 3600))} {str(msg).strip()[:450]}"])[-ALERT_KEEP:]
+    kv_set("alert_ring", json.dumps(ring, ensure_ascii=False))
+    text = "🔔 ALERTS (latest last)\n" + "\n──────\n".join(ring)
+    while len(text) > 3900 and len(ring) > 1: ring = ring[1:]; text = "🔔 ALERTS (latest last)\n" + "\n──────\n".join(ring)
+    old = kv_get("alert_mid")
+    mid = raw_send(text, kb if kb and "keyboard" in kb else inline([[("🗑 Clear", "al:clear")]]))
+    if mid:
+        kv_set("alert_mid", mid)
+        if old: tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)})
+
+def send_alert(msg, kb=None, mode=None, layer=None):
+    """Routes every message to a layer: alerts (engine events), output (answers to taps/commands, edited in place) or chat (the chat room)."""
+    ctx = getattr(_L, "ctx", None)
+    layer = layer or ("chat" if ctx == "chat" else "out" if ctx == "out" else "alert")
+    if layer == "chat": raw_send(msg, kb, mode)
+    elif layer == "out": show(msg, None if (kb and "keyboard" in kb) else (kb or nav_kb()), mode)
+    else: alert_layer(msg, kb)
+
+def ensure_keyboard(force=False):
+    """The bottom buttons: one small permanent message carries them."""
+    if kv_get("kb_mid") and not force: return
+    old = kv_get("kb_mid"); mid = raw_send("⌨️ Menu", KEYBOARD)
+    if mid:
+        kv_set("kb_mid", mid)
+        if old: tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)})
 
 def note_error(kind, e=None):
     """Circuit breaker + rate-limit monitor: 5 real errors in 10 minutes pause new buying (stops keep working)."""
@@ -74,7 +108,7 @@ def note_error(kind, e=None):
     STATE["errors"] = [x for x in STATE["errors"] if now - x < BREAKER_WINDOW] + [now]
     if len(STATE["errors"]) >= BREAKER_ERRORS and not STATE["breaker"]:
         STATE["breaker"] = True; global BOT_PAUSED; BOT_PAUSED = True
-        send_alert(f"🛑 CIRCUIT BREAKER: {BREAKER_ERRORS} errors in 10 minutes (last: {kind}). New buying is paused; stops still work. Send /resume when fixed.")
+        send_alert(f"🛑 CIRCUIT BREAKER: {BREAKER_ERRORS} errors in 10 minutes (last: {kind}). New buying is paused; stops still work. Send /resume when fixed.", layer="alert")
 
 def tg_api(method, body):
     if not TG_TOKEN: return {}
@@ -288,7 +322,7 @@ def open_trade(sym, chg, rsi, reason):
     sl = px * (1 - STOP_LOSS_PCT / 100)
     add_position(sym, px, qty, sl)
     sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym)
-    send_alert(f"🟢 BUY {sym}\nSpent ${spend:.2f} @ {px:.6g}\n24H {chg:+.1f}% | RSI {rsi:.0f}\nStop {sl:.6g} ({'verified on exchange' if sid else 'NOT confirmed on exchange, bot watching'}) | Target +{TP1_PCT}%\n🧠 {reason}")
+    send_alert(f"🟢 BUY {sym}\nSpent ${spend:.2f} @ {px:.6g}\n24H {chg:+.1f}% | RSI {rsi:.0f}\nStop {sl:.6g} ({'verified on exchange' if sid else 'NOT confirmed on exchange, bot watching'}) | Target +{TP1_PCT}%\n🧠 {reason}", layer="alert")
     return True
 
 # ---------------- VERIFIED EXCHANGE STOP ----------------
@@ -318,13 +352,13 @@ def exit_position(p, price, why, qty=None):
     sym = p['symbol']; q = qty if qty else p['quantity']
     px, filled = market_sell(sym, q)
     if px is None:
-        send_alert(f"⚠️ SELL NOT CONFIRMED for {sym}; position remains tracked and will be checked again.")
+        send_alert(f"⚠️ SELL NOT CONFIRMED for {sym}; position remains tracked and will be checked again.", layer="alert")
         return
     pnl = (px - p['entry_price']) * filled; record_pnl(pnl); log_trade(sym, p['entry_price'], px, filled, pnl, why)
     if pnl < 0 and why.startswith("STOP"): kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
     if qty and qty < p['quantity'] - 1e-12: update_position(sym, quantity=p['quantity'] - filled)
     else: remove_position(sym, why)
-    send_alert(f"{'🟢' if pnl >= 0 else '🔴'} {why} {sym} @ {px:.6g}\nPnL: ${pnl:.2f}")
+    send_alert(f"{'🟢' if pnl >= 0 else '🔴'} {why} {sym} @ {px:.6g}\nPnL: ${pnl:.2f}", layer="alert")
 
 def manage_positions():
     pos = get_positions()
@@ -337,7 +371,7 @@ def manage_positions():
             price = exchange.fetch_ticker(sym)['last']; coin = sym.split('/')[0]
             if totals is not None and float(totals.get(coin, 0) or 0) * price < 1.0:      # sold by the exchange stop
                 pnl = (p['stop_loss'] - p['entry_price']) * p['quantity']; record_pnl(pnl); log_trade(sym, p['entry_price'], p['stop_loss'], p['quantity'], pnl, "exchange stop"); kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600) if pnl < 0 else None; remove_position(sym, "exchange stop")
-                send_alert(f"🔴 STOP HIT {sym} (exchange order)\nPnL about ${pnl:.2f}"); continue
+                send_alert(f"🔴 STOP HIT {sym} (exchange order)\nPnL about ${pnl:.2f}", layer="alert"); continue
             peak = max(p['peak_price'] or p['entry_price'], price)
             if peak != p['peak_price']: update_position(sym, peak_price=peak)
             if not p['tp1_done']:
@@ -448,8 +482,8 @@ def sell_existing_coins():
                 if px is None: failed.append(coin); continue
                 remove_position(sym, "sold"); sold.append(f"{coin} (~${filled*px:.2f})")
             except Exception as e: failed.append(coin); log(f"sell existing err {coin}: {e}")
-        if sold: send_alert("🔴 SOLD COINS:\n" + ", ".join(sold))
-        if failed: send_alert("⚠️ Could not sell: " + ", ".join(failed))
+        if sold: send_alert("🔴 SOLD COINS:\n" + ", ".join(sold), layer="alert")
+        if failed: send_alert("⚠️ Could not sell: " + ", ".join(failed), layer="alert")
         if not sold and not failed: send_alert("No coins to sell.")
     except Exception as e: send_alert(f"⚠️ Sell error: {str(e)[:100]}")
 
@@ -470,7 +504,7 @@ def adopt_untracked():
             except Exception: pass
             sl = min(entry, price) * (1 - STOP_LOSS_PCT / 100)
             add_position(sym, entry, amount, sl); place_stop(sym, amount, sl); adopted.append(f"{coin}@{entry:.6g}")
-        if adopted: send_alert("🔄 Now tracking with a stop: " + ", ".join(adopted))
+        if adopted: send_alert("🔄 Now tracking with a stop: " + ", ".join(adopted), layer="alert")
     except Exception as e: log(f"adopt err {e}")
 
 def sell_all_positions():
@@ -478,7 +512,7 @@ def sell_all_positions():
     for p in get_positions():
         try: exit_position(p, 0, "SELL ALL"); n += 1
         except Exception as e: log(f"sellall err {e}")
-    send_alert(f"Done. Sold {n} tracked position(s).")
+    send_alert(f"Done. Sold {n} tracked position(s).", layer="alert")
 
 # ---------------- HOLDINGS / MARKETS SCREENS ----------------
 def verdict(sym):
@@ -579,9 +613,9 @@ def do_break():
     if rc:
         try:
             usdt = float(exchange.fetch_balance()['free'].get('USDT', 0) or 0) * 0.99
-            if usdt >= 5: exchange.create_market_buy_order(f"{rc}/USDT", round(usdt, 2)); send_alert(f"🛡 Moved ${usdt:.2f} into reserve {rc}.")
+            if usdt >= 5: exchange.create_market_buy_order(f"{rc}/USDT", round(usdt, 2)); send_alert(f"🛡 Moved ${usdt:.2f} into reserve {rc}.", layer="alert")
         except Exception as e: send_alert(f"⚠️ Reserve buy failed: {str(e)[:100]}")
-    send_alert("🛑 BREAK on: everything sold, buying paused. /resume to trade again.")
+    send_alert("🛑 BREAK on: everything sold, buying paused. /resume to trade again.", layer="alert")
 
 def reserve_cmd(arg):
     arg = arg.strip().upper()
@@ -662,7 +696,7 @@ def periodic_reports():
         kv_set("summary_day", today()); d = daily_row(); c = conn(); n = c.execute("SELECT COUNT(*), COALESCE(SUM(pnl),0) FROM trades WHERE ts>=?", (int(time.time()) - 86400,)).fetchone(); c.close()
         send_alert(f"🌙 DAILY SUMMARY {today()}\nTrades closed: {n[0]} | PnL ${n[1]:+.2f}\nOpen positions: {len(get_positions())}\n" + stats_text())
     if HOURLY_BALANCE and time.time() - float(kv_get("hour_t", 0) or 0) >= 3600:
-        kv_set("hour_t", time.time()); send_alert("⏰ HOURLY\n" + holdings_text())
+        kv_set("hour_t", time.time()); d = daily_row(); send_alert(f"⏰ Hourly: equity ${equity():.2f} | today PnL ${d['pnl']:+.2f} | open {len(get_positions())}"); show_portfolio()
 
 # ---------------- SYSTEM AUDIT + SELF-HEALING ----------------
 def audit_system(heal=True):
@@ -734,8 +768,8 @@ def run_audit(manual=False):
     new = {k: v for k, v in issues.items() if k not in STATE["audit_open"]}
     gone = [k for k in STATE["audit_open"] if k not in issues]
     STATE["audit_open"] = issues
-    if healed: send_alert("🩺 AUDIT HEALED:\n- " + "\n- ".join(healed))
-    if new:
+    if healed and not manual: send_alert("🩺 AUDIT HEALED:\n- " + "\n- ".join(healed))
+    if new and not manual:
         diag = ai_diagnose(new) if not manual else ""
         send_alert("🩺 AUDIT PROBLEMS:\n- " + "\n- ".join(new.values()) + (f"\n🧠 {diag}" if diag else ""))
     if gone and not manual: send_alert("✅ Resolved: " + ", ".join(gone))
@@ -747,15 +781,15 @@ BUTTONS = {"💼 portfolio": "/portfolio", "🔎 markets": "/markets", "💬 cha
 def handle_command(txt):
     global BOT_PAUSED
     raw = txt.strip(); low = raw.lower(); low = BUTTONS.get(low, low); cmd, _, arg = low.partition(" ")
-    if cmd == "/start": send_alert("🤖 Sniper Bot ready. Use the buttons below.\n/portfolio /markets /chat /system\n/stats /audit /gates /pause /resume /reserve /break /sellall /sellexisting /confirm", KEYBOARD)
+    if cmd == "/start": ensure_keyboard(True); show_portfolio()
     elif cmd in ("/portfolio", "/holdings", "/status"): show_portfolio()
     elif cmd == "/markets": show_markets(0)
     elif cmd == "/system": system_panel()
     elif cmd == "/stats": send_alert(stats_text())
     elif cmd == "/audit": run_audit(manual=True)
     elif cmd == "/gates": send_alert(gates_text())
-    elif cmd == "/chat": STATE["chat_mode"] = True; send_alert("💬 CHAT ROOM\nJust type your question. Groq, Gemini and GPT-OSS answer in turn and remember the conversation. /newchat starts over.")
-    elif cmd == "/newchat": STATE["chat"] = []; send_alert("🗑 New chat.")
+    elif cmd == "/chat": STATE["chat_mode"] = True; _L.ctx = "chat"; send_alert("💬 CHAT ROOM\nJust type your question. Groq, Gemini and GPT-OSS answer in turn and remember the conversation. /newchat starts over.")
+    elif cmd == "/newchat": STATE["chat"] = []; _L.ctx = "chat"; send_alert("🗑 New chat.")
     elif cmd == "/balance":
         try: send_alert(f"💰 Free USDT: ${exchange.fetch_balance()['free'].get('USDT', 0):.2f}")
         except Exception as e: send_alert(f"❌ Bitget API error: {str(e)[:150]}")
@@ -772,8 +806,11 @@ def handle_command(txt):
                 elif a == "/break": do_break()
                 else: sell_existing_coins()
         else: send_alert("Nothing to confirm.")
-    elif not raw.startswith("/") and len(raw) >= 2: chat_room(raw)      # plain words go to the three AIs
+    elif not raw.startswith("/") and len(raw) >= 2: _L.ctx = "chat"; chat_room(raw)      # plain words go to the three AIs
     else: send_alert("Unknown command. Use the buttons or /start.")
+
+def show_alert_cleared(mid):
+    if mid: tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": "🔔 ALERTS\nCleared."})
 
 def handle_callback(data, mid=None):
     """Navigation buttons edit the SAME display message (mid) instead of posting new ones."""
@@ -791,6 +828,7 @@ def handle_callback(data, mid=None):
     elif data == "sys:audit": handle_command("/audit")
     elif data == "sys:gates": handle_command("/gates")
     elif data == "chat:new": handle_command("/newchat")
+    elif data == "al:clear": kv_set("alert_ring", "[]"); show_alert_cleared(mid)
 
 def listen_telegram():
     last = None
@@ -807,14 +845,19 @@ def listen_telegram():
                     if str((cb.get("message") or {}).get("chat", {}).get("id", "")) == TG_CHAT_ID:        # only YOUR chat
                         try: requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/answerCallbackQuery", json={"callback_query_id": cb["id"]}, timeout=5)
                         except Exception: pass
-                        handle_callback(cb.get("data", ""), (cb.get("message") or {}).get("message_id"))
+                        _L.ctx = "out"
+                        try: handle_callback(cb.get("data", ""), (cb.get("message") or {}).get("message_id"))
+                        finally: _L.ctx = None
                     continue
                 m = upd.get("message") or {}
                 if str(m.get("chat", {}).get("id", "")) != TG_CHAT_ID: continue      # ignore everyone else
                 if m.get("text"):
                     try:
-                        handle_command(m["text"])
-                        if m["text"].strip().lower() in BUTTONS: tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": m.get("message_id")})      # keep the chat clean: the display is edited in place
+                        _L.ctx = "out"
+                        try: handle_command(m["text"])
+                        finally: was_chat = getattr(_L, "ctx", None) == "chat"; _L.ctx = None
+                        if m["text"].strip().startswith("/") or m["text"].strip().lower() in BUTTONS:
+                            tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": m.get("message_id")})      # old outputs/commands are deleted automatically
                     except Exception as e: log(f"cmd err: {e}"); note_error("command", e)
         except Exception as e: log(f"TG Listener ERR: {e}"); time.sleep(5)
 
@@ -825,7 +868,7 @@ def run_bot():
     if rc: EXCLUDE_COINS.add(rc)
     if SELL_LEFTOVERS: sell_existing_coins()
     elif ADOPT_UNTRACKED: adopt_untracked()
-    send_alert("🚀 Bot started.", KEYBOARD); last_scan = 0
+    ensure_keyboard(); send_alert("🚀 Bot started."); last_scan = 0
     while True:
         STATE["hb_engine"] = time.time()
         try:
