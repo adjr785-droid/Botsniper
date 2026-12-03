@@ -44,6 +44,15 @@ AUDIT_SECONDS = 300             # self-audit every 5 minutes
 HANG_RESTART = os.getenv("HANG_RESTART", "1") == "1"   # restart the process if the engine hangs for 10 minutes (Render restarts it)
 STABLES = {'USDT', 'USDC', 'DAI', 'FDUSD', 'TUSD', 'USDD', 'USDE'}
 
+# ---------------- MOMENTUM SCREENER (advise-only, never trades) ----------------
+MOMENTUM_SCAN_SECONDS   = 900        # internal scan every 15 min
+MOMENTUM_STABLE_SCANS   = 2          # post only after BUY-ADVICE held 2 scans (~30 min)
+MOMENTUM_TOP_N          = 5          # coins shown in /momentum
+MOMENTUM_MIN_VOLUME     = 20_000_000 # hard reject below $20M 24h volume (fakes live here)
+MOMENTUM_MIN_SCORE      = 60         # momentum floor for BUY-ADVICE
+MOMENTUM_MAX_FAKE_RISK  = 40         # fake-pump risk ceiling for BUY-ADVICE
+MOMENTUM_MAX_CANDIDATES = 40         # OHLCV-call cap before scoring
+
 exchange = ccxt.bitget({
     'apiKey': API_KEY, 'secret': API_SECRET, 'password': API_PASSPHRASE,
     'enableRateLimit': True,
@@ -53,6 +62,7 @@ app = Flask(__name__)
 BOT_PAUSED = False
 PENDING = {"action": None, "t": 0}
 STATE = {"gates": [], "gate_fails": {}, "audit_open": {}, "hb_engine": time.time(), "hb_tg": time.time(), "last_audit": 0, "chat": [], "btc_blocked": None, "errors": [], "rl": [], "breaker": False, "best": None, "last_stop_check": 0, "chat_mode": False}
+STATE.update({"momentum": [], "momentum_streak": {}, "momentum_missed": {}, "momentum_posted": set(), "momentum_last_scan": 0})
 LOCK = threading.RLock()
 
 def log(*a): print(*a, flush=True)
@@ -806,8 +816,12 @@ def handle_command(txt):
     elif cmd == "/stats": send_alert(stats_text())
     elif cmd == "/audit": run_audit(manual=True)
     elif cmd == "/gates": send_alert(gates_text())
-    elif cmd == "/chat": STATE["chat_mode"] = True; _L.ctx = "chat"; send_alert("💬 CHAT ROOM\nJust type your question. Groq, Gemini and GPT-OSS answer in turn and remember the conversation. /newchat starts over.")
-    elif cmd == "/newchat": STATE["chat"] = []; _L.ctx = "chat"; send_alert("🗑 New chat.")
+    elif cmd == "/momentum": show(momentum_text(), momentum_kb())
+    elif cmd == "/analyze":
+        base = arg.strip().upper()
+        if not base: send_alert("Usage: /analyze BTC  (or just type the coin name)")
+        elif f"{base}/USDT" not in exchange.markets: send_alert(f"No {base}/USDT market.")
+        else: send_alert(analyze_coin(f"{base}/USDT"))
     elif cmd == "/balance":
         try: send_alert(f"💰 Free USDT: ${exchange.fetch_balance()['free'].get('USDT', 0):.2f}")
         except Exception as e: send_alert(f"❌ Bitget API error: {str(e)[:150]}")
@@ -824,7 +838,12 @@ def handle_command(txt):
                 elif a == "/break": do_break()
                 else: sell_existing_coins()
         else: send_alert("Nothing to confirm.")
-    elif not raw.startswith("/") and len(raw) >= 2: _L.ctx = "chat"; chat_room(raw)      # plain words go to the three AIs
+    elif not raw.startswith("/") and len(raw) >= 2:
+        base = raw.strip().upper()
+        if 2 <= len(base) <= 10 and base.isalnum() and base not in STABLES and f"{base}/USDT" in exchange.markets:
+            send_alert(analyze_coin(f"{base}/USDT"))          # coin name typed → analysis card
+        else:
+            _L.ctx = "chat"; chat_room(raw)                    # anything else → three-AI chat (unchanged)
     else: send_alert("Unknown command. Use the buttons or /start.")
 
 def show_alert_cleared(mid):
@@ -846,6 +865,12 @@ def handle_callback(data, mid=None):
     elif data == "sys:audit": handle_command("/audit")
     elif data == "sys:gates": handle_command("/gates")
     elif data == "chat:new": handle_command("/newchat")
+    elif data.startswith("analyze:"):
+        base = data.split(":", 1)[1].upper()
+        if f"{base}/USDT" in exchange.markets:
+            show(analyze_coin(f"{base}/USDT"), inline([[("🔙 Momentum", "moms"), ("💼 Portfolio", "pf:r")]]), None, mid)
+    elif data == "moms":
+        show(momentum_text(), momentum_kb(), None, mid)
     elif data == "al:clear": kv_set("alert_ring", "[]"); show_alert_cleared(mid)
 
 def listen_telegram():
@@ -902,6 +927,239 @@ def listen_telegram():
             log(f"TG Listener ERR: {e}")
             time.sleep(5)
 
+# ================== MOMENTUM SCREENER + COIN ANALYZER (ADVISE-ONLY) ==================
+# Nothing below places an order, moves a stop, or touches positions/trades/daily tables.
+# It only reads tickers + OHLCV and posts text.
+
+def _ema(vals, n):
+    if len(vals) < n: return None
+    k = 2 / (n + 1); e = sum(vals[:n]) / n
+    for v in vals[n:]: e = v * k + e * (1 - k)
+    return e
+
+def _atr(ohlcv, n=14):
+    if len(ohlcv) < n + 1: return None
+    trs = [max(ohlcv[i][2]-ohlcv[i][3], abs(ohlcv[i][2]-ohlcv[i-1][4]), abs(ohlcv[i][3]-ohlcv[i-1][4])) for i in range(1, len(ohlcv))]
+    return sum(trs[-n:]) / n if trs else None
+
+def _adx(ohlcv, n=14):
+    if len(ohlcv) < 2 * n + 1: return None
+    trs, pdm, ndm = [], [], []
+    for i in range(1, len(ohlcv)):
+        h, l, pc = ohlcv[i][2], ohlcv[i][3], ohlcv[i-1][4]
+        ph, pl = ohlcv[i-1][2], ohlcv[i-1][3]
+        up, dn = h - ph, pl - l
+        pdm.append(up if up > dn and up > 0 else 0)
+        ndm.append(dn if dn > up and dn > 0 else 0)
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    def _ws(x):
+        s = sum(x[:n]); out = [s]
+        for v in x[n:]: s = s - s / n + v; out.append(s)
+        return out
+    a, p, nm = _ws(trs), _ws(pdm), _ws(ndm)
+    dxs = []
+    for i in range(len(a)):
+        if a[i] == 0: continue
+        pdi, ndi = 100 * p[i] / a[i], 100 * nm[i] / a[i]
+        if pdi + ndi == 0: continue
+        dxs.append(100 * abs(pdi - ndi) / (pdi + ndi))
+    return sum(dxs[-n:]) / n if len(dxs) >= n else None
+
+def _obv_slope(ohlcv, n=10):
+    if len(ohlcv) < n + 1: return None
+    obv, obvs = 0, []
+    for i in range(1, len(ohlcv)):
+        c, pc, v = ohlcv[i][4], ohlcv[i-1][4], ohlcv[i][5]
+        obv += v if c > pc else (-v if c < pc else 0)
+        obvs.append(obv)
+    if len(obvs) < n: return None
+    xs, ys = list(range(n)), obvs[-n:]
+    mx, my = sum(xs) / n, sum(ys) / n
+    num = sum((xs[i] - mx) * (ys[i] - my) for i in range(n))
+    den = sum((xs[i] - mx) ** 2 for i in range(n))
+    return num / den if den else 0
+
+def momentum_score(sym, t, o1h, o4h):
+    """Deterministic 0-100. Pure read-only scoring."""
+    if not o1h or len(o1h) < 50: return 0, {}
+    closes = [c[4] for c in o1h]
+    price = t.get('last') or closes[-1]
+    pct = t.get('percentage') or 0
+    rsi = rsi_wilder(closes)
+    adx = _adx(o1h, 14)
+    e20, e50 = _ema(closes, 20), _ema(closes, 50)
+    trend_ok = bool(e20 and e50 and e20 > e50)
+    trend_4h = False
+    if o4h and len(o4h) >= 20:
+        e4 = _ema([c[4] for c in o4h], 20)
+        trend_4h = bool(e4 and price > e4)
+    vols = [c[5] for c in o1h[-24:]]
+    vol_ratio = 1.0
+    if len(vols) >= 24:
+        a, b = sum(vols[:12]) / 12, sum(vols[12:]) / 12
+        if a > 0: vol_ratio = b / a
+    obv_up = (_obv_slope(o1h, 10) or 0) > 0
+
+    s = 0
+    if trend_ok: s += 20
+    if trend_4h: s += 10
+    if adx and adx > 25: s += 15
+    elif adx and adx > 20: s += 8
+    if rsi:
+        if 55 <= rsi <= 75: s += 15
+        elif 50 <= rsi < 55 or 75 < rsi <= 80: s += 8
+    if 0 < pct <= 25:
+        s += 15 if pct >= 5 else 10
+    elif 25 < pct <= 40: s += 5
+    if vol_ratio >= 2.0: s += 15
+    elif vol_ratio >= 1.3: s += 10
+    elif vol_ratio >= 1.0: s += 5
+    if obv_up: s += 10
+    return min(100, s), {"rsi": rsi, "adx": adx, "trend": trend_ok, "trend_4h": trend_4h, "vol_ratio": vol_ratio, "obv_up": obv_up}
+
+def fake_risk_score(sym, t, o1h):
+    """Deterministic 0-100 (higher = faker). Any `hard` flag = auto-reject regardless of score."""
+    flags, risk, hard = [], 0, False
+    pct = t.get('percentage') or 0
+    vol = t.get('quoteVolume') or 0
+    bid, ask = t.get('bid'), t.get('ask')
+    if vol < MOMENTUM_MIN_VOLUME:
+        flags.append(f"vol ${vol/1e6:.1f}M"); hard = True
+    if bid and ask and ask > 0:
+        sp = (ask - bid) / ask * 100
+        if sp > GATE_MAX_SPREAD_PCT: flags.append(f"spread {sp:.2f}%"); hard = True
+    if o1h:
+        c = o1h[-1]; upper = c[2] - max(c[1], c[4])
+        if c[4] > 0 and upper / c[4] * 100 > 2.0: flags.append("upper wick"); hard = True
+        if len(o1h) >= 2:
+            d1h = (o1h[-1][4] / o1h[-2][4] - 1) * 100
+            if d1h < 0 and pct > 15: flags.append("1h reversal"); hard = True
+        rsi = rsi_wilder([c[4] for c in o1h])
+        if rsi and rsi > 80: flags.append(f"RSI {rsi:.0f}"); risk += 15
+    if pct > 50:
+        flags.append(f"24h +{pct:.0f}%"); risk += 25
+    return min(100, risk), hard, flags
+
+def analyze_coin(sym):
+    """Full card for one coin. Read-only, no orders, no state mutation."""
+    try: t = exchange.fetch_ticker(sym)
+    except Exception as e: return f"❌ {sym}: {str(e)[:100]}"
+    try:
+        o1h = exchange.fetch_ohlcv(sym, '1h', limit=100)
+        o4h = exchange.fetch_ohlcv(sym, '4h', limit=50)
+    except Exception as e: return f"❌ OHLCV {sym}: {str(e)[:100]}"
+    ms, comp = momentum_score(sym, t, o1h, o4h)
+    fr, hard, flags = fake_risk_score(sym, t, o1h)
+    if hard: v = "⛔ AVOID (hard flag)"
+    elif ms >= MOMENTUM_MIN_SCORE and fr <= MOMENTUM_MAX_FAKE_RISK: v = "✅ BUY-ADVICE"
+    elif ms >= MOMENTUM_MIN_SCORE: v = "⚠️ WATCH (risk)"
+    elif ms >= 40: v = "⏸ WAIT (momentum weak)"
+    else: v = "⛔ AVOID (no momentum)"
+    atr = _atr(o1h, 14); price = t.get('last') or 0
+    if atr and price > 0:
+        stop, target = price - 2 * atr, price + 3 * atr
+        levels = f"Stop {stop:.6g} ({(stop/price-1)*100:+.2f}%) | Target {target:.6g} ({(target/price-1)*100:+.2f}%)"
+    else: levels = "Levels unavailable (no ATR)"
+    pct = t.get('percentage') or 0; rsi = comp.get('rsi'); adx = comp.get('adx')
+    lines = [f"🔍 {sym} — ANALYZE", "━━━━━━━━━━━━━━━━━",
+             f"Verdict: {v}   (M {ms} / Risk {fr})",
+             f"Price ${price:.6g} | 24h {pct:+.1f}%"]
+    if rsi is not None: lines.append(f"RSI {rsi:.0f}" + (f" | ADX {adx:.0f}" if adx else ""))
+    if comp.get('trend'): lines.append(f"Trend EMA20>EMA50 ✅ | 4h {'✅' if comp.get('trend_4h') else '—'}")
+    lines.append(f"Volume {(comp.get('vol_ratio') or 1.0):.1f}× avg | OBV {'rising ✅' if comp.get('obv_up') else 'flat/falling'}")
+    lines.append(levels)
+    lines.append("Flags: " + (", ".join(flags) if flags else "none"))
+    if v.startswith("✅") and GROQ_KEY:
+        try:
+            dec, reason = ask_ai(sym, pct, t.get('quoteVolume') or 0, rsi or 50)
+            lines.append(f"🧠 AI: {'SKIP — ' + reason if dec == 'SKIP' else reason}"[:200])
+        except Exception as e: log(f"analyze ai err: {e}")
+    return "\n".join(lines)
+
+def momentum_screener():
+    """Cheap pass → OHLCV scoring → top N. Read-only."""
+    try: tickers = exchange.fetch_tickers()
+    except Exception as e: log(f"momentum tickers err: {e}"); return []
+    cheap = []
+    for sym, t in tickers.items():
+        base = sym.split('/')[0]
+        if not sym.endswith('/USDT') or ':' in sym: continue
+        if base in STABLES or base in EXCLUDE_COINS: continue
+        if re.search(r'\d+[LS]$', base): continue
+        pct, vol = t.get('percentage'), t.get('quoteVolume') or 0
+        if pct is None or pct < 3 or vol < MOMENTUM_MIN_VOLUME: continue
+        cheap.append((sym, t))
+    cheap.sort(key=lambda x: x[1].get('quoteVolume') or 0, reverse=True)
+    out = []
+    for sym, t in cheap[:MOMENTUM_MAX_CANDIDATES]:
+        try:
+            o1h = exchange.fetch_ohlcv(sym, '1h', limit=60)
+            o4h = exchange.fetch_ohlcv(sym, '4h', limit=30)
+            ms, comp = momentum_score(sym, t, o1h, o4h)
+            if ms < 30: continue
+            fr, hard, flags = fake_risk_score(sym, t, o1h)
+            if hard: continue
+            out.append({"sym": sym, "score": ms, "risk": fr, "pct": t.get('percentage') or 0, "flags": flags})
+        except Exception as e: log(f"momentum score {sym}: {e}")
+    out.sort(key=lambda x: x["score"], reverse=True)
+    return out[:MOMENTUM_TOP_N]
+
+def momentum_scan():
+    """Background: internal 15-min gate. Posts only NEW stable BUY-ADVICE picks."""
+    if time.time() - STATE.get("momentum_last_scan", 0) < MOMENTUM_SCAN_SECONDS: return
+    STATE["momentum_last_scan"] = time.time()
+    if not trading_allowed(): return
+    try: top = momentum_screener()
+    except Exception as e: log(f"momentum_scan err: {e}"); return
+    STATE["momentum"] = top
+    current = {r["sym"] for r in top if r["score"] >= MOMENTUM_MIN_SCORE and r["risk"] <= MOMENTUM_MAX_FAKE_RISK}
+    streak_old = STATE.get("momentum_streak", {})
+    streak_new = {sym: streak_old.get(sym, 0) + 1 for sym in current}
+    STATE["momentum_streak"] = streak_new
+    posted = STATE.get("momentum_posted", set())
+    for r in top:
+        sym = r["sym"]
+        if sym in posted: continue
+        if streak_new.get(sym, 0) >= MOMENTUM_STABLE_SCANS:
+            posted.add(sym)
+            reason = ", ".join(r["flags"]) if r["flags"] else "clean"
+            send_alert(
+                f"🚀 NEW STABLE PICK: {sym}\n"
+                f"Momentum {r['score']}/100 | Fake-risk {r['risk']}/100\n"
+                f"24h {r['pct']:+.1f}% | {reason}\n"
+                f"Held BUY-ADVICE for {streak_new[sym]} scans (~{streak_new[sym]*MOMENTUM_SCAN_SECONDS//60} min)\n"
+                f"Type the coin name for the full card.",
+                layer="alert")
+    missed_old = STATE.get("momentum_missed", {})
+    missed_new = {}
+    for sym in list(posted):
+        if sym not in current:
+            missed_new[sym] = missed_old.get(sym, 0) + 1
+            if missed_new[sym] >= 2:
+                posted.discard(sym)
+                send_alert(f"⬇️ {sym} dropped off stable list.", layer="alert")
+        else: missed_new[sym] = 0
+    STATE["momentum_missed"] = missed_new; STATE["momentum_posted"] = posted
+
+def momentum_text():
+    rows = STATE.get("momentum") or []
+    if not rows:
+        return "🚀 MOMENTUM\nNo scan yet — the bot scans every 15 min. Try again shortly."
+    lines = [f"🚀 MOMENTUM — top {len(rows)} (last scan {time.strftime('%H:%M', time.gmtime())} UTC)"]
+    for i, r in enumerate(rows, 1):
+        v = "✅ BUY-ADVICE" if r["score"] >= MOMENTUM_MIN_SCORE and r["risk"] <= MOMENTUM_MAX_FAKE_RISK else \
+            "⚠️ WATCH" if r["score"] >= MOMENTUM_MIN_SCORE else \
+            "⏸ WAIT" if r["score"] >= 40 else "⛔ AVOID"
+        lines.append(f"{i}. {r['sym'].split('/')[0]:<8} M {r['score']:>3}  R {r['risk']:>3}  {r['pct']:+6.1f}%  {v}")
+    lines.append("\nTap a coin to analyze:")
+    return "\n".join(lines)
+
+def momentum_kb():
+    rows = STATE.get("momentum") or []
+    buttons = [[(f"🔍 {r['sym'].split('/')[0]}", f"analyze:{r['sym'].split('/')[0]}")] for r in rows[:5]]
+    buttons.append([("💼 Portfolio", "pf:r"), ("⚙️ System", "sys:panel")])
+    return inline(buttons)
+
 # ---------------- MAIN ENGINE ----------------
 def run_bot():
     init_db(); exchange.load_markets()
@@ -917,6 +1175,7 @@ def run_bot():
                 manage_positions(); verify_stops(); periodic_reports()
                 if time.time() - STATE["last_audit"] >= AUDIT_SECONDS: run_audit()
                 if time.time() - last_scan >= SCAN_SECONDS: last_scan = time.time(); scan_and_buy()
+                momentum_scan()   # internal 15-min gate; read-only; posts only new stable picks
         except Exception as e: log(f"Loop Error: {e}"); note_error("loop", e)
         time.sleep(LOOP_SECONDS)
 
