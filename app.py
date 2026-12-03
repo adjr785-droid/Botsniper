@@ -1,4 +1,4 @@
-import os, re, math, time, sqlite3, requests, ccxt, threading
+import os, re, math, html, time, sqlite3, requests, ccxt, threading
 from flask import Flask
 
 # ---------------- CONFIGURATION (environment) ----------------
@@ -75,6 +75,23 @@ def note_error(kind, e=None):
     if len(STATE["errors"]) >= BREAKER_ERRORS and not STATE["breaker"]:
         STATE["breaker"] = True; global BOT_PAUSED; BOT_PAUSED = True
         send_alert(f"🛑 CIRCUIT BREAKER: {BREAKER_ERRORS} errors in 10 minutes (last: {kind}). New buying is paused; stops still work. Send /resume when fixed.")
+
+def tg_api(method, body):
+    if not TG_TOKEN: return {}
+    try: return requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=10).json()
+    except Exception as e: log(f"TG {method} ERR: {e}"); return {}
+
+def show(text, kb=None, mode=None, mid=None):
+    """THE FIXED DISPLAY: one message that is edited in place (Portfolio, Markets pages, System) instead of a new message every time."""
+    mid = mid or kv_get("disp_mid")
+    body = {"chat_id": TG_CHAT_ID, "text": str(text)[:4000]}
+    if kb: body["reply_markup"] = kb
+    if mode: body["parse_mode"] = mode
+    if mid:
+        r = tg_api("editMessageText", {**body, "message_id": int(mid)})
+        if r.get("ok") or "not modified" in str(r.get("description", "")): return
+    r = tg_api("sendMessage", body)
+    if r.get("ok"): kv_set("disp_mid", r["result"]["message_id"])
 
 def inline(rows): return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in r] for r in rows]}
 
@@ -503,22 +520,39 @@ def _table(title, rows):
     body = "\n".join(f"{i:<2} {r[0][:7]:<7} {_px(r[3]):>10} {r[1]:>+9.1f}% {('$%.0fM' % (r[2]/1e6)):>6}" for i, r in enumerate(rows, 1))
     return f"<b>{title}</b>\n<pre>{h}\n{body}</pre>"
 
-def markets_text():
-    """HTML: two separate tables (Gainers, Losers) ranked by 24H Change."""
+MK_PAGES = ["Gainers", "Losers", "Gates", "BTC"]
+
+def market_rows(force=False):
+    c = STATE.get("mk")
+    if c and not force and time.time() - c[0] < 30: return c[1]
+    rows = []
+    for sym, x in exchange.fetch_tickers().items():
+        base = sym.split('/')[0]
+        if sym.endswith('/USDT') and ':' not in sym and base not in STABLES and (x.get('quoteVolume') or 0) > MIN_VOLUME_USDT and x.get('percentage') is not None and x.get('last'):
+            rows.append((base, x['percentage'], x['quoteVolume'], x['last']))
+    STATE["mk"] = (time.time(), rows); return rows
+
+def markets_page(n, force=False):
+    """One page of the Markets window: Gainers, Losers, Gates, BTC. Returns HTML."""
+    n %= len(MK_PAGES)
     try:
-        t = exchange.fetch_tickers(); rows = []
-        for sym, x in t.items():
-            base = sym.split('/')[0]
-            if sym.endswith('/USDT') and ':' not in sym and base not in STABLES and (x.get('quoteVolume') or 0) > MIN_VOLUME_USDT and x.get('percentage') is not None and x.get('last'):
-                rows.append((base, x['percentage'], x['quoteVolume'], x['last']))
-        up = sorted([r for r in rows if r[1] > 0], key=lambda r: r[1], reverse=True)[:8]; dn = sorted([r for r in rows if r[1] < 0], key=lambda r: r[1])[:8]
-        out = ["🔎 <b>MARKETS</b>", _table("📈 Gainers", up), _table("📉 Losers", dn)]
-        bt = STATE.get("btc")
-        if bt: out.append(f"₿ BTC RSI {bt[0]:.0f} | 1h {bt[1]:+.1f}% | {'buying BLOCKED' if STATE['btc_blocked'] else 'buying allowed'}")
-        b = STATE.get("best")
-        if b and time.time() - b[3] < 900: out.append(f"Best setup now: {b[0]} (24H {b[1]:+.1f}%, RSI {b[2]:.0f})")
-        return "\n".join(out)
-    except Exception as e: return f"❌ Markets error: {str(e)[:120]}"
+        if n == 0: return "🔎 <b>MARKETS</b> · 1/4\n" + _table("📈 Gainers", sorted([r for r in market_rows(force) if r[1] > 0], key=lambda r: r[1], reverse=True)[:8])
+        if n == 1: return "🔎 <b>MARKETS</b> · 2/4\n" + _table("📉 Losers", sorted([r for r in market_rows(force) if r[1] < 0], key=lambda r: r[1])[:8])
+        if n == 2: return "🔎 <b>MARKETS</b> · 3/4\n<pre>" + html.escape(gates_text()) + "</pre>"
+        bt = STATE.get("btc"); b = STATE.get("best")
+        lines = ["🔎 <b>MARKETS</b> · 4/4", "<b>₿ BTC</b>"]
+        lines.append(f"RSI {bt[0]:.0f} | 1h {bt[1]:+.1f}% | {'buying BLOCKED' if STATE['btc_blocked'] else 'buying allowed'}" if bt else "No BTC data yet.")
+        if b and time.time() - b[3] < 900: lines.append(f"Best setup now: {b[0]} (24H {b[1]:+.1f}%, RSI {b[2]:.0f})")
+        return "\n".join(lines)
+    except Exception as e: return f"❌ Markets error: {html.escape(str(e)[:120])}"
+
+def mk_kb(n):
+    n %= len(MK_PAGES); p, q = (n - 1) % len(MK_PAGES), (n + 1) % len(MK_PAGES)
+    return inline([[("◀ " + MK_PAGES[p], f"mk:{p}"), (f"{n+1}/{len(MK_PAGES)}", f"mk:{n}"), (MK_PAGES[q] + " ▶", f"mk:{q}")], [("🔄 Refresh", f"mkr:{n}")]])
+
+def show_markets(n=0, mid=None, force=False): show(markets_page(n, force), mk_kb(n), "HTML", mid)
+
+def show_portfolio(mid=None): show(holdings_text(), inline([[("🔄 Refresh", "pf:r"), ("⚙️ System", "sys:panel")]]), None, mid)
 
 def stats_text():
     c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM trades")]; c.close()
@@ -533,8 +567,8 @@ def system_text():
             f"Errors (10 min): {len([x for x in STATE['errors'] if now-x < BREAKER_WINDOW])} | Rate-limit hits (1 h): {len([x for x in STATE['rl'] if now-x < 3600])}\n"
             f"Reserve: {kv_get('reserve') or 'none'}")
 
-def system_panel():
-    send_alert(system_text(), inline([[("⏸ Pause", "sys:pause"), ("▶️ Resume", "sys:resume")], [("📊 Stats", "sys:stats"), ("📋 Status", "sys:status")], [("🩺 Audit", "sys:audit"), ("🚦 Gates", "sys:gates")], [("🛑 Break (sell all)", "sys:break")]]))
+def system_panel(mid=None):
+    show(system_text(), inline([[("⏸ Pause", "sys:pause"), ("▶️ Resume", "sys:resume")], [("📊 Stats", "sys:stats"), ("📋 Status", "sys:status")], [("🩺 Audit", "sys:audit"), ("🚦 Gates", "sys:gates")], [("🛑 Break (sell all)", "sys:break")], [("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0")]]), None, mid)
 
 # ---------------- RESERVE + BREAK ----------------
 def do_break():
@@ -714,8 +748,8 @@ def handle_command(txt):
     global BOT_PAUSED
     raw = txt.strip(); low = raw.lower(); low = BUTTONS.get(low, low); cmd, _, arg = low.partition(" ")
     if cmd == "/start": send_alert("🤖 Sniper Bot ready. Use the buttons below.\n/portfolio /markets /chat /system\n/stats /audit /gates /pause /resume /reserve /break /sellall /sellexisting /confirm", KEYBOARD)
-    elif cmd in ("/portfolio", "/holdings", "/status"): send_alert(holdings_text(), KEYBOARD)
-    elif cmd == "/markets": send_alert(markets_text(), KEYBOARD, "HTML")
+    elif cmd in ("/portfolio", "/holdings", "/status"): show_portfolio()
+    elif cmd == "/markets": show_markets(0)
     elif cmd == "/system": system_panel()
     elif cmd == "/stats": send_alert(stats_text())
     elif cmd == "/audit": run_audit(manual=True)
@@ -741,11 +775,18 @@ def handle_command(txt):
     elif not raw.startswith("/") and len(raw) >= 2: chat_room(raw)      # plain words go to the three AIs
     else: send_alert("Unknown command. Use the buttons or /start.")
 
-def handle_callback(data):
-    if data == "sys:pause": handle_command("/pause")
+def handle_callback(data, mid=None):
+    """Navigation buttons edit the SAME display message (mid) instead of posting new ones."""
+    if mid: kv_set("disp_mid", mid)
+    if data.startswith("mk:") or data.startswith("mkr:"):
+        try: n = int(data.split(":")[1])
+        except Exception: n = 0
+        show_markets(n, mid, force=data.startswith("mkr:"))
+    elif data in ("pf:r", "sys:status"): show_portfolio(mid)
+    elif data == "sys:panel": system_panel(mid)
+    elif data == "sys:pause": handle_command("/pause")
     elif data == "sys:resume": handle_command("/resume")
     elif data == "sys:stats": handle_command("/stats")
-    elif data == "sys:status": handle_command("/portfolio")
     elif data == "sys:break": handle_command("/break")
     elif data == "sys:audit": handle_command("/audit")
     elif data == "sys:gates": handle_command("/gates")
@@ -766,12 +807,14 @@ def listen_telegram():
                     if str((cb.get("message") or {}).get("chat", {}).get("id", "")) == TG_CHAT_ID:        # only YOUR chat
                         try: requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/answerCallbackQuery", json={"callback_query_id": cb["id"]}, timeout=5)
                         except Exception: pass
-                        handle_callback(cb.get("data", ""))
+                        handle_callback(cb.get("data", ""), (cb.get("message") or {}).get("message_id"))
                     continue
                 m = upd.get("message") or {}
                 if str(m.get("chat", {}).get("id", "")) != TG_CHAT_ID: continue      # ignore everyone else
                 if m.get("text"):
-                    try: handle_command(m["text"])
+                    try:
+                        handle_command(m["text"])
+                        if m["text"].strip().lower() in BUTTONS: tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": m.get("message_id")})      # keep the chat clean: the display is edited in place
                     except Exception as e: log(f"cmd err: {e}"); note_error("command", e)
         except Exception as e: log(f"TG Listener ERR: {e}"); time.sleep(5)
 
