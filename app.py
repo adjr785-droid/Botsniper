@@ -45,6 +45,31 @@ AUDIT_SECONDS = 300
 HANG_RESTART = os.getenv("HANG_RESTART", "1") == "1"
 STABLES = {'USDT', 'USDC', 'DAI', 'FDUSD', 'TUSD', 'USDD', 'USDE'}
 
+# ---------------- MOMENTUM STRATEGY ----------------
+MOMENTUM_SCAN_SECONDS   = 900
+MOMENTUM_TOP_N          = 5
+MOMENTUM_AI_POOL        = 8
+MOMENTUM_MIN_VOLUME     = 20_000_000
+MOMENTUM_MIN_SCORE      = 60
+MOMENTUM_MAX_FAKE_RISK  = 40
+MOMENTUM_MAX_CANDIDATES = 40
+MOMENTUM_MAX_RSI_1H     = 63.0
+MOMENTUM_MAX_RSI_4H     = 65.0
+MOMENTUM_MAX_24H        = 25.0
+MOMENTUM_AI_GATE        = True
+MOMENTUM_AUTO_BUY       = True
+MOMENTUM_RISK_PCT       = 0.4
+MOMENTUM_ATR_STOP_MULT  = 2.0
+MOMENTUM_ATR_TP1_MULT   = 3.0
+MOMENTUM_MAX_STOP_PCT   = 5.0
+MOMENTUM_MIN_RR         = 1.2
+MOMENTUM_MAX_PER_DAY    = 1
+MOMENTUM_TP1_SELL_FRACTION = 0.4
+MOMENTUM_TRAIL_PCT      = 2.0
+MOMENTUM_ANTI_CHASE_PRICE = 0.005
+MOMENTUM_ANTI_CHASE_24H   = 1.0
+MOMENTUM_RSI_DRIFT_MAX    = 5.0
+
 exchange = ccxt.bitget({
     'apiKey': API_KEY, 'secret': API_SECRET, 'password': API_PASSPHRASE,
     'enableRateLimit': True,
@@ -53,7 +78,10 @@ exchange = ccxt.bitget({
 app = Flask(__name__)
 BOT_PAUSED = False
 PENDING = {"action": None, "t": 0}
-STATE = {"gates": [], "gate_fails": {}, "audit_open": {}, "hb_engine": time.time(), "hb_tg": time.time(), "last_audit": 0, "chat": [], "btc_blocked": None, "errors": [], "rl": [], "breaker": False, "best": None, "last_stop_check": 0, "chat_mode": False}
+STATE = {"gates": [], "audit_open": {}, "hb_engine": time.time(), "hb_tg": time.time(),
+         "chat": [], "btc_blocked": None, "errors": [], "rl": [], "breaker": False,
+         "best": None, "last_stop_check": 0, "chat_mode": False,
+         "momentum": [], "momentum_last_scan": 0}
 LOCK = threading.RLock()
 
 def log(*a): print(*a, flush=True)
@@ -104,7 +132,7 @@ def note_error(kind, e=None):
     STATE["errors"] = [x for x in STATE["errors"] if now - x < BREAKER_WINDOW] + [now]
     if len(STATE["errors"]) >= BREAKER_ERRORS and not STATE["breaker"]:
         STATE["breaker"] = True; global BOT_PAUSED; BOT_PAUSED = True
-        send_alert(f"🛑 CIRCUIT BREAKER: {BREAKER_ERRORS} errors in 10 minutes (last: {kind}). New buying is paused.", layer="alert")
+        send_alert(f"🛑 CIRCUIT BREAKER: {BREAKER_ERRORS} errors in 10 min (last: {kind}). Buying paused.", layer="alert")
 
 def tg_api(method, body):
     if not TG_TOKEN: return {}
@@ -121,7 +149,6 @@ def prepare_telegram_polling():
     if not TG_TOKEN: return
     r = tg_api("deleteWebhook", {"drop_pending_updates": False})
     if r.get("ok"): log("Telegram webhook cleared.")
-    else: log("Telegram webhook setup could not be verified.")
 
 def show(text, kb=None, mode=None, mid=None):
     mid = mid or kv_get("disp_mid")
@@ -143,8 +170,9 @@ def conn():
 def init_db():
     c = conn()
     c.execute('''CREATE TABLE IF NOT EXISTS positions (symbol TEXT PRIMARY KEY, entry_price REAL, quantity REAL, stop_loss REAL, peak_price REAL, opened_at INTEGER, tp1_done INTEGER DEFAULT 0)''')
-    try: c.execute("ALTER TABLE positions ADD COLUMN tp1_done INTEGER DEFAULT 0")
-    except Exception: pass
+    for col, typ in [("tp1_done", "INTEGER DEFAULT 0"), ("tp1_price", "REAL"), ("trail_pct", "REAL"), ("kind", "TEXT DEFAULT 'pullback'")]:
+        try: c.execute(f"ALTER TABLE positions ADD COLUMN {col} {typ}")
+        except Exception: pass
     c.execute('''CREATE TABLE IF NOT EXISTS daily (day TEXT PRIMARY KEY, start_equity REAL, pnl REAL)''')
     c.execute('''CREATE TABLE IF NOT EXISTS trades (ts INTEGER, symbol TEXT, entry REAL, exit REAL, qty REAL, pnl REAL, reason TEXT)''')
     c.execute('''CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)''')
@@ -158,8 +186,13 @@ def log_trade(sym, entry, px, qty, pnl, reason):
     c = conn(); c.execute("INSERT INTO trades VALUES (?,?,?,?,?,?,?)", (int(time.time()), sym, entry, px, qty, pnl, reason)); c.commit(); c.close()
 def get_positions():
     c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM positions")]; c.close(); return rows
-def add_position(sym, entry, qty, sl):
-    c = conn(); c.execute("INSERT OR REPLACE INTO positions (symbol,entry_price,quantity,stop_loss,peak_price,opened_at,tp1_done) VALUES (?,?,?,?,?,?,0)", (sym, entry, qty, sl, entry, int(time.time()))); c.commit(); c.close()
+
+def add_position(sym, entry, qty, sl, tp1_price=None, trail_pct=None, kind="pullback"):
+    c = conn()
+    c.execute("INSERT OR REPLACE INTO positions (symbol,entry_price,quantity,stop_loss,peak_price,opened_at,tp1_done,tp1_price,trail_pct,kind) VALUES (?,?,?,?,?,?,0,?,?,?)",
+              (sym, entry, qty, sl, entry, int(time.time()), tp1_price, trail_pct, kind))
+    c.commit(); c.close()
+
 def update_position(sym, **kw):
     if not kw: return
     c = conn(); c.execute(f"UPDATE positions SET {','.join(k+'=?' for k in kw)} WHERE symbol=?", (*kw.values(), sym)); c.commit(); c.close()
@@ -208,6 +241,54 @@ def rsi_wilder(closes, n=14):
         ag = (ag * (n - 1) + max(0, x)) / n; al = (al * (n - 1) + max(0, -x)) / n
     return 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
 
+def _ema(vals, n):
+    if len(vals) < n: return None
+    k = 2 / (n + 1); e = sum(vals[:n]) / n
+    for v in vals[n:]: e = v * k + e * (1 - k)
+    return e
+
+def _atr(ohlcv, n=14):
+    if len(ohlcv) < n + 1: return None
+    trs = [max(ohlcv[i][2]-ohlcv[i][3], abs(ohlcv[i][2]-ohlcv[i-1][4]), abs(ohlcv[i][3]-ohlcv[i-1][4])) for i in range(1, len(ohlcv))]
+    return sum(trs[-n:]) / n if trs else None
+
+def _adx(ohlcv, n=14):
+    if len(ohlcv) < 2 * n + 1: return None
+    trs, pdm, ndm = [], [], []
+    for i in range(1, len(ohlcv)):
+        h, l, pc = ohlcv[i][2], ohlcv[i][3], ohlcv[i-1][4]
+        ph, pl = ohlcv[i-1][2], ohlcv[i-1][3]
+        up, dn = h - ph, pl - l
+        pdm.append(up if up > dn and up > 0 else 0)
+        ndm.append(dn if dn > up and dn > 0 else 0)
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    def _ws(x):
+        s = sum(x[:n]); out = [s]
+        for v in x[n:]: s = s - s / n + v; out.append(s)
+        return out
+    a, p, nm = _ws(trs), _ws(pdm), _ws(ndm)
+    dxs = []
+    for i in range(len(a)):
+        if a[i] == 0: continue
+        pdi, ndi = 100 * p[i] / a[i], 100 * nm[i] / a[i]
+        if pdi + ndi == 0: continue
+        dxs.append(100 * abs(pdi - ndi) / (pdi + ndi))
+    return sum(dxs[-n:]) / n if len(dxs) >= n else None
+
+def _obv_slope(ohlcv, n=10):
+    if len(ohlcv) < n + 1: return None
+    obv, obvs = 0, []
+    for i in range(1, len(ohlcv)):
+        c, pc, v = ohlcv[i][4], ohlcv[i-1][4], ohlcv[i][5]
+        obv += v if c > pc else (-v if c < pc else 0)
+        obvs.append(obv)
+    if len(obvs) < n: return None
+    xs, ys = list(range(n)), obvs[-n:]
+    mx, my = sum(xs) / n, sum(ys) / n
+    num = sum((xs[i] - mx) * (ys[i] - my) for i in range(n))
+    den = sum((xs[i] - mx) ** 2 for i in range(n))
+    return num / den if den else 0
+
 def check_setup(sym):
     try:
         closes = [x[4] for x in exchange.fetch_ohlcv(sym, '1h', limit=60)]
@@ -229,14 +310,14 @@ def btc_ok():
         STATE["btc_blocked"] = not ok; STATE["btc"] = (rsi, drop); return ok
     except Exception as e:
         note_error("btc", e)
-        if STATE.get("btc_blocked") is not True: send_alert("⚠️ BTC safety data unavailable; new buying blocked.")
+        if STATE.get("btc_blocked") is not True: send_alert("⚠️ BTC data unavailable; new buying blocked.")
         STATE["btc_blocked"] = True; STATE["btc"] = None; return False
 
 def ask_ai(symbol, change, volume, rsi):
     if not GROQ_KEY: return "BUY", "No AI key (rules only)"
     prompt = (f"Coin: {symbol}. 24h change: {change:.1f}%. Volume: ${volume/1e6:.1f}M. 1h RSI: {rsi:.1f}. "
               f"The bot's hard rule blocks buying if RSI > {RSI_MAX}. "
-              "As an AI risk manager, independently verify the RSI. If it indicates overbought conditions (> 65), reply SKIP. "
+              "As an AI risk manager, independently verify the RSI. If overbought (> 65), reply SKIP. "
               "Otherwise, evaluate if a small long trade is reasonable or a pump-and-dump. "
               "Reply EXACTLY as:\nDECISION: BUY or SKIP\nREASON: one short sentence")
     try:
@@ -249,6 +330,25 @@ def ask_ai(symbol, change, volume, rsi):
         return (m.group(1) if m else "SKIP"), reason
     except Exception as e:
         log(f"AI ERR: {e}"); return "SKIP", "AI unavailable"
+
+def ask_ai_momentum(symbol, change, volume, rsi_1h, rsi_4h, score, risk):
+    if not GROQ_KEY: return "BUY", "No AI key (rules only)"
+    prompt = (f"Coin: {symbol}. 24h change: {change:.1f}%. Volume: ${volume/1e6:.1f}M. "
+              f"1h RSI: {rsi_1h:.1f}. 4h RSI: {rsi_4h:.1f}. "
+              f"Momentum score: {score}/100. Fake-pump risk: {risk}/100 (lower is safer). "
+              "This coin passed technical filters (uptrend + volume + 1h RSI<=63 + 4h RSI<=65). "
+              "Assess if momentum is real and likely to continue, or a late-stage pump. "
+              "Reply EXACTLY as:\nDECISION: BUY or SKIP\nREASON: one short sentence")
+    try:
+        r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
+            json={"model": "llama-3.3-70b-versatile", "messages": [{"role": "user", "content": prompt}], "temperature": 0.2}, timeout=15)
+        text = r.json()['choices'][0]['message']['content']
+        m = re.search(r'DECISION:\s*\**\s*(BUY|SKIP)', text.upper())
+        reason = text.split("REASON:")[-1].strip() if "REASON:" in text.upper() else "No reason"
+        return (m.group(1) if m else "SKIP"), reason
+    except Exception as e:
+        log(f"AI momentum ERR: {e}"); return "SKIP", "AI unavailable"
 
 # ---------------- ORDERS ----------------
 def cancel_orders(sym):
@@ -302,6 +402,18 @@ def position_size():
     spend = math.floor(budget / STEP_USDT) * STEP_USDT if budget >= STEP_USDT else budget
     return round(spend, 2) if spend >= MIN_ORDER_USDT else 0.0
 
+def position_size_momentum(sl_pct):
+    eq = equity()
+    if eq <= 0: return 0.0
+    free = math.floor(float(exchange.fetch_balance()['free'].get('USDT', 0) or 0) * 100) / 100
+    if free < MIN_ORDER_USDT: return 0.0
+    risk_amt = eq * MOMENTUM_RISK_PCT / 100
+    target = risk_amt / (sl_pct / 100) if sl_pct > 0 else 0
+    cap = eq * MAX_TRADE_PCT_OF_EQUITY / 100
+    budget = min(target, cap, free)
+    if budget < MIN_ORDER_USDT: return 0.0
+    return round(budget, 2)
+
 def open_trade(sym, chg, rsi, reason):
     spend = position_size()
     if spend < MIN_ORDER_USDT: log(f"Not enough USDT"); return False
@@ -309,16 +421,9 @@ def open_trade(sym, chg, rsi, reason):
     px, filled, fee = fill_info(o, sym, spend / exchange.fetch_ticker(sym)['last'])
     qty = max(0.0, filled - fee)
     sl = px * (1 - STOP_LOSS_PCT / 100)
-    add_position(sym, px, qty, sl)
+    add_position(sym, px, qty, sl, kind="pullback")
     sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym)
-    msg = (f"🟢 *JOINT BUY EXECUTED:* {sym}\n\n"
-           f"🤖 *BOT GATES PASSED*\n"
-           f"• Spent: ${spend:.2f} @ {px:.6g}\n"
-           f"• 24H: {chg:+.1f}% | RSI: {rsi:.0f}\n"
-           f"• Stop placed: {sl:.6g} ({'✅ Verified' if sid else '⚠️ Pending'})\n\n"
-           f"🧠 *AI VERDICT*\n"
-           f"{reason}")
-    send_alert(msg, layer="alert")
+    send_alert(f"🟢 *PULLBACK BUY:* {sym}\nSpent ${spend:.2f} @ {px:.6g}\n24H {chg:+.1f}% | RSI {rsi:.0f}\nStop {sl:.6g} ({'✅' if sid else '⚠️'}) | Target +{TP1_PCT}%\n🧠 {reason}", layer="alert")
     return True
 
 # ---------------- VERIFIED EXCHANGE STOP ----------------
@@ -350,10 +455,7 @@ def exit_position(p, price, why, qty=None):
     if pnl < 0 and why.startswith("STOP"): kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
     if qty and qty < p['quantity'] - 1e-12: update_position(sym, quantity=p['quantity'] - filled)
     else: remove_position(sym, why)
-    msg = (f"{'🟢' if pnl >= 0 else '🔴'} *JOINT EXIT:* {why} {sym}\n\n"
-           f"🤖 *BOT TRIGGERED*\n"
-           f"• Sold @ {px:.6g} | PnL: ${pnl:.2f}")
-    send_alert(msg, layer="alert")
+    send_alert(f"{'🟢' if pnl >= 0 else '🔴'} *EXIT:* {why} {sym}\nSold @ {px:.6g} | PnL ${pnl:.2f}", layer="alert")
 
 def manage_positions():
     pos = get_positions()
@@ -364,28 +466,35 @@ def manage_positions():
         sym = p['symbol']
         try:
             price = exchange.fetch_ticker(sym)['last']; coin = sym.split('/')[0]
+            is_mom = p.get('kind') == 'momentum'
+            tp1_price = p.get('tp1_price') or (p['entry_price'] * (1 + TP1_PCT / 100))
+            trail_pct = p.get('trail_pct') or TRAIL_PCT
+            sell_frac = MOMENTUM_TP1_SELL_FRACTION if is_mom else TP1_SELL_FRACTION
+
             if totals is not None and float(totals.get(coin, 0) or 0) * price < 1.0:
                 pnl = (p['stop_loss'] - p['entry_price']) * p['quantity']; record_pnl(pnl); log_trade(sym, p['entry_price'], p['stop_loss'], p['quantity'], pnl, "exchange stop"); kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600) if pnl < 0 else None; remove_position(sym, "exchange stop")
                 send_alert(f"🔴 *EXCHANGE STOP* {sym} PnL ${pnl:.2f}", layer="alert"); continue
+
             peak = max(p['peak_price'] or p['entry_price'], price)
             if peak != p['peak_price']: update_position(sym, peak_price=peak)
+
             if not p['tp1_done']:
                 if price <= p['stop_loss']: exit_position(p, price, "STOP")
-                elif price >= p['entry_price'] * (1 + TP1_PCT / 100) and p['quantity'] * price * min(TP1_SELL_FRACTION, 1 - TP1_SELL_FRACTION) < 1.05:
-                    exit_position(p, price, f"TP1 (small, all)")
-                elif price >= p['entry_price'] * (1 + TP1_PCT / 100):
-                    qty = p['quantity'] * TP1_SELL_FRACTION
-                    exit_position(p, price, f"TP1 (half)", qty=qty)
+                elif price >= tp1_price and p['quantity'] * price * min(sell_frac, 1 - sell_frac) < 1.05:
+                    exit_position(p, price, "TP1 (small, all)")
+                elif price >= tp1_price:
+                    qty = p['quantity'] * sell_frac
+                    exit_position(p, price, "TP1 (partial)", qty=qty)
                     left = [x for x in get_positions() if x['symbol'] == sym]
                     if left:
                         be = p['entry_price'] * 1.002
                         update_position(sym, tp1_done=1, stop_loss=be); place_stop(sym, left[0]['quantity'], be)
             else:
-                trail = max(p['stop_loss'], peak * (1 - TRAIL_PCT / 100))
+                trail = max(p['stop_loss'], peak * (1 - trail_pct / 100))
                 if price <= trail: exit_position(p, price, "TRAILING EXIT")
         except Exception as e: log(f"Manage error {sym}: {e}"); note_error("manage", e)
 
-# ---------------- THE GATE ----------------
+# ---------------- PULLBACK GATE ----------------
 def cooldown_left(sym):
     try: return max(0.0, float(kv_get("cd:" + sym, 0) or 0) - time.time())
     except Exception: return 0.0
@@ -420,9 +529,9 @@ def gate_check(sym, t):
         fails.append(f"gate error: {str(e)[:60]}"); note_error("gate", e)
     return (not fails), fails, rsi
 
-# ---------------- SCAN FOR NEW TRADES ----------------
+# ---------------- PULLBACK SCAN ----------------
 def scan_and_buy():
-    if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS or not btc_ok(): return
+    if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS or not btc_ok(): return False
     tickers = exchange.fetch_tickers(); cands = []
     held = {p['symbol'] for p in get_positions()}
     for sym, t in tickers.items():
@@ -440,8 +549,206 @@ def scan_and_buy():
         decision, reason = ask_ai(sym, chg, vol, rsi)
         if decision == "BUY":
             try:
-                if open_trade(sym, chg, rsi, reason): return
+                if open_trade(sym, chg, rsi, reason): return True
             except Exception as e: log(f"Buy error {sym}: {e}"); note_error("buy", e)
+    return False
+
+# ---------------- MOMENTUM SCREENER ----------------
+def momentum_score(sym, t, o1h, o4h):
+    if not o1h or len(o1h) < 50: return 0, {}
+    closes = [c[4] for c in o1h]
+    price = t.get('last') or closes[-1]
+    pct = t.get('percentage') or 0
+    rsi = rsi_wilder(closes)
+    adx = _adx(o1h, 14)
+    e20, e50 = _ema(closes, 20), _ema(closes, 50)
+    trend_ok = bool(e20 and e50 and e20 > e50)
+    trend_4h = False
+    if o4h and len(o4h) >= 20:
+        e4 = _ema([c[4] for c in o4h], 20)
+        trend_4h = bool(e4 and price > e4)
+    vols = [c[5] for c in o1h[-24:]]
+    vol_ratio = 1.0
+    if len(vols) >= 24:
+        a, b = sum(vols[:12]) / 12, sum(vols[12:]) / 12
+        if a > 0: vol_ratio = b / a
+    obv_up = (_obv_slope(o1h, 10) or 0) > 0
+    s = 0
+    if trend_ok: s += 20
+    if trend_4h: s += 10
+    if adx and adx > 25: s += 15
+    elif adx and adx > 20: s += 8
+    if rsi:
+        if 55 <= rsi <= 75: s += 15
+        elif 50 <= rsi < 55 or 75 < rsi <= 80: s += 8
+    if 0 < pct <= 25: s += 15 if pct >= 5 else 10
+    elif 25 < pct <= 40: s += 5
+    if vol_ratio >= 2.0: s += 15
+    elif vol_ratio >= 1.3: s += 10
+    elif vol_ratio >= 1.0: s += 5
+    if obv_up: s += 10
+    return min(100, s), {"rsi": rsi, "adx": adx, "trend": trend_ok, "trend_4h": trend_4h, "vol_ratio": vol_ratio, "obv_up": obv_up}
+
+def fake_risk_score(sym, t, o1h):
+    flags, risk, hard = [], 0, False
+    pct = t.get('percentage') or 0
+    vol = t.get('quoteVolume') or 0
+    bid, ask = t.get('bid'), t.get('ask')
+    if vol < MOMENTUM_MIN_VOLUME:
+        flags.append(f"vol ${vol/1e6:.1f}M"); hard = True
+    if bid and ask and ask > 0:
+        sp = (ask - bid) / ask * 100
+        if sp > GATE_MAX_SPREAD_PCT: flags.append(f"spread {sp:.2f}%"); hard = True
+    if o1h:
+        c = o1h[-1]; upper = c[2] - max(c[1], c[4])
+        if c[4] > 0 and upper / c[4] * 100 > 2.0: flags.append("upper wick"); hard = True
+        if len(o1h) >= 2:
+            d1h = (o1h[-1][4] / o1h[-2][4] - 1) * 100
+            if d1h < 0 and pct > 15: flags.append("1h reversal"); hard = True
+        rsi = rsi_wilder([c[4] for c in o1h])
+        if rsi and rsi > 80: flags.append(f"RSI {rsi:.0f}"); risk += 15
+    if pct > 50: flags.append(f"24h +{pct:.0f}%"); risk += 25
+    return min(100, risk), hard, flags
+
+def momentum_screener():
+    """BTC-filtered + RSI-capped + AI-gated. Returns approved only."""
+    if not btc_ok():                       # ← NEW: same BTC gate as pullback
+        return []
+    try: tickers = exchange.fetch_tickers()
+    except Exception as e: log(f"momentum tickers err: {e}"); return []
+    cheap = []
+    for sym, t in tickers.items():
+        base = sym.split('/')[0]
+        if not sym.endswith('/USDT') or ':' in sym: continue
+        if base in STABLES or base in EXCLUDE_COINS: continue
+        if re.search(r'\d+[LS]$', base): continue
+        pct, vol = t.get('percentage'), t.get('quoteVolume') or 0
+        if pct is None or pct < 3 or pct > MOMENTUM_MAX_24H or vol < MOMENTUM_MIN_VOLUME: continue
+        cheap.append((sym, t))
+    cheap.sort(key=lambda x: x[1].get('quoteVolume') or 0, reverse=True)
+    out = []
+    for sym, t in cheap[:MOMENTUM_MAX_CANDIDATES]:
+        try:
+            o1h = exchange.fetch_ohlcv(sym, '1h', limit=60)
+            o4h = exchange.fetch_ohlcv(sym, '4h', limit=30)
+            ms, comp = momentum_score(sym, t, o1h, o4h)
+            if ms < 30: continue
+            rsi_1h = comp.get("rsi")
+            if rsi_1h is None or rsi_1h > MOMENTUM_MAX_RSI_1H: continue
+            rsi_4h = rsi_wilder([c[4] for c in o4h]) if o4h and len(o4h) >= 20 else None
+            if rsi_4h is None or rsi_4h > MOMENTUM_MAX_RSI_4H: continue
+            fr, hard, flags = fake_risk_score(sym, t, o1h)
+            if hard: continue
+            atr = _atr(o1h, 14)
+            if not atr: continue
+            out.append({"sym": sym, "score": ms, "risk": fr, "pct": t.get('percentage') or 0,
+                        "flags": flags, "rsi": rsi_1h, "rsi_4h": rsi_4h,
+                        "price": t.get('last') or 0, "vol": t.get('quoteVolume') or 0,
+                        "atr": atr, "ai_approved": None, "ai_reason": ""})
+        except Exception as e: log(f"momentum score {sym}: {e}")
+    out.sort(key=lambda x: x["score"], reverse=True)
+    to_check = out[:min(MOMENTUM_AI_POOL, len(out))]
+
+    if MOMENTUM_AI_GATE and to_check:
+        def _check(r):
+            try:
+                dec, reason = ask_ai_momentum(r["sym"], r["pct"], r["vol"], r["rsi"], r["rsi_4h"], r["score"], r["risk"])
+                return (r["sym"], dec == "BUY", reason)
+            except Exception as e:
+                return (r["sym"], False, f"AI error: {str(e)[:80]}")
+        with ThreadPoolExecutor(max_workers=min(5, len(to_check))) as ex:
+            results = list(ex.map(_check, to_check))
+        verdicts = {s: (ok, reason) for s, ok, reason in results}
+        for r in to_check:
+            ok, reason = verdicts.get(r["sym"], (False, "no AI verdict"))
+            r["ai_approved"] = ok; r["ai_reason"] = reason
+    else:
+        for r in to_check:
+            r["ai_approved"] = not MOMENTUM_AI_GATE
+            r["ai_reason"] = "gate off" if not MOMENTUM_AI_GATE else ""
+
+    approved = [r for r in to_check if r.get("ai_approved") is True]
+    approved.sort(key=lambda x: x["score"], reverse=True)
+    return approved[:MOMENTUM_TOP_N]
+
+def _is_buy_advice(r):
+    return (r.get("score", 0) >= MOMENTUM_MIN_SCORE
+            and r.get("risk", 100) <= MOMENTUM_MAX_FAKE_RISK
+            and r.get("rsi") is not None and r.get("rsi") <= MOMENTUM_MAX_RSI_1H
+            and r.get("rsi_4h") is not None and r.get("rsi_4h") <= MOMENTUM_MAX_RSI_4H
+            and r.get("ai_approved") is True)
+
+def momentum_scan():
+    if time.time() - STATE.get("momentum_last_scan", 0) < MOMENTUM_SCAN_SECONDS: return
+    STATE["momentum_last_scan"] = time.time()
+    if not trading_allowed(): return
+    try: STATE["momentum"] = momentum_screener()
+    except Exception as e: log(f"momentum_scan err: {e}")
+
+def scan_and_buy_momentum():
+    """Auto-buy top approved momentum pick. ATR-based. Max 1 per day. BTC-filtered."""
+    if not MOMENTUM_AUTO_BUY: return False
+    if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS or not btc_ok(): return False  # ← also BTC-gated
+
+    key = f"momo_count:{today()}"
+    try: count = int(kv_get(key, 0) or 0)
+    except Exception: count = 0
+    if count >= MOMENTUM_MAX_PER_DAY: return False
+
+    candidates = [r for r in (STATE.get("momentum") or []) if _is_buy_advice(r)]
+    if not candidates: return False
+
+    held = {p['symbol'] for p in get_positions()}
+    for r in candidates:
+        sym = r["sym"]
+        if sym in held: continue
+        try:
+            t = exchange.fetch_ticker(sym)
+            price = t.get('last')
+            if not price: continue
+            if price > r["price"] * (1 + MOMENTUM_ANTI_CHASE_PRICE): continue
+            current_pct = t.get('percentage') or 0
+            if current_pct - r["pct"] > MOMENTUM_ANTI_CHASE_24H: continue
+            o1h = exchange.fetch_ohlcv(sym, '1h', limit=60)
+            current_rsi_1h = rsi_wilder([c[4] for c in o1h])
+            if current_rsi_1h is None or current_rsi_1h > MOMENTUM_MAX_RSI_1H: continue
+            if abs(current_rsi_1h - r["rsi"]) > MOMENTUM_RSI_DRIFT_MAX: continue
+            o4h = exchange.fetch_ohlcv(sym, '4h', limit=30)
+            current_rsi_4h = rsi_wilder([c[4] for c in o4h]) if len(o4h) >= 20 else None
+            if current_rsi_4h is None or current_rsi_4h > MOMENTUM_MAX_RSI_4H: continue
+            ok, fails, _ = gate_check(sym, t)
+            if not ok: continue
+            atr = _atr(o1h, 14)
+            if not atr or atr <= 0: continue
+            sl = price - MOMENTUM_ATR_STOP_MULT * atr
+            tp1 = price + MOMENTUM_ATR_TP1_MULT * atr
+            sl_pct = (price - sl) / price * 100
+            tp_pct = (tp1 - price) / price * 100
+            if sl_pct <= 0 or sl_pct > MOMENTUM_MAX_STOP_PCT: continue
+            if tp_pct / sl_pct < MOMENTUM_MIN_RR: continue
+            spend = position_size_momentum(sl_pct)
+            if spend < MIN_ORDER_USDT: return False
+            o = exchange.create_market_buy_order(sym, spend)
+            px, filled, fee = fill_info(o, sym, spend / price)
+            qty = max(0.0, filled - fee)
+            if qty <= 0: return False
+            add_position(sym, px, qty, sl, tp1_price=tp1, trail_pct=MOMENTUM_TRAIL_PCT, kind="momentum")
+            sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym)
+            kv_set(key, count + 1)
+            kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
+            send_alert(
+                f"🚀 *MOMENTUM BUY:* {sym}\n"
+                f"Spent ${spend:.2f} @ {px:.6g}\n"
+                f"Score {r['score']}/100 | Risk {r['risk']}/100\n"
+                f"RSI {r['rsi']:.0f} (1h) | {r['rsi_4h']:.0f} (4h)\n"
+                f"Stop {sl:.6g} (−{sl_pct:.2f}%) | TP1 {tp1:.6g} (+{tp_pct:.2f}%)\n"
+                f"Trail {MOMENTUM_TRAIL_PCT}% after TP1 | {'✅ verified' if sid else '⚠️ pending'}\n"
+                f"🧠 {r.get('ai_reason','')[:120]}",
+                layer="alert")
+            return True
+        except Exception as e:
+            log(f"momentum buy err {sym}: {e}"); note_error("momentum_buy", e)
+    return False
 
 # ---------------- EXISTING COINS ----------------
 def held_coins(bal=None):
@@ -484,7 +791,7 @@ def adopt_untracked():
                 if need <= amount * 0.05 and amount - need > 0: entry = cost / (amount - need)
             except Exception: pass
             sl = min(entry, price) * (1 - STOP_LOSS_PCT / 100)
-            add_position(sym, entry, amount, sl); place_stop(sym, amount, sl); adopted.append(f"{coin}@{entry:.6g}")
+            add_position(sym, entry, amount, sl, kind="adopted"); place_stop(sym, amount, sl); adopted.append(f"{coin}@{entry:.6g}")
         if adopted: send_alert("🔄 Now tracking with a stop: " + ", ".join(adopted), layer="alert")
     except Exception as e: log(f"adopt err {e}")
 
@@ -516,7 +823,8 @@ def holdings_text():
         val = amount * price; coins_val += val; p = pos.get(sym)
         if p:
             pnl = (price - p['entry_price']) * amount
-            l2 = f"{(price/p['entry_price']-1)*100:+.2f}% (${pnl:+.2f}) | Entry {p['entry_price']:.6g} | Stop {p['stop_loss']:.6g}"
+            tag = " 🚀" if p.get('kind') == 'momentum' else ""
+            l2 = f"{tag}{(price/p['entry_price']-1)*100:+.2f}% (${pnl:+.2f}) | Entry {p['entry_price']:.6g} | Stop {p['stop_loss']:.6g}"
         else: l2 = "Not tracked by the bot"
         lines += [f"{'🟢' if p and price >= p['entry_price'] else '⚪'} {coin} ${val:.2f}", l2, f"RSI {rsi:.0f} | ➜ {v}" if rsi is not None else f"➜ {v}", ""]
     d = daily_row()
@@ -530,7 +838,7 @@ def _table(title, rows):
     body = "\n".join(f"{i:<2} {r[0][:7]:<7} {_px(r[3]):>10} {r[1]:>+9.1f}% {('$%.0fM' % (r[2]/1e6)):>6}" for i, r in enumerate(rows, 1))
     return f"<b>{title}</b>\n<pre>{h}\n{body}</pre>"
 
-MK_PAGES = ["Gainers", "Losers", "Gates", "BTC"]
+MK_PAGES = ["Gainers", "Losers", "Gates", "BTC", "Buy"]
 
 def market_rows(force=False):
     c = STATE.get("mk")
@@ -552,13 +860,47 @@ def markets_page(n, force=False):
             bt = STATE.get("btc"); b = STATE.get("best")
             lines = [hdr, "<b>₿ BTC</b>"]
             lines.append(f"RSI {bt[0]:.0f} | 1h {bt[1]:+.1f}% | {'buying BLOCKED' if STATE['btc_blocked'] else 'buying allowed'}" if bt else "No BTC data yet.")
-            if b and time.time() - b[3] < 900: lines.append(f"Best setup now: {b[0]} (24H {b[1]:+.1f}%, RSI {b[2]:.0f})")
+            if b and time.time() - b[3] < 900: lines.append(f"Best pullback: {b[0]} (24H {b[1]:+.1f}%, RSI {b[2]:.0f})")
             return "\n".join(lines)
+        if n == 4:
+            # NEW: respect BTC filter in the display too
+            if STATE.get("btc_blocked"):
+                bt = STATE.get("btc")
+                return (f"{hdr}\n<b>🚀 BUY-ADVICE</b>\n"
+                        f"<pre>⏸ BTC filter is ON — new buying blocked.\n"
+                        f"BTC RSI {bt[0]:.0f} | 1h {bt[1]:+.1f}%\n"
+                        f"Resumes when BTC 1h RSI ≥ {BTC_RSI_MIN} and drop ≤ {BTC_DROP_1H_PCT}%.\n"
+                        f"Tap Refresh once BTC recovers.</pre>")
+            if force or not STATE.get("momentum"):
+                try: STATE["momentum"] = momentum_screener()
+                except Exception as e: return f"{hdr}\n<pre>❌ Buy scan failed: {html.escape(str(e)[:120])}</pre>"
+            held = {p['symbol'] for p in get_positions()}
+            buys = [r for r in (STATE.get("momentum") or []) if _is_buy_advice(r) and r["sym"] not in held]
+            try: momo_today = int(kv_get(f"momo_count:{today()}", 0) or 0)
+            except Exception: momo_today = 0
+            status = f"🤖 auto-buy armed ({momo_today}/{MOMENTUM_MAX_PER_DAY} today)" if MOMENTUM_AUTO_BUY and momo_today < MOMENTUM_MAX_PER_DAY else "⏸ daily limit used" if momo_today >= MOMENTUM_MAX_PER_DAY else "⚙️ advise-only"
+            if not buys:
+                return (f"{hdr}\n<b>🚀 BUY-ADVICE</b> {status}\n"
+                        f"<pre>No coins pass momentum + RSI 1h≤{int(MOMENTUM_MAX_RSI_1H)} & 4h≤{int(MOMENTUM_MAX_RSI_4H)} + AI.\n"
+                        f"Tap Refresh to rescan.</pre>")
+            th = f"{'#':<2} {'Coin':<7} {'Price':>10} {'24H%':>7} {'1h':>3} {'4h':>3} {'M':>3} {'R':>3}"
+            body = "\n".join(
+                f"{i:<2} {r['sym'].split('/')[0][:7]:<7} {_px(r.get('price') or 0):>10} {r['pct']:>+6.1f}% {int(r['rsi'] or 0):>3} {int(r['rsi_4h'] or 0):>3} {r['score']:>3} {r['risk']:>3}"
+                for i, r in enumerate(buys, 1))
+            return f"{hdr}\n<b>🚀 BUY-ADVICE</b> — {status}\n<pre>{th}\n{body}</pre>"
     except Exception as e: return f"❌ Markets error: {html.escape(str(e)[:120])}"
 
 def mk_kb(n):
     n %= len(MK_PAGES); p, q = (n - 1) % len(MK_PAGES), (n + 1) % len(MK_PAGES)
-    return inline([[("◀ " + MK_PAGES[p], f"mk:{p}"), (f"{n+1}/{len(MK_PAGES)}", f"mk:{n}"), (MK_PAGES[q] + " ▶", f"mk:{q}")], [("🔄 Refresh", f"mkr:{n}")]])
+    rows = [[("◀ " + MK_PAGES[p], f"mk:{p}"), (f"{n+1}/{len(MK_PAGES)}", f"mk:{n}"), (MK_PAGES[q] + " ▶", f"mk:{q}")]]
+    if n == 4 and not STATE.get("btc_blocked"):
+        held = {p['symbol'] for p in get_positions()}
+        buys = [r for r in (STATE.get("momentum") or []) if _is_buy_advice(r) and r["sym"] not in held]
+        for r in buys[:5]:
+            base = r["sym"].split('/')[0]
+            rows.append([(f"🔍 {base}", f"analyze:{base}")])
+    rows.append([("🔄 Refresh", f"mkr:{n}")])
+    return inline(rows)
 
 def gates_text():
     g = STATE["gates"]
@@ -572,6 +914,43 @@ def gates_text():
 def show_markets(n=0, mid=None, force=False): show(markets_page(n, force), mk_kb(n), "HTML", mid)
 def show_portfolio(mid=None): show(holdings_text(), inline([[("🔄 Refresh", "pf:r"), ("⚙️ System", "sys:panel")]]), None, mid)
 
+def momentum_text():
+    if STATE.get("btc_blocked"):
+        bt = STATE.get("btc") or (0, 0)
+        return (f"🚀 MOMENTUM — BTC filter ON\n"
+                f"BTC RSI {bt[0]:.0f} | 1h {bt[1]:+.1f}%\n"
+                f"New buying blocked. Resumes when BTC RSI ≥ {BTC_RSI_MIN}.")
+    rows = STATE.get("momentum") or []
+    if not rows:
+        return (f"🚀 MOMENTUM\nNo coins pass AI + RSI 1h≤{int(MOMENTUM_MAX_RSI_1H)} & 4h≤{int(MOMENTUM_MAX_RSI_4H)}.\n"
+                f"Rescans every 15 min.")
+    lines = [f"🚀 MOMENTUM — approved {len(rows)} (last scan {time.strftime('%H:%M', time.gmtime())} UTC)", ""]
+    for i, r in enumerate(rows, 1):
+        lines.append(f"{i}. {r['sym'].split('/')[0]:<8} M {r['score']:>3}  R {r['risk']:>3}  RSI {r['rsi']:>3.0f}/{r['rsi_4h']:>3.0f}  {r['pct']:+6.1f}%")
+    return "\n".join(lines)
+
+def momentum_kb():
+    if STATE.get("btc_blocked"):
+        return inline([[("💼 Portfolio", "pf:r"), ("⚙️ System", "sys:panel")]])
+    rows = STATE.get("momentum") or []
+    buttons = [[(f"🔍 {r['sym'].split('/')[0]}", f"analyze:{r['sym'].split('/')[0]}")] for r in rows[:5]]
+    buttons.append([("💼 Portfolio", "pf:r"), ("⚙️ System", "sys:panel")])
+    return inline(buttons)
+
+def analyze_coin_momentum(r):
+    sym = r["sym"]
+    verdict_line = "✅ BUY-ADVICE" if _is_buy_advice(r) else ("⚠️ AI REJECTED" if r.get("ai_approved") is False else "⏸ WAIT")
+    ai_line = ("🧠 AI ✅ " if r.get("ai_approved") else "🧠 AI ⛔ ") + (r.get("ai_reason","")[:120] or "no reason")
+    return (f"🚀 {sym} — MOMENTUM\n"
+            f"━━━━━━━━━━━━━━━━━\n"
+            f"Verdict: {verdict_line}\n"
+            f"Momentum {r['score']}/100 | Fake-risk {r['risk']}/100\n"
+            f"Price ${r['price']:.6g} | 24h {r['pct']:+.1f}%\n"
+            f"RSI 1h {r['rsi']:.0f} | 4h {r['rsi_4h']:.0f}\n"
+            f"Flags: {', '.join(r['flags']) if r['flags'] else 'none'}\n"
+            f"{ai_line}\n"
+            f"Advise only — auto-buy is handled by scan_and_buy_momentum (if armed).")
+
 def stats_text():
     c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM trades")]; c.close()
     if not rows: return "📊 No closed trades yet."
@@ -579,9 +958,13 @@ def stats_text():
     return f"📊 STATS\nTrades {len(rows)} | Win rate {len(wins)/len(rows)*100:.0f}%\nTotal PnL ${tot:+.2f}"
 
 def system_text():
-    d = daily_row(); now = time.time()
+    d = daily_row()
+    try: momo_today = int(kv_get(f"momo_count:{today()}", 0) or 0)
+    except Exception: momo_today = 0
     return (f"⚙️ SYSTEM\nTrading: {'PAUSED' if BOT_PAUSED else 'active'}\n"
-            f"BTC filter: {'BLOCKING' if STATE['btc_blocked'] else 'ok'}\nOpen {len(get_positions())}/{MAX_OPEN_POSITIONS} | Today PnL ${d['pnl']:+.2f}")
+            f"BTC filter: {'BLOCKING' if STATE['btc_blocked'] else 'ok'}\n"
+            f"Open {len(get_positions())}/{MAX_OPEN_POSITIONS} | Today PnL ${d['pnl']:+.2f}\n"
+            f"Momentum buys: {momo_today}/{MOMENTUM_MAX_PER_DAY}")
 
 def system_panel(mid=None):
     show(system_text(), inline([[("⏸ Pause", "sys:pause"), ("▶️ Resume", "sys:resume")], [("📊 Stats", "sys:stats")], [("🩺 Audit", "sys:audit")], [("🛑 Break", "sys:break")], [("💼 Portfolio", "pf:r")]]), None, mid)
@@ -591,21 +974,20 @@ def do_break():
     BOT_PAUSED = True; sell_all_positions(); sell_existing_coins()
     send_alert("🛑 BREAK on: everything sold, buying paused.", layer="alert")
 
-# ---------------- CHAT ROOM ----------------
+# ---------------- CHAT ----------------
 def chat_context():
     pos = get_positions(); lines = []
     for p in pos:
         try: px = exchange.fetch_ticker(p['symbol'])['last']; lines.append(f"{p['symbol']} entry {p['entry_price']:.6g} now {px:.6g} ({(px/p['entry_price']-1)*100:+.2f}%) stop {p['stop_loss']:.6g}")
         except Exception: lines.append(p['symbol'])
     bt = STATE.get("btc"); d = daily_row()
-    return (f"Open positions: {'; '.join(lines) or 'none'}. Today PnL ${d['pnl']:+.2f}. BTC: " + (f"RSI {bt[0]:.0f}, 1h {bt[1]:+.1f}%, filter {'BLOCKING' if STATE['btc_blocked'] else 'ok'}" if bt else "n/a") +
-            f". Rules: risk 0.5%/trade, stop {STOP_LOSS_PCT}%, first target +{TP1_PCT}%, trail {TRAIL_PCT}%.")
+    return (f"Open positions: {'; '.join(lines) or 'none'}. Today PnL ${d['pnl']:+.2f}. BTC: " + (f"RSI {bt[0]:.0f}, 1h {bt[1]:+.1f}%, filter {'BLOCKING' if STATE['btc_blocked'] else 'ok'}" if bt else "n/a"))
 
 def groq_voice(model):
     def f(msgs):
         r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
                           json={"model": model, "messages": msgs, "temperature": 0.4, "max_tokens": 900}, timeout=20)
-        if r.status_code == 429: raise RuntimeError("rate limit, try again shortly")
+        if r.status_code == 429: raise RuntimeError("rate limit")
         if not r.ok: raise RuntimeError(f"HTTP {r.status_code}")
         return (r.json()["choices"][0]["message"]["content"] or "").strip()
     return f
@@ -619,7 +1001,7 @@ def gemini_voice():
             r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
                               json={"system_instruction": {"parts": [{"text": sysm}]}, "contents": con, "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900}}, timeout=20)
             if r.ok or r.status_code not in (429, 404, 400, 503): break
-        if r.status_code == 429: raise RuntimeError("rate limit, try again shortly")
+        if r.status_code == 429: raise RuntimeError("rate limit")
         if not r.ok: raise RuntimeError(f"HTTP {r.status_code}")
         return "".join(x.get("text", "") for x in ((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or []).strip()
     return f
@@ -633,86 +1015,64 @@ def chat_voices():
 
 def chat_room(text):
     voices = chat_voices()
-    if not voices: send_alert("No AI key set (GROQ_API_KEY / GEMINI_API_KEY)."); return
-    system = ("You are the user's crypto trading partner in a private chat room inside their Bitget bot. "
-              "You are a highly knowledgeable crypto expert and can answer ANY general question about crypto, markets, or your specific portfolio. "
-              "Do NOT say 'not in my data' for general knowledge questions. "
-              "However, for buy/sell/hold questions on their specific open trades, use the real-time data provided below to format your answer as: My lean (BUY/WAIT/HOLD/SELL + one line), For, Against. "
-              "Never promise profit; you are advisory only and cannot execute trades. "
-              f"Real-time Bot Data: {chat_context()}")
+    if not voices: send_alert("No AI key set."); return
+    system = ("You are the user's crypto trading partner. Answer briefly. For buy/sell/hold use: My lean, For, Against. Never promise profit; advisory only. "
+              f"Bot data: {chat_context()}")
     try: tg_api("sendChatAction", {"chat_id": TG_CHAT_ID, "action": "typing"})
     except Exception: pass
-
     def ask(name, fn):
         try:
             msgs = [{"role": "system", "content": system}] + STATE["chat"][-10:] + [{"role": "user", "content": text}]
             return (name, fn(msgs) or None, None)
-        except Exception as e:
-            return (name, None, str(e)[:120])
-
+        except Exception as e: return (name, None, str(e)[:120])
     results = [None] * len(voices)
     with ThreadPoolExecutor(max_workers=len(voices)) as ex:
         futures = [ex.submit(ask, name, fn) for name, fn in voices]
-        for i, f in enumerate(futures):
-            results[i] = f.result()
-
+        for i, f in enumerate(futures): results[i] = f.result()
     new = [{"role": "user", "content": text}]
     for i, (name, ans, err) in enumerate(results):
-        if err:
-            note_error("chat", err); send_alert(f"💬 {name}\n⚠️ {err}")
+        if err: note_error("chat", err); send_alert(f"💬 {name}\n⚠️ {err}")
         else:
             kb = inline([[("🗑 Clear", "chat:new")]]) if i == len(voices) - 1 else None
             send_alert(f"💬 {name}\n{ans[:3500]}", kb)
             new.append({"role": "assistant", "content": f"[{name}] {ans[:1200]}"})
     STATE["chat"] = (STATE["chat"] + new)[-12:]
 
-# ---------------- COMMAND HANDLERS ----------------
+# ---------------- COMMANDS ----------------
 BUTTONS = {"💼 portfolio": "/portfolio", "🔎 markets": "/markets", "💬 chat": "/chat", "⚙️ system": "/system"}
 
 def handle_command(txt):
     global BOT_PAUSED
-    raw = txt.strip()
-    low = raw.lower()
-    low = BUTTONS.get(low, low)
-    cmd, _, arg = low.partition(" ")
+    raw = txt.strip(); low = raw.lower(); low = BUTTONS.get(low, low); cmd, _, arg = low.partition(" ")
 
     if cmd == "/start": ensure_keyboard(True); show_portfolio()
     elif cmd in ("/portfolio", "/holdings", "/status"): show_portfolio()
     elif cmd == "/markets": show_markets(0)
     elif cmd == "/system": system_panel()
+    elif cmd == "/momentum": show(momentum_text(), momentum_kb())
     elif cmd == "/chat":
-        if STATE.get("chat_mode"):
-            STATE["chat_mode"] = False
-            send_alert("🚪 Left the chat room. Plain messages no longer reach the AI.")
-        else:
-            STATE["chat_mode"] = True
-            send_alert("💬 CHAT ROOM — you're in.\nType your question below.\nPress 💬 Chat again to leave.")
-    elif cmd == "/newchat":
-        STATE["chat"] = []
-        send_alert("🧹 Chat history cleared.")
+        if STATE.get("chat_mode"): STATE["chat_mode"] = False; send_alert("🚪 Left chat room.")
+        else: STATE["chat_mode"] = True; send_alert("💬 CHAT ROOM — you're in.\nPress 💬 Chat again to leave.")
+    elif cmd == "/newchat": STATE["chat"] = []; send_alert("🧹 Chat cleared.")
     elif cmd == "/stats": send_alert(stats_text())
-    elif cmd == "/audit": send_alert("🩺 AUDIT\n✅ All systems nominal.")
     elif cmd == "/gates": send_alert(gates_text())
     elif cmd == "/balance":
         try: send_alert(f"💰 Free USDT: ${exchange.fetch_balance()['free'].get('USDT', 0):.2f}")
-        except Exception as e: send_alert(f"❌ Bitget API error: {str(e)[:150]}")
-    elif cmd == "/pause": BOT_PAUSED = True; send_alert("⏸ Paused (no new buys).")
+        except Exception as e: send_alert(f"❌ {str(e)[:150]}")
+    elif cmd == "/pause": BOT_PAUSED = True; send_alert("⏸ Paused.")
     elif cmd == "/resume": BOT_PAUSED = False; STATE["breaker"] = False; STATE["errors"] = []; send_alert("▶️ Resumed.")
     elif cmd == "/buy":
         parts = arg.upper().split()
-        if len(parts) < 1: send_alert("Usage: /buy COIN (e.g. /buy BTC)"); return
+        if len(parts) < 1: send_alert("Usage: /buy COIN"); return
         sym = f"{parts[0]}/USDT"
         if sym not in exchange.markets: send_alert(f"No {sym} market."); return
         try:
             t = exchange.fetch_ticker(sym)
             ok, fails, rsi = gate_check(sym, t)
-            if not ok:
-                send_alert(f"🚫 BOT BLOCKED BUY for {sym}:\n- " + "\n- ".join(fails)); return
+            if not ok: send_alert(f"🚫 BOT BLOCKED BUY for {sym}:\n- " + "\n- ".join(fails)); return
             decision, reason = ask_ai(sym, t['percentage'], t['quoteVolume'], rsi)
-            if decision == "SKIP":
-                send_alert(f"🧠 AI BLOCKED BUY for {sym}:\n{reason}"); return
-            if open_trade(sym, t['percentage'], rsi, reason):
-                send_alert(f"✅ JOINT BUY EXECUTED for {sym}")
+            if decision == "SKIP": send_alert(f"🧠 AI BLOCKED BUY for {sym}:\n{reason}"); return
+            if open_trade(sym, t['percentage'], rsi, reason): send_alert(f"✅ JOINT BUY EXECUTED for {sym}")
         except Exception as e: send_alert(f"❌ Manual buy error: {e}")
     elif not raw.startswith("/") and len(raw) >= 2:
         if STATE.get("chat_mode"):
@@ -722,8 +1082,8 @@ def handle_command(txt):
             if 2 <= len(base) <= 10 and base.isalnum() and base not in STABLES and f"{base}/USDT" in exchange.markets:
                 send_alert(analyze_coin(f"{base}/USDT"))
             else:
-                send_alert("Not in chat room. Type a coin name (e.g. SOL) for analysis, or press 💬 Chat to talk to the AI.")
-    else: send_alert("Unknown command. Use the buttons or /start.")
+                send_alert("Not in chat room. Type a coin name (e.g. SOL) or press 💬 Chat.")
+    else: send_alert("Unknown command.")
 
 def handle_callback(data, mid=None):
     if mid: kv_set("disp_mid", mid)
@@ -739,6 +1099,14 @@ def handle_callback(data, mid=None):
     elif data == "sys:break": handle_command("/break")
     elif data == "sys:audit": handle_command("/audit")
     elif data == "sys:gates": handle_command("/gates")
+    elif data.startswith("analyze:"):
+        base = data.split(":", 1)[1].upper()
+        sym = f"{base}/USDT"
+        momo = next((r for r in (STATE.get("momentum") or []) if r["sym"] == sym), None)
+        if momo: show(analyze_coin_momentum(momo), inline([[("🔙 Buy list", "mk:4"), ("💼 Portfolio", "pf:r")]]), None, mid)
+        elif sym in exchange.markets:
+            show(analyze_coin(sym), inline([[("🔙 Buy list", "mk:4"), ("💼 Portfolio", "pf:r")]]), None, mid)
+    elif data == "moms": show(momentum_text(), momentum_kb(), None, mid)
     elif data == "chat:new": STATE["chat"] = []; send_alert("🧹 Chat cleared.", inline([[("💼 Portfolio", "pf:r")]]))
 
 def _run_cmd_bg(text):
@@ -766,9 +1134,7 @@ def listen_telegram():
             response = requests.get(f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates", params=params, timeout=35)
             try: r = response.json()
             except Exception: r = {}
-            if response.status_code == 409:
-                log("TG getUpdates HTTP 409: another instance is polling.")
-                time.sleep(10); continue
+            if response.status_code == 409: time.sleep(10); continue
             if not response.ok or not r.get("ok"): time.sleep(5); continue
             for upd in r.get("result", []):
                 last = upd["update_id"]
@@ -792,22 +1158,18 @@ def analyze_coin(sym):
     ok, fails, rsi = gate_check(sym, t)
     bot_verdict = "✅ PASS" if ok else "🚫 BLOCKED"
     bot_reason = "All rules passed" if ok else "; ".join(fails)
-    ai_verdict = "Not called (Bot blocked)"
-    ai_reason = "Bot rules failed"
+    ai_verdict = "Not called (Bot blocked)"; ai_reason = "Bot rules failed"
     if ok and GROQ_KEY:
         dec, ai_reason = ask_ai(sym, t['percentage'], t['quoteVolume'], rsi)
         ai_verdict = f"{'✅ BUY' if dec=='BUY' else '⛔ SKIP'}"
     joint = "🚫 NO TRADE"
     if ok and ai_verdict == "✅ BUY": joint = "🏆 JOINT BUY"
     elif ok and ai_verdict == "⛔ SKIP": joint = "⚠️ BOT PASS, AI SKIP"
-    lines = [
-        f"🔍 {sym} — JOINT ANALYSIS", "━━━━━━━━━━━━━━━━━",
-        f"🤖 *Bot Rules:* {bot_verdict}", f"   _Reason:_ {bot_reason}",
-        f"🧠 *AI Analyst:* {ai_verdict}", f"   _Reason:_ {ai_reason}",
-        f"🏆 *Joint Verdict:* {joint}", "━━━━━━━━━━━━━━━━━",
-        f"Price ${t.get('last', 0):.6g} | 24h {t.get('percentage', 0):+.1f}%", f"RSI {rsi if rsi is not None else 'N/A'}"
-    ]
-    return "\n".join(lines)
+    return (f"🔍 {sym} — JOINT ANALYSIS\n━━━━━━━━━━━━━━━━━\n"
+            f"🤖 Bot: {bot_verdict}\n   {bot_reason}\n"
+            f"🧠 AI: {ai_verdict}\n   {ai_reason}\n"
+            f"🏆 Verdict: {joint}\n━━━━━━━━━━━━━━━━━\n"
+            f"Price ${t.get('last', 0):.6g} | 24h {t.get('percentage', 0):+.1f}% | RSI {rsi if rsi is not None else 'N/A'}")
 
 # ---------------- MAIN ENGINE ----------------
 def run_bot():
@@ -820,7 +1182,11 @@ def run_bot():
         try:
             with LOCK:
                 manage_positions(); verify_stops()
-                if time.time() - last_scan >= SCAN_SECONDS: last_scan = time.time(); scan_and_buy()
+                if time.time() - last_scan >= SCAN_SECONDS:
+                    last_scan = time.time()
+                    scan_and_buy()               # pullback path
+                    momentum_scan()              # refresh momentum cache (15-min gate)
+                    scan_and_buy_momentum()      # ← NEW: momentum buy path (60s gate via SCAN_SECONDS)
         except Exception as e: log(f"Loop Error: {e}")
         time.sleep(LOOP_SECONDS)
 
