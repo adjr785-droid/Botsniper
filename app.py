@@ -83,11 +83,22 @@ MOMENTUM_BTC_DOWN_SAFETY          = True    # halve risk + tighten stop when BTC
 MOMENTUM_RISK_PCT_BTC_DOWN        = 0.2
 MOMENTUM_ATR_STOP_MULT_BTC_DOWN   = 1.5
 
-exchange = ccxt.bitget({
-    'apiKey': API_KEY, 'secret': API_SECRET, 'password': API_PASSPHRASE,
-    'enableRateLimit': True,
-    'options': {'createMarketBuyOrderRequiresPrice': False}
-})
+def _mk_ex():
+    return ccxt.bitget({'apiKey': API_KEY, 'secret': API_SECRET, 'password': API_PASSPHRASE,
+                        'enableRateLimit': True, 'options': {'createMarketBuyOrderRequiresPrice': False}})
+_ENGINE_EX = _mk_ex()   # trading loop + scans (has its own rate-limit queue)
+_UI_EX = _mk_ex()       # Telegram taps/commands/chat (own queue -> instant)
+
+class _ExRouter:
+    def __getattr__(self, name):
+        if getattr(_L, "ctx", None) not in ("out", "chat"): return getattr(_ENGINE_EX, name)
+        if not _UI_EX.markets:
+            try:
+                if _ENGINE_EX.markets: _UI_EX.set_markets(list(_ENGINE_EX.markets.values()))
+                else: _UI_EX.load_markets()
+            except Exception as e: log(f"ui markets sync err {e}")
+        return getattr(_UI_EX, name)
+exchange = _ExRouter()
 app = Flask(__name__)
 BOT_PAUSED = False
 PENDING = {"action": None, "t": 0}
@@ -100,6 +111,20 @@ LOCK = threading.RLock()
 def log(*a): print(*a, flush=True)
 _L = threading.local()
 ALERT_KEEP = 6
+PAGE_CHARS = 3300
+STARTUP_CLEAN = os.getenv("STARTUP_CLEAN", "1") == "1"
+SWEEP_SPAN = 400
+_IDLOCK = threading.Lock()
+
+class CtxPool(ThreadPoolExecutor):
+    # worker threads inherit the caller's context so UI work stays on the UI exchange
+    def submit(self, fn, *a, **k):
+        ctx = getattr(_L, "ctx", None)
+        def run(*aa, **kk):
+            _L.ctx = ctx
+            try: return fn(*aa, **kk)
+            finally: _L.ctx = None
+        return super().submit(run, *a, **k)
 
 def _safe_int(x):
     try: return int(x)
@@ -133,7 +158,7 @@ def alert_layer(msg, kb=None):
 def send_alert(msg, kb=None, mode=None, layer=None):
     ctx = getattr(_L, "ctx", None)
     layer = layer or ("chat" if ctx == "chat" else "out" if ctx == "out" else "alert")
-    if layer == "chat": raw_send(msg, kb, mode)
+    if layer == "chat": track_chat(raw_send(msg, kb, mode))
     elif layer == "out": show(msg, None if (kb and "keyboard" in kb) else (kb or nav_kb()), mode)
     else: alert_layer(msg, kb)
 
@@ -155,42 +180,105 @@ def note_error(kind, e=None):
         STATE["breaker"] = True; global BOT_PAUSED; BOT_PAUSED = True
         send_alert(f"🛑 CIRCUIT BREAKER: {BREAKER_ERRORS} errors in 10 min (last: {kind}). Buying paused.", layer="alert")
 
-def tg_api(method, body):
+def tg_api(method, body, quiet=False):
     if not TG_TOKEN: return {}
     try:
         r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=10)
         try: data = r.json()
         except Exception: data = {}
-        if not r.ok or not data.get("ok"): log(f"TG {method} FAILED HTTP {r.status_code}: {data.get('description', r.text[:250])}")
+        if not quiet and (not r.ok or not data.get("ok")): log(f"TG {method} FAILED HTTP {r.status_code}: {data.get('description', r.text[:250])}")
         return data
     except Exception as e:
-        log(f"TG {method} ERR: {e}"); return {}
+        if not quiet: log(f"TG {method} ERR: {e}")
+        return {}
 
 def prepare_telegram_polling():
     if not TG_TOKEN: return
     r = tg_api("deleteWebhook", {"drop_pending_updates": False})
     if r.get("ok"): log("Telegram webhook cleared.")
 
-def show(text, kb=None, mode=None, mid=None):
-    if not mid:
-        cand = kv_get("disp_mid")
-        alert = kv_get("alert_mid")
-        if cand and alert and str(cand) == str(alert):
-            log(f"disp_mid collided with alert_mid ({cand}); resetting")
-            kv_set("disp_mid", ""); cand = None
-        mid = cand
-    body = {"chat_id": TG_CHAT_ID, "text": str(text)[:4000]}
+def _ids_get(key):
+    try: return [int(x) for x in json.loads(kv_get(key, "[]") or "[]")]
+    except Exception: return []
+
+def track_chat(mid):
+    if not mid: return
+    with _IDLOCK:
+        ids = _ids_get("chat_ids"); ids.append(int(mid)); kv_set("chat_ids", json.dumps(ids[-600:]))
+
+def _layer_ids():
+    return {int(x) for x in (kv_get("disp_mid"), kv_get("alert_mid"), kv_get("kb_mid")) if str(x or "").isdigit()}
+
+def _del_many(ids):
+    ids = sorted({int(i) for i in ids if i}); n = 0
+    for k in range(0, len(ids), 100):
+        chunk = ids[k:k + 100]
+        r = tg_api("deleteMessages", {"chat_id": TG_CHAT_ID, "message_ids": chunk}, quiet=True)
+        if r.get("ok"): n += len(chunk)
+        else:
+            for i in chunk:
+                if tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": i}, quiet=True).get("ok"): n += 1
+    return n
+
+def sweep_chat(span=SWEEP_SPAN):
+    # delete every recent message (yours + bot's) except the 3 layers: Menu, Alerts, Output
+    top = raw_send("🧹")
+    if not top: return 0
+    tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(top)}, quiet=True)
+    keep = _layer_ids()
+    return _del_many([i for i in range(max(1, int(top) - span), int(top)) if i not in keep])
+
+def clear_chat():
+    n_mem = len(STATE.get("chat") or []); STATE["chat"] = []
+    with _IDLOCK:
+        ids = _ids_get("chat_ids"); kv_set("chat_ids", "[]")
+    keep = _layer_ids(); ids = [i for i in ids if i not in keep]
+    _del_many(ids); sweep_chat()
+    show(f"🧹 Chat cleared — {len(ids)} chat messages deleted, AI memory reset ({n_mem}).\n(Telegram only lets bots delete messages from the last 48h.)",
+         inline([[("⚙️ System", "sys:panel"), ("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0")]]))
+
+def _loading(mid=None):
+    mid = mid or kv_get("disp_mid")
+    if mid: tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": "⏳ Loading…"}, quiet=True)
+
+def split_pages(text, size=PAGE_CHARS):
+    pages, cur = [], ""
+    for line in str(text).split("\n"):
+        while len(line) > size:
+            if cur: pages.append(cur); cur = ""
+            pages.append(line[:size]); line = line[size:]
+        if cur and len(cur) + len(line) + 1 > size: pages.append(cur); cur = line
+        else: cur = f"{cur}\n{line}" if cur else line
+    if cur: pages.append(cur)
+    return pages or [""]
+
+def pager_kb(kb, i, n):
+    nav = [("◀ Prev" if i > 0 else "·", f"pg:{max(i-1, 0)}"), (f"{i+1}/{n}", f"pg:{i}"), ("Next ▶" if i < n - 1 else "·", f"pg:{min(i+1, n-1)}")]
+    rows = [[{"text": t, "callback_data": d} for t, d in nav]]
+    if kb and "inline_keyboard" in kb: rows += kb["inline_keyboard"]
+    return {"inline_keyboard": rows}
+
+def show(text, kb=None, mode=None, mid=None, page=None):
+    text = str(text)
+    if mode is None and len(text) > PAGE_CHARS:
+        pages = split_pages(text); STATE["pg"] = {"text": text, "kb": kb}
+        i = min(max(page or 0, 0), len(pages) - 1)
+        text = f"{pages[i]}\n\n📄 {i+1}/{len(pages)}"; kb = pager_kb(kb, i, len(pages))
+    elif page is None: STATE["pg"] = None
+    if not mid: mid = kv_get("disp_mid")
+    body = {"chat_id": TG_CHAT_ID, "text": text[:4000]}
     if kb: body["reply_markup"] = kb
     if mode: body["parse_mode"] = mode
+    if mid and int(mid) in {int(x) for x in (kv_get("alert_mid"), kv_get("kb_mid")) if str(x or "").isdigit()}:
+        mid = None   # never draw the output layer on top of the alert/menu layer
     if mid:
-        try:
-            r = tg_api("editMessageText", {**body, "message_id": int(mid)})
-            if r.get("ok") or "not modified" in str(r.get("description", "")): return
-            log(f"show edit failed mid={mid}: {r.get('description','?')[:120]}")
-        except Exception as e:
-            log(f"show edit exception mid={mid}: {e}")
+        r = tg_api("editMessageText", {**body, "message_id": int(mid)}, quiet=True)
+        if r.get("ok") or "not modified" in str(r.get("description", "")): return
+        log(f"show edit failed mid={mid}: {str(r.get('description','?'))[:120]}")
     r = tg_api("sendMessage", body)
-    if r.get("ok"): kv_set("disp_mid", r["result"]["message_id"])
+    if r.get("ok"):
+        kv_set("disp_mid", r["result"]["message_id"])
+        if mid: tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, quiet=True)
 
 def inline(rows): return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in r] for r in rows]}
 
@@ -701,7 +789,7 @@ def momentum_screener():
                 return (r["sym"], dec == "BUY", reason)
             except Exception as e:
                 return (r["sym"], False, f"AI error: {str(e)[:80]}")
-        with ThreadPoolExecutor(max_workers=min(5, len(to_check))) as ex:
+        with CtxPool(max_workers=min(5, len(to_check))) as ex:
             results = list(ex.map(_check, to_check))
         verdicts = {s: (ok, reason) for s, ok, reason in results}
         for r in to_check:
@@ -801,14 +889,25 @@ def scan_and_buy_momentum():
     return False
 
 # ---------------- EXISTING COINS ----------------
+_TICKS = {"t": 0, "d": {}}
+def _is_ui(): return getattr(_L, "ctx", None) in ("out", "chat")
+def tickers_cached(ttl=15, force=False):
+    if force or time.time() - _TICKS["t"] > ttl:
+        _TICKS["d"] = exchange.fetch_tickers(); _TICKS["t"] = time.time()
+    return _TICKS["d"]
+
 def held_coins(bal=None):
     out = []
     totals = (bal or exchange.fetch_balance()).get('total', {})
+    tk = {}
+    if _is_ui():
+        try: tk = tickers_cached()
+        except Exception: tk = {}
     for coin, amount in totals.items():
         if not amount or amount <= 0 or coin in STABLES or coin.upper() in EXCLUDE_COINS: continue
         sym = f"{coin}/USDT"
         if sym not in exchange.markets: continue
-        try: price = exchange.fetch_ticker(sym)['last']
+        try: price = (tk.get(sym) or {}).get('last') or exchange.fetch_ticker(sym)['last']
         except Exception: continue
         if amount * price >= 1.0: out.append((sym, coin, float(amount), price))
     return out
@@ -858,7 +957,15 @@ def do_break():
     send_alert("🛑 BREAK on: everything sold, buying paused.", layer="alert")
 
 # ---------------- SCREENS ----------------
+_VC = {}
 def verdict(sym):
+    c = _VC.get(sym)
+    if c and _is_ui() and time.time() - c[0] < 90: return c[1]
+    r = _verdict_raw(sym)
+    if _is_ui() and r[1] is not None: _VC[sym] = (time.time(), r)
+    return r
+
+def _verdict_raw(sym):
     try:
         closes = [x[4] for x in exchange.fetch_ohlcv(sym, '1h', limit=40)]
         price = closes[-1]; ma5 = sum(closes[-5:]) / 5; ma10 = sum(closes[-10:]) / 10; rsi = rsi_wilder(closes)
@@ -872,7 +979,7 @@ def holdings_text():
     free = float(bal['free'].get('USDT', 0) or 0); lines = ["💼 PORTFOLIO", "━━━━━━━━━━"]; coins_val = 0.0
     pos = {p['symbol']: p for p in get_positions()}
     coins = held_coins(bal)
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(coins)))) as ex:
+    with CtxPool(max_workers=min(8, max(1, len(coins)))) as ex:
         verdicts = list(ex.map(lambda c: verdict(c[0]), coins)) if coins else []
     for (sym, coin, amount, price), (v, rsi) in zip(coins, verdicts):
         val = amount * price; coins_val += val; p = pos.get(sym)
@@ -1109,7 +1216,7 @@ def chat_room(text):
             return (name, fn(msgs) or None, None)
         except Exception as e: return (name, None, str(e)[:120])
     results = [None] * len(voices)
-    with ThreadPoolExecutor(max_workers=len(voices)) as ex:
+    with CtxPool(max_workers=len(voices)) as ex:
         futures = [ex.submit(ask, name, fn) for name, fn in voices]
         for i, f in enumerate(futures): results[i] = f.result()
     new = [{"role": "user", "content": text}]
@@ -1136,9 +1243,7 @@ def handle_command(txt):
     elif cmd == "/chat":
         if STATE.get("chat_mode"): STATE["chat_mode"] = False; send_alert("🚪 Left chat room.")
         else: STATE["chat_mode"] = True; send_alert("💬 CHAT ROOM — you're in.\nPress 💬 Chat again to leave.")
-    elif cmd in ("/newchat", "/clearchat"):
-        n = len(STATE.get("chat") or []); STATE["chat"] = []
-        send_alert(f"🧹 Chat cleared ({n} messages removed).", inline([[("⚙️ System", "sys:panel"), ("💼 Portfolio", "pf:r")]]))
+    elif cmd in ("/newchat", "/clearchat"): clear_chat()
     elif cmd == "/stats": send_alert(stats_text())
     elif cmd == "/gates": send_alert(gates_text())
     elif cmd == "/audit": run_audit()
@@ -1180,45 +1285,74 @@ def handle_command(txt):
                 send_alert("Not in chat room. Type a coin name (e.g. SOL) or press 💬 Chat.")
     else: send_alert("Unknown command.")
 
+DISPLAY_CB = ("mk:", "mkr:", "pf:", "sys:panel", "sys:status", "analyze:", "moms", "pg:")
+
+def _claim_display(mid):
+    # only a tap on the real output-layer message may edit it; stale older ones are deleted
+    if not mid: return None
+    mid = int(mid)
+    if str(mid) in (str(kv_get("alert_mid")), str(kv_get("kb_mid"))) or mid in set(_ids_get("chat_ids")): return None
+    cur = kv_get("disp_mid")
+    if not cur: kv_set("disp_mid", mid); return mid
+    if str(mid) == str(cur): return mid
+    tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": mid}, quiet=True)
+    return None
+
+def _slow_cb(data):
+    return data in ("pf:r", "sys:status") or data.startswith(("mkr:", "analyze:")) or (data == "mk:4" and not STATE.get("momentum"))
+
 def handle_callback(data, mid=None):
-    if mid and data != "al:clear": kv_set("disp_mid", mid)
+    use = _claim_display(mid) if data.startswith(DISPLAY_CB) else None
+    if data.startswith(DISPLAY_CB) and _slow_cb(data): _loading(use)
+    if data in ("pf:r", "sys:status"): _TICKS["t"] = 0
     if data.startswith("mk:") or data.startswith("mkr:"):
         try: n = int(data.split(":")[1])
         except Exception: n = 0
-        show_markets(n, mid, force=data.startswith("mkr:"))
-    elif data in ("pf:r", "sys:status"): show_portfolio(mid)
-    elif data == "sys:panel": system_panel(mid)
+        show_markets(n, use, force=data.startswith("mkr:"))
+    elif data.startswith("pg:"):
+        pg = STATE.get("pg")
+        if pg:
+            try: i = int(data[3:])
+            except Exception: i = 0
+            show(pg["text"], pg["kb"], None, use, page=i)
+    elif data in ("pf:r", "sys:status"): show_portfolio(use)
+    elif data == "sys:panel": system_panel(use)
     elif data == "sys:pause": handle_command("/pause")
     elif data == "sys:resume": handle_command("/resume")
     elif data == "sys:stats": handle_command("/stats")
     elif data == "sys:break": handle_command("/break")
-    elif data == "sys:audit": handle_command("/audit")
+    elif data == "sys:audit": _loading(); handle_command("/audit")
     elif data == "sys:gates": handle_command("/gates")
     elif data == "sys:chat": handle_command("/chat")
     elif data.startswith("analyze:"):
         base = data.split(":", 1)[1].upper()
         sym = f"{base}/USDT"
         momo = next((r for r in (STATE.get("momentum") or []) if r["sym"] == sym), None)
-        if momo: show(analyze_coin_momentum(momo), inline([[("🔙 Buy list", "mk:4"), ("💼 Portfolio", "pf:r")]]), None, mid)
+        if momo: show(analyze_coin_momentum(momo), inline([[("🔙 Buy list", "mk:4"), ("💼 Portfolio", "pf:r")]]), None, use)
         elif sym in exchange.markets:
-            show(analyze_coin(sym), inline([[("🔙 Buy list", "mk:4"), ("💼 Portfolio", "pf:r")]]), None, mid)
-    elif data == "moms": show(momentum_text(), momentum_kb(), None, mid)
-    elif data == "chat:new":
-        n = len(STATE.get("chat") or []); STATE["chat"] = []
-        send_alert(f"🧹 Chat cleared ({n} messages removed).", inline([[("⚙️ System", "sys:panel"), ("💼 Portfolio", "pf:r")]]))
+            show(analyze_coin(sym), inline([[("🔙 Buy list", "mk:4"), ("💼 Portfolio", "pf:r")]]), None, use)
+    elif data == "moms": show(momentum_text(), momentum_kb(), None, use)
+    elif data == "chat:new": clear_chat()
     elif data == "al:clear":
         kv_set("alert_ring", "[]")
-        if mid:
-            try: tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": "🔔 ALERTS\nCleared."})
-            except Exception: pass
+        if mid: tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": "🔔 ALERTS\nCleared."}, quiet=True)
 
-def _run_cmd_bg(text):
+SLOW_CMDS = ("/portfolio", "/holdings", "/status", "/audit", "/momentum")
+
+def _run_cmd_bg(text, mid=None):
     _L.ctx = "out"
-    try: handle_command(text)
+    try:
+        low = text.strip().lower(); is_cmd = low.startswith("/") or low in BUTTONS
+        if mid:
+            if STATE.get("chat_mode") and not is_cmd and len(low) >= 2: track_chat(mid)   # your chat text: deleted by Clear chat
+            else: tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, quiet=True)   # commands/menu taps vanish
+        if BUTTONS.get(low, low).partition(" ")[0] in SLOW_CMDS and kv_get("disp_mid"): _loading()
+        handle_command(text)
     except Exception as e: log(f"bg cmd err: {e}")
     finally: _L.ctx = None
 
-def _run_cb_bg(data, mid):
+def _run_cb_bg(data, mid, cbid=None):
+    if cbid: tg_api("answerCallbackQuery", {"callback_query_id": cbid}, quiet=True)   # stops the spinner at once
     _L.ctx = "out"
     try: handle_callback(data, mid)
     except Exception as e: log(f"bg cb err: {e}")
@@ -1237,7 +1371,8 @@ def listen_telegram():
             response = requests.get(f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates", params=params, timeout=35)
             try: r = response.json()
             except Exception: r = {}
-            if response.status_code == 409: time.sleep(10); continue
+            if response.status_code == 409:
+                log("TG 409: another instance is polling this bot token - stop the old bot/workflow!"); time.sleep(10); continue
             if not response.ok or not r.get("ok"): time.sleep(5); continue
             for upd in r.get("result", []):
                 last = upd["update_id"]
@@ -1245,13 +1380,12 @@ def listen_telegram():
                 if cb:
                     chat_id = str((cb.get("message") or {}).get("chat", {}).get("id", ""))
                     if chat_id == TG_CHAT_ID:
-                        tg_api("answerCallbackQuery", {"callback_query_id": cb["id"]})
-                        threading.Thread(target=_run_cb_bg, args=(cb.get("data", ""), (cb.get("message") or {}).get("message_id")), daemon=True).start()
+                        threading.Thread(target=_run_cb_bg, args=(cb.get("data", ""), (cb.get("message") or {}).get("message_id"), cb["id"]), daemon=True).start()
                     continue
                 m = upd.get("message") or {}
                 if str(m.get("chat", {}).get("id", "")) != TG_CHAT_ID: continue
                 if m.get("text"):
-                    threading.Thread(target=_run_cmd_bg, args=(m["text"],), daemon=True).start()
+                    threading.Thread(target=_run_cmd_bg, args=(m["text"], m.get("message_id")), daemon=True).start()
         except Exception as e:
             log(f"TG Listener ERR: {e}"); time.sleep(5)
 
@@ -1279,6 +1413,9 @@ def run_bot():
     init_db(); exchange.load_markets()
     if SELL_LEFTOVERS: sell_existing_coins()
     elif ADOPT_UNTRACKED: adopt_untracked()
+    if STARTUP_CLEAN and not kv_get("disp_mid") and not kv_get("alert_mid"):
+        try: sweep_chat()
+        except Exception as e: log(f"startup sweep err {e}")
     ensure_keyboard(); send_alert("🚀 Bot started."); last_scan = 0
     while True:
         STATE["hb_engine"] = time.time()
