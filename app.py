@@ -10,7 +10,9 @@ TG_CHAT_ID = os.getenv("TG_CHAT_ID")
 GROQ_KEY = os.getenv("GROQ_API_KEY")
 
 # --- AGGRESSIVE 20% DAILY SETTINGS ---
-TRADE_SIZE_USDT = 15.0       # $15 per trade
+TRADE_SIZE_USDT = 5.0        # $5 per trade (never less than MIN_TRADE_USDT)
+MIN_TRADE_USDT = 5.0
+SELL_LEFTOVERS = os.getenv("SELL_LEFTOVERS", "1") == "1"   # 1 = sell coins you already hold when the bot starts; set to 0 on Render after the first run
 MAX_OPEN_POSITIONS = 3       # Max 3 coins at once
 STOP_LOSS_PCT = 3.0          # Tight 3% stop loss
 TRAILING_STOP_PCT = 2.0      # 2% trailing stop
@@ -20,7 +22,8 @@ exchange = ccxt.bitget({
     'apiKey': API_KEY, 
     'secret': API_SECRET, 
     'password': API_PASSPHRASE, 
-    'enableRateLimit': True
+    'enableRateLimit': True,
+    'options': {'createMarketBuyOrderRequiresPrice': False}   # Bitget: a market buy takes the USDT amount
 })
 
 app = Flask(__name__)
@@ -82,28 +85,40 @@ def calculate_rsi(symbol):
         return 100 - (100 / (1 + (avg_gain / avg_loss)))
     except: return 50
 
-# --- ADOPT LEFTOVER COINS ---
-def auto_sync_coins():
-    print("🔄 Checking for leftover coins to manage...", flush=True)
+# --- SELL THE COINS YOU ALREADY HOLD ---
+def sell_existing_coins():
+    print("🔄 Selling coins already in the account...", flush=True)
     try:
-        balance = exchange.fetch_balance()
-        totals = balance.get('total', {})
-        adopted = []
+        exchange.load_markets()
+        totals = exchange.fetch_balance().get('total', {})
+        sold, failed = [], []
         for coin, amount in totals.items():
-            if amount and amount > 0 and coin not in ['USDT', 'USDC', 'DAI']:
-                symbol = f"{coin}/USDT"
-                if symbol in exchange.markets:
-                    price = exchange.fetch_ticker(symbol)['last']
-                    if (amount * price) > 1.50: # Only adopt coins worth > $1.50
-                        if not any(p[0] == symbol for p in get_positions()):
-                            sl = price * (1 - STOP_LOSS_PCT / 100)
-                            add_position(symbol, price, amount, sl)
-                            adopted.append(symbol)
-        if adopted:
-            send_alert(f"🔄 *ADOPTED LEFTOVER COINS:*\n{', '.join(adopted)}\nNew 3% Stop Loss set!")
+            if not amount or amount <= 0 or coin in ['USDT', 'USDC', 'DAI']: continue
+            symbol = f"{coin}/USDT"
+            if symbol not in exchange.markets: continue
+            try:
+                price = exchange.fetch_ticker(symbol)['last']
+                if amount * price < 1.0: continue          # dust
+                for trig in (False, True):                 # free the coin from any open or stop orders
+                    try:
+                        for o in exchange.fetch_open_orders(symbol, params={'trigger': True} if trig else {}):
+                            exchange.cancel_order(o['id'], symbol, {'trigger': True} if trig else {})
+                    except Exception: pass
+                time.sleep(1)
+                free = exchange.fetch_balance()['free'].get(coin, 0)
+                qty = float(exchange.amount_to_precision(symbol, free))
+                if qty <= 0: failed.append(coin); continue
+                exchange.create_market_sell_order(symbol, qty)
+                remove_position(symbol, "Sold existing")
+                sold.append(f"{coin} (~${qty*price:.2f})")
+            except Exception as e:
+                failed.append(coin); print(f"Sell existing error {coin}: {e}", flush=True)
+        if sold: send_alert("🔴 SOLD EXISTING COINS:\n" + ", ".join(sold))
+        if failed: send_alert("⚠️ Could not sell: " + ", ".join(failed))
+        if not sold and not failed: send_alert("No existing coins to sell.")
     except Exception as e:
-        print(f"Auto-Sync Error: {e}", flush=True)
-        send_alert(f"⚠️ *Auto-Sync Error:*\n`{str(e)[:100]}`\n(Check your API keys on Render)")
+        print(f"Sell-existing Error: {e}", flush=True)
+        send_alert(f"⚠️ Sell-existing error:\n{str(e)[:100]}")
 
 # --- TELEGRAM COMMANDS ---
 def listen_telegram():
@@ -118,7 +133,7 @@ def listen_telegram():
                 offset = upd["update_id"]
                 if "message" in upd and "text" in upd["message"]:
                     txt = upd["message"]["text"].lower()
-                    if txt == "/start": send_alert("🤖 Sniper Bot Active.\n/status\n/balance\n/pause\n/resume")
+                    if txt == "/start": send_alert("🤖 Sniper Bot Active.\n/status\n/balance\n/pause\n/resume\n/sellexisting")
                     elif txt == "/status":
                         pos = get_positions()
                         if not pos: send_alert("🛑 No open trades.")
@@ -138,6 +153,7 @@ def listen_telegram():
                             send_alert(f"💰 *Free USDT:* ${bal:.2f}")
                         except Exception as e:
                             send_alert(f"❌ *Bitget API Error:*\n`{str(e)[:150]}`\n\nPlease check your API keys on Render.")
+                    elif txt == "/sellexisting": sell_existing_coins()
                     elif txt == "/pause": BOT_PAUSED = True; send_alert("⏸ Paused.")
                     elif txt == "/resume": BOT_PAUSED = False; send_alert("▶️ Resumed.")
         except Exception as e:
@@ -148,7 +164,7 @@ def listen_telegram():
 def run_bot():
     global BOT_PAUSED
     init_db()
-    auto_sync_coins() # Adopt old coins on startup
+    if SELL_LEFTOVERS: sell_existing_coins()   # sell coins already held (set SELL_LEFTOVERS=0 after the first run)
     print("🚀 20% Aggressive Bot Started.", flush=True)
     while True:
         try:
@@ -161,11 +177,11 @@ def run_bot():
                     trail = peak * (1 - TRAILING_STOP_PCT / 100)
                     
                     if price <= trail or price <= sl:
-                        exchange.create_market_sell_order(sym, qty)
+                        exchange.create_market_sell_order(sym, float(exchange.amount_to_precision(sym, min(qty, exchange.fetch_balance()['free'].get(sym.split('/')[0], qty)))))
                         remove_position(sym, "Stop/Trail")
                         send_alert(f"🔴 SOLD {sym} @ {price}\nPnL: ${(price-entry)*qty:.2f}")
                     elif price >= entry * (1 + TARGET_PROFIT_PCT / 100):
-                        exchange.create_market_sell_order(sym, qty)
+                        exchange.create_market_sell_order(sym, float(exchange.amount_to_precision(sym, min(qty, exchange.fetch_balance()['free'].get(sym.split('/')[0], qty)))))
                         remove_position(sym, "Take Profit")
                         send_alert(f"🟢 TAKE PROFIT (+20%) {sym} @ {price}\nPnL: ${(price-entry)*qty:.2f}")
                     else:
@@ -191,9 +207,10 @@ def run_bot():
                     if 50.0 <= rsi <= 70.0:
                         decision, reason = ask_ai(sym, chg, vol, rsi)
                         if decision == "BUY":
-                            qty = TRADE_SIZE_USDT / price
+                            spend = max(TRADE_SIZE_USDT, MIN_TRADE_USDT)
+                            qty = spend / price
                             try:
-                                exchange.create_market_buy_order(sym, qty)
+                                exchange.create_market_buy_order(sym, spend)
                                 sl = price * (1 - STOP_LOSS_PCT / 100)
                                 add_position(sym, price, qty, sl)
                                 send_alert(f"🟢 *AI BUY:* {sym} @ {price}\nVol: {chg:.1f}% | RSI: {rsi:.1f}\n🧠 AI: {reason}")
