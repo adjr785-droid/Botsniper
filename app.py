@@ -46,12 +46,12 @@ MIN_VOLUME_USDT = 5_000_000
 RSI_MIN, RSI_MAX = 45.0, 68.0
 MAX_EXTENSION_PCT = 3.0
 LOOP_SECONDS = 20
-SCAN_SECONDS = 60
+SCAN_SECONDS = 1
 HOURLY_BALANCE = os.getenv("HOURLY_BALANCE", "1") == "1"
 BTC_RSI_MIN = 45.0
 BTC_DROP_1H_PCT = 1.5
 BREAKER_ERRORS, BREAKER_WINDOW = 5, 600
-KEYBOARD = {"keyboard": [["💼 Portfolio", "🔎 Markets"], ["💬 Chat", "⚙️ System"]], "resize_keyboard": True, "is_persistent": True}
+KEYBOARD = {"keyboard": [["💼 Portfolio", "🔎 Markets"], ["🛒 Buy", "💬 Chat", "⚙️ System"]], "resize_keyboard": True, "is_persistent": True}
 GATE_MAX_SPREAD_PCT = 0.3
 GATE_MAX_15M_PCT = 4.0
 REBUY_COOLDOWN_HOURS = 6
@@ -68,7 +68,7 @@ STRATEGY_PULLBACK = True
 STRATEGY_MOMENTUM = True
 
 # ---------------- MOMENTUM STRATEGY ----------------
-MOMENTUM_SCAN_SECONDS   = max(60, int(os.getenv("MOMENTUM_SCAN_SECONDS", "300")))
+MOMENTUM_SCAN_SECONDS   = max(60, int(os.getenv("MOMENTUM_SCAN_SECONDS", "60")))
 MOMENTUM_TOP_N          = 5
 MOMENTUM_AI_POOL        = max(1, int(os.getenv("MOMENTUM_AI_POOL", "12")))
 MOMENTUM_MIN_VOLUME     = 20_000_000
@@ -1151,6 +1151,28 @@ def gate_check(sym, t):
         fails.append(f"gate error: {str(e)[:60]}"); note_error("gate", e)
     return (not fails), fails, rsi
 
+# ---------------- MARKET-CAP EXCLUSION ----------------
+_TOP15_FALLBACK = {"BTC", "ETH", "USDT", "BNB", "XRP", "USDC", "SOL", "TRX", "DOGE", "ADA", "BCH", "LINK", "HYPE", "XLM", "SUI"}
+_TOP15_CACHE = {"at": 0.0, "symbols": set(_TOP15_FALLBACK)}
+
+def top15_marketcap_symbols(force=False):
+    """Refresh top-15 market-cap symbols periodically; retain last good result on API failure."""
+    if not force and time.time() - _TOP15_CACHE["at"] < 21600:
+        return set(_TOP15_CACHE["symbols"])
+    try:
+        r = requests.get("https://api.coingecko.com/api/v3/coins/markets",
+                         params={"vs_currency": "usd", "order": "market_cap_desc", "per_page": 15, "page": 1, "sparkline": "false"}, timeout=8)
+        r.raise_for_status()
+        rows = r.json()
+        symbols = {str(x.get("symbol", "")).upper() for x in rows if x.get("symbol")}
+        if len(symbols) >= 10:
+            _TOP15_CACHE.update(at=time.time(), symbols=symbols)
+        else:
+            log("top-15 market-cap API returned too few symbols; retaining cached exclusions")
+    except Exception as e:
+        log(f"top-15 market-cap refresh failed; using cached exclusions: {e}")
+    return set(_TOP15_CACHE["symbols"])
+
 # ---------------- PULLBACK SCAN ----------------
 def _scan_note(kind, status):
     STATE.setdefault("scan", {})[kind] = {"t": time.time(), "status": status}
@@ -1158,14 +1180,13 @@ def _scan_note(kind, status):
 def scan_and_buy():
     if not STRATEGY_PULLBACK: _scan_note("pb", "OFF"); return False
     npos = len(get_positions())
-    if not trading_allowed(): _scan_note("pb", "skipped - paused / daily loss limit"); return False
-    if npos >= MAX_OPEN_POSITIONS: _scan_note("pb", f"skipped - max positions {npos}/{MAX_OPEN_POSITIONS}"); return False
+    auto_allowed = trading_allowed() and npos < MAX_OPEN_POSITIONS
     btc_clear = btc_ok()   # BTC down only blocks BUYING: the scan below keeps running so Gates and the scanner monitor stay fresh
     tickers = exchange.fetch_tickers(); cands = []
-    held = {p['symbol'] for p in get_positions()}
+    held = {p['symbol'] for p in get_positions()}; top15 = top15_marketcap_symbols()
     for sym, t in tickers.items():
         base = sym.split('/')[0]
-        if not sym.endswith('/USDT') or ':' in sym or base in STABLES or base in EXCLUDE_COINS or sym in held: continue
+        if not sym.endswith('/USDT') or ':' in sym or base in STABLES or base in EXCLUDE_COINS or base in top15 or sym in held: continue
         if re.search(r'\d+[LS]$', base): continue
         if (t.get('percentage') or 0) > 0 and (t.get('quoteVolume') or 0) > MIN_VOLUME_USDT and t.get('last'): cands.append((sym, t))
     cands.sort(key=lambda x: x[1].get('quoteVolume') or 0, reverse=True)
@@ -1179,7 +1200,7 @@ def scan_and_buy():
         if not ok: continue
         chg, vol = t['percentage'], t['quoteVolume']
         STATE["best"] = (sym, chg, rsi, time.time())
-        if not btc_clear: continue
+        if not auto_allowed or not btc_clear: continue
         decision, reason = ask_ai(sym, chg, vol, rsi, t)
         if decision == "BUY":
             try:
@@ -1187,7 +1208,7 @@ def scan_and_buy():
                 if open_trade(sym, chg, rsi, reason): _scan_note("pb", f"bought {sym}"); return True
             except Exception as e: log(f"Buy error {sym}: {e}"); note_error("buy", e)
     g = STATE["gates"]; npass = sum(1 for x in g if x[1])
-    _scan_note("pb", f"scanned {len(g)} of {STATE['scanstat']['pb']['universe']} coins in {STATE['scanstat']['pb']['secs']:.1f}s ({STATE['scanstat']['pb']['workers']} workers) · {npass} passed gates · " + ("buy BLOCKED by BTC filter" if not btc_clear and npass else "no buy"))
+    _scan_note("pb", f"scanned {len(g)} candidates (top-15 mcap excluded) in {STATE['scanstat']['pb']['secs']:.1f}s · {npass} passed gates · " + ("auto-buy paused/limited" if not auto_allowed else "buy BLOCKED by BTC filter" if not btc_clear and npass else "no buy"))
     return False
 
 # ---------------- MOMENTUM SCREENER ----------------
@@ -1256,11 +1277,11 @@ def momentum_screener():
     if MOMENTUM_USE_RELATIVE_STRENGTH:
         try: btc_1h = exchange.fetch_ohlcv('BTC/USDT', '1h', limit=MOMENTUM_RS_LOOKBACK_H + 2)
         except Exception as e: log(f"momentum BTC RS fetch err: {e}")
-    cheap = []
+    cheap = []; top15 = top15_marketcap_symbols()
     for sym, t in tickers.items():
         base = sym.split('/')[0]
         if not sym.endswith('/USDT') or ':' in sym: continue
-        if base in STABLES or base in EXCLUDE_COINS: continue
+        if base in STABLES or base in EXCLUDE_COINS or base in top15: continue
         if re.search(r'\d+[LS]$', base): continue
         pct, vol = t.get('percentage'), t.get('quoteVolume') or 0
         if pct is None or pct < 3 or pct > MOMENTUM_MAX_24H or vol < MOMENTUM_MIN_VOLUME: continue
@@ -1554,7 +1575,7 @@ def _table(title, rows):
     body = "\n".join(f"{i:<2} {r[0][:7]:<7} {_px(r[3]):>10} {r[1]:>+9.1f}% {('$%.0fM' % (r[2]/1e6)):>6}" for i, r in enumerate(rows, 1))
     return f"<b>{title}</b>\n<pre>{h}\n{body}</pre>"
 
-MK_PAGES = ["Gainers", "Losers", "Gates", "BTC", "Buy"]
+MK_PAGES = ["Gainers", "Losers", "Gates", "BTC", "Buy", "Entry Timing"]
 
 def market_rows(force=False):
     c = STATE.get("mk")
@@ -1565,6 +1586,80 @@ def market_rows(force=False):
         if sym.endswith('/USDT') and ':' not in sym and base not in STABLES and (x.get('quoteVolume') or 0) > MIN_VOLUME_USDT and x.get('percentage') is not None and x.get('last'):
             rows.append((base, x['percentage'], x['quoteVolume'], x['last']))
     STATE["mk"] = (time.time(), rows); return rows
+
+_ENTRY_TIMING_CACHE = {}
+
+def entry_timing(sym, ticker=None, force=False):
+    """Informational entry-timing label from 1h structure, RSI, extension and short-term impulse."""
+    cached = _ENTRY_TIMING_CACHE.get(sym)
+    if cached and not force and time.time() - cached[0] < 90:
+        return cached[1]
+    try:
+        t = ticker or exchange.fetch_ticker(sym)
+        candles = exchange.fetch_ohlcv(sym, '1h', limit=35)
+        closes = [float(c[4]) for c in candles if c and c[4] is not None]
+        if len(closes) < 21:
+            raise ValueError("insufficient 1h candles")
+        price = float(t.get('last') or closes[-1])
+        ma5 = sum(closes[-5:]) / 5
+        ma10 = sum(closes[-10:]) / 10
+        ma20 = sum(closes[-20:]) / 20
+        rsi = rsi_wilder(closes)
+        extension = (price / ma20 - 1) * 100 if ma20 else 0.0
+        impulse = (closes[-1] / closes[-4] - 1) * 100 if closes[-4] else 0.0
+        change24 = float(t.get('percentage') or 0)
+        # Late takes priority: avoid buying an already stretched/overheated move.
+        if ((rsi is not None and rsi >= 68) or extension >= 4.0 or impulse >= 4.0 or change24 >= 20.0):
+            label = "LATE"
+            reason = "overextended / overheated"
+        elif (price > ma5 > ma10 > ma20 and rsi is not None and 48 <= rsi <= 62
+              and 0 <= extension <= 2.5 and impulse <= 3.0 and change24 < 15.0):
+            label = "EARLY"
+            reason = "uptrend building; not stretched"
+        else:
+            label = "NEUTRAL"
+            reason = "trend or confirmation incomplete"
+        result = {"label": label, "reason": reason, "rsi": rsi, "extension": extension,
+                  "impulse": impulse, "change24": change24, "price": price}
+        _ENTRY_TIMING_CACHE[sym] = (time.time(), result)
+        return result
+    except Exception as e:
+        result = {"label": "NEUTRAL", "reason": "insufficient market data", "rsi": None,
+                  "extension": None, "impulse": None, "change24": None, "price": None}
+        _ENTRY_TIMING_CACHE[sym] = (time.time(), result)
+        log(f"entry timing {sym}: {str(e)[:80]}")
+        return result
+
+def entry_timing_page(force=False):
+    """Market entry-timing table; manual buys have a separate hard block for 1h RSI overbought."""
+    rows = [r for r in market_rows(force) if r[0] not in STABLES and r[0] not in top15_marketcap_symbols()]
+    # Prioritise active liquid markets, then include momentum candidates where available.
+    ranked = sorted(rows, key=lambda r: (r[2], abs(r[1])), reverse=True)[:8]
+    seen = {r[0] for r in ranked}
+    for m in (STATE.get("momentum") or []):
+        base = m.get("sym", "").split("/")[0]
+        if base and base not in seen and f"{base}/USDT" in exchange.markets:
+            ranked.append((base, m.get("pct", 0), m.get("vol", 0), m.get("price", 0)))
+            seen.add(base)
+        if len(ranked) >= 10: break
+    if not ranked:
+        return "📍 <b>ENTRY TIMING</b>\nNo liquid USDT markets available yet."
+    lines = [f"{'Coin':<8} {'Entry':<8} {'RSI':>4} {'vsMA20':>7} {'1h':>6}"]
+    counts = {"EARLY": 0, "NEUTRAL": 0, "LATE": 0}
+    for base, pct, vol, price in ranked[:10]:
+        sym = f"{base}/USDT"
+        t = {"last": price, "percentage": pct} if price else None
+        x = entry_timing(sym, t, force)
+        counts[x["label"]] += 1
+        rsi_txt = f"{x['rsi']:.0f}" if x["rsi"] is not None else "—"
+        ext_txt = f"{x['extension']:+.1f}%" if x["extension"] is not None else "—"
+        imp_txt = f"{x['impulse']:+.1f}%" if x["impulse"] is not None else "—"
+        icon = {"EARLY": "🟢", "NEUTRAL": "🟡", "LATE": "🔴"}[x["label"]]
+        lines.append(f"{base[:8]:<8} {icon}{x['label']:<7} {rsi_txt:>4} {ext_txt:>7} {imp_txt:>6}")
+    return ("📍 <b>ENTRY TIMING</b> · 1h structure\n<pre>" + html.escape("\n".join(lines)) + "</pre>"
+            + f"\n🟢 Early {counts['EARLY']} · 🟡 Neutral {counts['NEUTRAL']} · 🔴 Late {counts['LATE']}"
+            + "\nEarly = setup building · Neutral = wait for confirmation · Late = avoid chasing."
+            + f"\nManual buy protection: blocks confirmed 1h RSI ≥ {MANUAL_OVERBOUGHT_RSI:.0f}.")
 
 def markets_page(n, force=False):
     n %= len(MK_PAGES); hdr = f"🔎 <b>MARKETS</b> · {n+1}/{len(MK_PAGES)}"
@@ -1601,6 +1696,8 @@ def markets_page(n, force=False):
                 f"{(('+' + format(r['rs'], '.1f') + '%') if r.get('rs') is not None else '—'):>5} {r['score']:>3} {r['risk']:>3}"
                 for i, r in enumerate(buys, 1))
             return f"{hdr}\n<b>🚀 BUY-ADVICE</b> — {status}\n{btc_banner}\n<pre>{th}\n{body}</pre>"
+        if n == 5:
+            return hdr + "\n" + entry_timing_page(force)
     except Exception as e: return f"❌ Markets error: {html.escape(str(e)[:120])}"
 
 def _ago(t):
@@ -2369,8 +2466,89 @@ def chat_room(text):
     acts = _vote_actions(votes)
     if acts: send_alert("🔧 AIs agreed on a safe fix:\n" + "\n".join(do_action(a) for a in acts))
 
+# ---------------- MANUAL TRADE ADVISORY + EXECUTION ----------------
+def manual_ai_comment(sym, t=None):
+    """AI opinion is advisory only: it never authorizes, blocks or executes a manual trade."""
+    if not GROQ_KEY:
+        return "HOLD", "AI unavailable (missing Groq key); manual trading remains available."
+    try:
+        timing = entry_timing(sym, t)
+        brief = coin_brief(sym, t, f"Entry timing model: {timing['label']} — {timing['reason']}. This is a user-requested manual-trade review. Assess current position/trade context.")
+        prompt = ("You are a cautious spot-crypto analyst. Give an advisory decision only: BUY, SELL, or HOLD. "
+                  "Do not place trades. Use only supplied data; explain one strongest reason and one key risk. "
+                  'Return ONLY JSON: {"decision":"BUY|SELL|HOLD","reason":"max 35 words"}\n\n' + brief)
+        raw = buy_ai(prompt, 25); obj = _json_obj(raw) or {}
+        decision = str(obj.get("decision", "HOLD")).upper()
+        if decision not in ("BUY", "SELL", "HOLD"): decision = "HOLD"
+        return decision, str(obj.get("reason") or raw).strip()[:220]
+    except Exception as e:
+        return "HOLD", f"AI review unavailable: {str(e)[:120]}"
+
+MANUAL_OVERBOUGHT_RSI = float(os.getenv("MANUAL_OVERBOUGHT_RSI", "70"))
+
+def execute_manual_buy(sym, amount_usdt=None):
+    """Manual buys bypass automated strategy/AI/daily-loss gates, but block objectively overbought entries."""
+    with EXEC_LOCK:
+        if sym not in exchange.markets or not exchange.markets[sym].get("active", True):
+            raise ValueError(f"{sym} is not an active exchange market")
+        if any(p["symbol"] == sym for p in get_positions()):
+            raise ValueError(f"{sym} is already tracked; duplicate manual buys are blocked")
+        if len(get_positions()) >= MAX_OPEN_POSITIONS:
+            raise ValueError(f"Maximum open positions reached ({MAX_OPEN_POSITIONS})")
+        t = exchange.fetch_ticker(sym); price = float(t.get("last") or 0)
+        if price <= 0: raise ValueError("Live price unavailable")
+        # A manual order is blocked only when 1h RSI confirms overbought conditions.
+        # Missing/insufficient candle data is not treated as proof of overbought.
+        timing = entry_timing(sym, t, force=True)
+        rsi_value = timing.get("rsi")
+        if rsi_value is not None and float(rsi_value) >= MANUAL_OVERBOUGHT_RSI:
+            advice, advice_reason = manual_ai_comment(sym, t)
+            reason = (f"1h RSI {float(rsi_value):.1f} is at/above the overbought threshold "
+                      f"({MANUAL_OVERBOUGHT_RSI:.0f}); entry timing is {timing.get('label', 'LATE')} "
+                      f"({timing.get('reason', 'overbought momentum')}).")
+            send_alert(f"⛔ MANUAL BUY BLOCKED: {sym}\nReason: {reason}\n"
+                       f"Price: {price:.8g}\nAI view: {advice} — {advice_reason}\n"
+                       "Wait for RSI to cool and reassess before buying.", layer="alert")
+            return False
+        free = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
+        spend = min(float(amount_usdt) if amount_usdt is not None else min(10.0, max(MIN_TRADE_USDT, MIN_ORDER_USDT)), free)
+        spend = math.floor(spend * 100) / 100
+        if spend < MIN_ORDER_USDT: raise ValueError(f"Insufficient free USDT; available ${free:.2f}, minimum ${MIN_ORDER_USDT:.2f}")
+        if spend > free: raise ValueError("Requested amount exceeds free USDT")
+        order = exchange.create_market_buy_order(sym, spend)
+        px, filled, base_fee = fill_info(order, sym, spend / price)
+        qty = max(0.0, float(filled) - float(base_fee or 0))
+        if qty <= 0: raise RuntimeError("Exchange returned no net filled quantity; position not recorded")
+        entry_fee, fee_estimated = order_fee_usdt(order, sym, px, filled, with_meta=True)
+        sl = px * (1 - STOP_LOSS_PCT / 100)
+        add_position(sym, px, qty, sl, kind="manual", entry_fee_usdt=entry_fee, entry_fee_estimated=fee_estimated)
+        stop_ok = False
+        try:
+            place_stop(sym, qty, sl); time.sleep(1); stop_ok = bool(stop_open(sym, qty, sl))
+        except Exception as e: log(f"manual stop placement {sym}: {e}")
+    # The order and portfolio sync complete before AI is contacted; AI cannot delay or veto execution.
+    advice, advice_reason = manual_ai_comment(sym, t)
+    send_alert(f"🟢 MANUAL BUY SYNCED: {sym}\nSpent ${spend:.2f} @ {px:.8g}\nPortfolio position created and included in automatic monitoring.\nExchange stop {'✅ verified' if stop_ok else '⚠️ verification pending'} @ {sl:.8g}\n🧠 AI view: {advice} — {advice_reason}\nAI advice is informational; it did not block this manual order.", layer="alert")
+    return True
+
+def review_manual_positions():
+    """Periodic BUY/SELL/HOLD commentary for manually initiated positions; never trades."""
+    now = time.time()
+    if now - STATE.get("manual_ai_review_at", 0) < 900: return
+    STATE["manual_ai_review_at"] = now
+    for pos in get_positions():
+        if pos.get("kind") != "manual": continue
+        sym = pos["symbol"]
+        decision, reason = manual_ai_comment(sym)
+        key = f"manual_ai_last:{sym}"
+        previous = kv_get(key, "")
+        current = f"{decision}|{reason}"
+        if not previous or previous.split("|", 1)[0] != decision:
+            send_alert(f"🧠 MANUAL POSITION REVIEW: {sym} — {decision}\n{reason}\nAdvisory only; normal stop/TP management remains active.", layer="alert")
+        kv_set(key, current)
+
 # ---------------- COMMANDS ----------------
-BUTTONS = {"💼 portfolio": "/portfolio", "🔎 markets": "/markets", "💬 chat": "/chat", "⚙️ system": "/system"}
+BUTTONS = {"💼 portfolio": "/portfolio", "🔎 markets": "/markets", "🛒 buy": "/buy", "💬 chat": "/chat", "⚙️ system": "/system"}
 
 def handle_command(txt):
     global BOT_PAUSED
@@ -2415,21 +2593,24 @@ def handle_command(txt):
             else: send_alert("Unknown pending action.")
         else: send_alert("Nothing to confirm.")
     elif cmd == "/buy":
-        if not trading_allowed(): send_alert("🛑 Buy blocked: pause, circuit breaker or daily loss protection is active.", layer="out"); return
         parts = arg.upper().split()
-        if len(parts) < 1: send_alert("Usage: /buy COIN"); return
+        if not parts:
+            send_alert("🛒 MANUAL BUY\nSend /buy COIN [USDT_AMOUNT]\nExample: /buy SOL 10\nManual buying remains available during automated pause/daily-loss locks; balance, duplicate, position-limit and exchange checks still apply.")
+            return
         sym = f"{parts[0]}/USDT"
-        if sym not in exchange.markets: send_alert(f"No {sym} market."); return
-        if any(p["symbol"] == sym for p in get_positions()): send_alert(f"⚠️ {sym} is already tracked; additional buys are blocked to protect position accounting."); return
-        if len(get_positions()) >= MAX_OPEN_POSITIONS: send_alert(f"⚠️ Maximum open positions reached ({MAX_OPEN_POSITIONS})."); return
         try:
-            t = exchange.fetch_ticker(sym)
-            ok, fails, rsi = gate_check(sym, t)
-            if not ok: send_alert(f"🚫 BOT BLOCKED BUY for {sym}:\n- " + "\n- ".join(fails)); return
-            decision, reason = ask_ai(sym, t['percentage'], t['quoteVolume'], rsi, t)
-            if decision == "SKIP": send_alert(f"🧠 AI BLOCKED BUY for {sym}:\n{reason}"); return
-            if open_trade(sym, t['percentage'], rsi, reason): send_alert(f"✅ JOINT BUY EXECUTED for {sym}")
-        except Exception as e: send_alert(f"❌ Manual buy error: {e}")
+            amount = float(parts[1]) if len(parts) > 1 else None
+            if amount is not None and (not math.isfinite(amount) or amount <= 0): raise ValueError("Amount must be a positive USDT value")
+            execute_manual_buy(sym, amount)
+        except Exception as e:
+            send_alert(f"❌ MANUAL BUY NOT EXECUTED: {sym}\n{str(e)[:220]}", layer="out")
+    elif cmd == "/advice":
+        coin = arg.strip().upper()
+        if not coin: send_alert("Usage: /advice COIN"); return
+        sym = coin if "/" in coin else f"{coin}/USDT"
+        if sym not in exchange.markets: send_alert(f"No {sym} market."); return
+        t = exchange.fetch_ticker(sym); decision, reason = manual_ai_comment(sym, t)
+        send_alert(f"🧠 AI ADVICE: {sym} — {decision}\n{reason}\nAdvisory only; no trade was placed.")
     elif not raw.startswith("/") and len(raw) >= 2:
         if STATE.get("chat_mode"):
             _L.ctx = "chat"; chat_room(raw)
@@ -2455,7 +2636,7 @@ def _claim_display(mid):
     return None
 
 def _slow_cb(data):
-    return data in ("pf:r", "sys:status") or data.startswith(("mkr:", "analyze:")) or (data == "mk:4" and not STATE.get("momentum"))
+    return data in ("pf:r", "sys:status") or data.startswith(("mkr:", "analyze:")) or (data in ("mk:4", "mk:5") and not STATE.get("momentum"))
 
 def handle_callback(data, mid=None):
     use = _claim_display(mid) if data.startswith(DISPLAY_CB) else None
@@ -2581,6 +2762,13 @@ def _scan_cycle_bg():
         STATE["scan_running"] = False
         STATE["scan_finished"] = time.time()
         _L.ctx = None
+        # Continuous discovery: begin another cycle after a short yield; the engine's
+        # position/stop heartbeat remains independent and overlap is prevented.
+        if STATE.get("scan_continuous", True):
+            time.sleep(1)
+            if not STATE.get("scan_running"):
+                STATE["scan_running"] = True; STATE["scan_started"] = time.time()
+                threading.Thread(target=_scan_cycle_bg, daemon=True).start()
 
 # ---------------- MAIN ENGINE ----------------
 def run_bot():
@@ -2594,26 +2782,26 @@ def run_bot():
         try: sweep_chat()
         except Exception as e: log(f"startup sweep err {e}")
     reset_display_layers()
-    send_alert("🚀 Bot started.", layer="alert"); ensure_keyboard(); last_scan = 0
+    send_alert("🚀 Bot started. Continuous scanner enabled; top 15 market-cap coins excluded.", layer="alert"); ensure_keyboard(); last_scan = 0
+    STATE["scan_continuous"] = True
     last_audit = time.time() - AUDIT_SECONDS + min(60, AUDIT_SECONDS); last_doc = time.time() - DOCTOR_SECONDS + min(120, DOCTOR_SECONDS)   # first self-audit one minute after start
     while True:
         STATE["hb_engine"] = time.time()
         try:
             with LOCK:
                 manage_positions(); verify_stops()
+                if time.time() - STATE.get("manual_ai_review_at", 0) >= 900:
+                    threading.Thread(target=review_manual_positions, daemon=True).start()
                 if STATE.pop("force_scan", False): last_scan = 0; STATE["momentum_last_scan"] = 0
                 if DOCTOR_SECONDS and time.time() - last_doc >= DOCTOR_SECONDS:
                     last_doc = time.time(); threading.Thread(target=_doctor_bg, daemon=True).start()
                 if AUDIT_SECONDS and time.time() - last_audit >= AUDIT_SECONDS:
                     last_audit = time.time(); audit_and_heal()
             # Never let a slow scanner delay the next 20-second position/stop-management cycle.
-            if time.time() - last_scan >= SCAN_SECONDS:
-                last_scan = time.time()
-                if not STATE.get("scan_running"):
-                    STATE["scan_running"] = True; STATE["scan_started"] = time.time()
-                    threading.Thread(target=_scan_cycle_bg, daemon=True).start()
-                else:
-                    _scan_note("engine", "previous scan cycle still running; overlapping scan prevented")
+            if not STATE.get("scan_chain_started"):
+                STATE["scan_chain_started"] = True
+                STATE["scan_running"] = True; STATE["scan_started"] = time.time()
+                threading.Thread(target=_scan_cycle_bg, daemon=True).start()
         except Exception as e: log(f"Loop Error: {e}")
         time.sleep(LOOP_SECONDS)
 
