@@ -651,7 +651,8 @@ def gate_check(sym, t):
 # ---------------- PULLBACK SCAN ----------------
 def scan_and_buy():
     if not STRATEGY_PULLBACK: return False
-    if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS or not btc_ok(): return False
+    if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: return False
+    btc_clear = btc_ok()   # BTC down only blocks BUYING: the scan below keeps running so Gates and the scanner monitor stay fresh
     tickers = exchange.fetch_tickers(); cands = []
     held = {p['symbol'] for p in get_positions()}
     for sym, t in tickers.items():
@@ -666,6 +667,7 @@ def scan_and_buy():
         if not ok: continue
         chg, vol = t['percentage'], t['quoteVolume']
         STATE["best"] = (sym, chg, rsi, time.time())
+        if not btc_clear: continue
         decision, reason = ask_ai(sym, chg, vol, rsi)
         if decision == "BUY":
             try:
@@ -731,7 +733,7 @@ def fake_risk_score(sym, t, o1h):
     return min(100, risk), hard, flags
 
 def momentum_screener():
-    if MOMENTUM_USE_BTC_FILTER and not btc_ok(): return []
+    # scanning never stops when BTC is down; only buying is gated (see scan_and_buy_momentum)
     try: tickers = exchange.fetch_tickers()
     except Exception as e: log(f"momentum tickers err: {e}"); return []
     # Pre-fetch BTC 1h once for relative strength comparison
@@ -749,31 +751,38 @@ def momentum_screener():
         if pct is None or pct < 3 or pct > MOMENTUM_MAX_24H or vol < MOMENTUM_MIN_VOLUME: continue
         cheap.append((sym, t))
     cheap.sort(key=lambda x: x[1].get('quoteVolume') or 0, reverse=True)
-    out = []
+    out = []; mon = []
     for sym, t in cheap[:MOMENTUM_MAX_CANDIDATES]:
         try:
             o1h = exchange.fetch_ohlcv(sym, '1h', limit=60)
             o4h = exchange.fetch_ohlcv(sym, '4h', limit=30)
             ms, comp = momentum_score(sym, t, o1h, o4h)
-            if ms < 30: continue
-            rsi_1h = comp.get("rsi")
-            if rsi_1h is None or rsi_1h > MOMENTUM_MAX_RSI_1H: continue
+            rsi_1h = comp.get("rsi"); cl = [c[4] for c in o1h] if o1h else []
+            m = {"sym": sym, "score": ms, "price": t.get('last') or (cl[-1] if cl else 0), "pct": t.get('percentage') or 0,
+                 "rsi": rsi_1h, "rsi_4h": None, "risk": 0, "rs": None, "ai_approved": None, "why": "",
+                 "ma5": sum(cl[-5:]) / 5 if len(cl) >= 5 else None, "ma10": sum(cl[-10:]) / 10 if len(cl) >= 10 else None,
+                 "ma20": sum(cl[-20:]) / 20 if len(cl) >= 20 else None}
+            mon.append(m)
+            if ms < 30: m["why"] = f"score {ms}<30"; continue
+            if rsi_1h is None or rsi_1h > MOMENTUM_MAX_RSI_1H: m["why"] = "no RSI" if rsi_1h is None else f"RSI 1h {rsi_1h:.0f} high"; continue
             rsi_4h = rsi_wilder([c[4] for c in o4h]) if o4h and len(o4h) >= 20 else None
-            if rsi_4h is None or rsi_4h > MOMENTUM_MAX_RSI_4H: continue
+            m["rsi_4h"] = rsi_4h
+            if rsi_4h is None or rsi_4h > MOMENTUM_MAX_RSI_4H: m["why"] = "no 4h RSI" if rsi_4h is None else f"RSI 4h {rsi_4h:.0f} high"; continue
             fr, hard, flags = fake_risk_score(sym, t, o1h)
-            if hard: continue
+            m["risk"] = fr
+            if hard: m["why"] = "risk: " + ", ".join(flags)[:30]; continue
             # Relative strength — coin must outperform BTC over lookback
             if MOMENTUM_USE_RELATIVE_STRENGTH:
-                if btc_1h is None or len(btc_1h) < MOMENTUM_RS_LOOKBACK_H + 1: continue
-                if len(o1h) < MOMENTUM_RS_LOOKBACK_H + 1: continue
+                if btc_1h is None or len(btc_1h) < MOMENTUM_RS_LOOKBACK_H + 1: m["why"] = "no BTC data for RS"; continue
+                if len(o1h) < MOMENTUM_RS_LOOKBACK_H + 1: m["why"] = "short history"; continue
                 btc_change = (btc_1h[-1][4] / btc_1h[-MOMENTUM_RS_LOOKBACK_H - 1][4] - 1) * 100
                 coin_change = (o1h[-1][4] / o1h[-MOMENTUM_RS_LOOKBACK_H - 1][4] - 1) * 100
-                rs = coin_change - btc_change
-                if rs < MOMENTUM_RS_MIN_PCT: continue
+                rs = coin_change - btc_change; m["rs"] = rs
+                if rs < MOMENTUM_RS_MIN_PCT: m["why"] = f"RS {rs:+.1f}% vs BTC"; continue
             else:
                 rs = None
             atr = _atr(o1h, 14)
-            if not atr: continue
+            if not atr: m["why"] = "no ATR"; continue
             out.append({"sym": sym, "score": ms, "risk": fr, "pct": t.get('percentage') or 0,
                         "flags": flags, "rsi": rsi_1h, "rsi_4h": rsi_4h,
                         "price": t.get('last') or 0, "vol": t.get('quoteVolume') or 0,
@@ -802,6 +811,16 @@ def momentum_screener():
 
     approved = [r for r in to_check if r.get("ai_approved") is True]
     approved.sort(key=lambda x: x["score"], reverse=True)
+    # scanner monitor: the best coins scanned this round, whether or not they passed every filter
+    done = {r["sym"]: r for r in out}; pool = {r["sym"] for r in to_check}
+    for m in mon:
+        r = done.get(m["sym"])
+        if r is None: continue
+        m["ai_approved"] = r.get("ai_approved")
+        if m["sym"] not in pool: m["why"] = "below AI pool"
+        elif r.get("ai_approved") is not True: m["why"] = "AI rejected"
+    mon.sort(key=lambda x: x["score"], reverse=True)
+    STATE["monitor"] = {"t": time.time(), "n": len(cheap), "scored": len(mon), "rows": mon[:8]}
     return approved[:MOMENTUM_TOP_N]
 
 def _is_buy_advice(r):
@@ -1025,7 +1044,7 @@ def markets_page(n, force=False):
             if b and time.time() - b[3] < 900: lines.append(f"Best pullback: {b[0]} (24H {b[1]:+.1f}%, RSI {b[2]:.0f})")
             return "\n".join(lines)
         if n == 4:
-            if force or not STATE.get("momentum"):
+            if force or STATE.get("momentum") is None:
                 try: STATE["momentum"] = momentum_screener()
                 except Exception as e: return f"{hdr}\n<pre>❌ Buy scan failed: {html.escape(str(e)[:120])}</pre>"
             held = {p['symbol'] for p in get_positions()}
@@ -1033,21 +1052,35 @@ def markets_page(n, force=False):
             try: momo_today = int(kv_get(f"momo_count:{today()}", 0) or 0)
             except Exception: momo_today = 0
             if STATE.get("btc_blocked"):
-                btc_banner = "⚠️ <b>BTC DOWN</b> — momentum active, reduced size · must beat BTC by ≥3%"
+                btc_banner = "⚠️ <b>BTC DOWN</b> — scanner still running · momentum active, reduced size · must beat BTC by ≥3%"
             else:
                 btc_banner = "✅ BTC ok — both strategies armed"
             status = f"🤖 auto-buy {momo_today}/{MOMENTUM_MAX_PER_DAY}" if MOMENTUM_AUTO_BUY and momo_today < MOMENTUM_MAX_PER_DAY else "⏸ daily limit used" if momo_today >= MOMENTUM_MAX_PER_DAY else "⚙️ advise-only"
             if not buys:
                 return (f"{hdr}\n<b>🚀 BUY-ADVICE</b> {status}\n{btc_banner}\n"
                         f"<pre>No coins pass momentum + RSI 1h≤{int(MOMENTUM_MAX_RSI_1H)} & 4h≤{int(MOMENTUM_MAX_RSI_4H)}"
-                        + (f" + RS ≥ {MOMENTUM_RS_MIN_PCT}%" if MOMENTUM_USE_RELATIVE_STRENGTH else "") + " + AI.</pre>")
+                        + (f" + RS ≥ {MOMENTUM_RS_MIN_PCT}%" if MOMENTUM_USE_RELATIVE_STRENGTH else "") + " + AI.</pre>\n" + monitor_text())
             th = f"{'#':<2} {'Coin':<7} {'Price':>10} {'24H%':>7} {'1h':>3} {'4h':>3} {'RS':>5} {'M':>3} {'R':>3}"
             body = "\n".join(
                 f"{i:<2} {r['sym'].split('/')[0][:7]:<7} {_px(r.get('price') or 0):>10} {r['pct']:>+6.1f}% {int(r['rsi'] or 0):>3} {int(r['rsi_4h'] or 0):>3} "
                 f"{(('+' + format(r['rs'], '.1f') + '%') if r.get('rs') is not None else '—'):>5} {r['score']:>3} {r['risk']:>3}"
                 for i, r in enumerate(buys, 1))
-            return f"{hdr}\n<b>🚀 BUY-ADVICE</b> — {status}\n{btc_banner}\n<pre>{th}\n{body}</pre>"
+            return f"{hdr}\n<b>🚀 BUY-ADVICE</b> — {status}\n{btc_banner}\n<pre>{th}\n{body}</pre>\n" + monitor_text()
     except Exception as e: return f"❌ Markets error: {html.escape(str(e)[:120])}"
+
+def monitor_text():
+    m = STATE.get("monitor")
+    if not m or not m.get("rows"): return "🛰 <b>SCANNER MONITOR</b>\n<pre>No scan finished yet. Tap Refresh.</pre>"
+    f = lambda v: _px(v) if v else "—"
+    n = lambda v: f"{v:.0f}" if v is not None else "—"
+    head = f"🛰 <b>SCANNER MONITOR</b> · {time.strftime('%H:%M', time.gmtime(m['t']))} UTC ({int((time.time() - m['t']) / 60)} min ago) · scanned {m['scored']} of {m['n']}"
+    lines = []
+    for i, r in enumerate(m["rows"][:5], 1):
+        st = "✅ BUY-ADVICE" if _is_buy_advice(r) else (r.get("why") or "wait")
+        lines.append(f"{i} {r['sym'].split('/')[0][:7]:<7} {f(r['price']):>10}  RSI {n(r['rsi'])}/{n(r['rsi_4h'])}  M{r['score']}")
+        lines.append(f"  MA5 {f(r['ma5'])} | MA10 {f(r['ma10'])} | {r['pct']:+.1f}%")
+        lines.append(f"  {st}")
+    return head + "\n<pre>" + html.escape("\n".join(lines)) + "</pre>"
 
 def mk_kb(n):
     n %= len(MK_PAGES); p, q = (n - 1) % len(MK_PAGES), (n + 1) % len(MK_PAGES)
@@ -1159,10 +1192,102 @@ def audit_system():
     if now - STATE["hb_tg"] > 180: issues.append(f"telegram silent {int(now-STATE['hb_tg'])}s")
     return issues
 
-def run_audit():
-    issues = audit_system()
-    if not issues: send_alert("🩺 AUDIT\n✅ All checks passed.")
-    else: send_alert("🩺 AUDIT PROBLEMS:\n- " + "\n- ".join(issues))
+# ---------------- SELF-HEAL ----------------
+AUDIT_SECONDS = int(os.getenv("AUDIT_SECONDS", "900"))   # self-audit and repair every 15 min (0 = off)
+QTY_DRIFT_PCT = 3.0                                       # database vs account quantity tolerance
+
+def stop_orders(sym):
+    """Open stop (trigger sell) orders for a symbol, or None when the exchange cannot be read."""
+    try: return [o for o in exchange.fetch_open_orders(sym, params={'trigger': True}) if o.get('side') == 'sell']
+    except Exception as e: note_error("stop list", e); return None
+
+def _stop_price(o):
+    try:
+        v = o.get('triggerPrice') or o.get('stopPrice') or (o.get('info') or {}).get('triggerPrice')
+        return float(v) if v else None
+    except Exception: return None
+
+def merge_duplicate_positions(fixed):
+    """The same coin tracked twice (symbol variants): merge into one row with the summed quantity and the weighted entry."""
+    groups = {}
+    for p in get_positions(): groups.setdefault(p['symbol'].split('/')[0].split(':')[0].upper(), []).append(p)
+    for coin, ps in groups.items():
+        if len(ps) < 2: continue
+        canon = [x for x in ps if x['symbol'] == f"{coin}/USDT"]          # keep the normal spot symbol the bot uses everywhere
+        keep = canon[0] if canon else max(ps, key=lambda x: x['quantity'] * x['entry_price'])
+        q = sum(x['quantity'] for x in ps); entry = sum(x['quantity'] * x['entry_price'] for x in ps) / q if q > 0 else keep['entry_price']
+        update_position(keep['symbol'], quantity=q, entry_price=entry, peak_price=max((x['peak_price'] or 0) for x in ps),
+                        opened_at=min((x['opened_at'] or int(time.time())) for x in ps))
+        for x in ps:
+            if x['symbol'] != keep['symbol']: cancel_orders(x['symbol']); remove_position(x['symbol'], "merged duplicate")
+        fixed.append(f"{coin}: {len(ps)} duplicate rows merged into one ({q:.6g})")
+
+def reconcile_balances(fixed, problems):
+    """Make the database match the account: drop positions that are gone, fix drifted quantities, adopt untracked coins."""
+    try: bal = exchange.fetch_balance(); totals = bal.get('total', {})
+    except Exception as e: problems.append(f"account unreadable: {str(e)[:60]}"); return
+    for p in get_positions():
+        sym = p['symbol']; coin = sym.split('/')[0]
+        try: price = exchange.fetch_ticker(sym)['last']
+        except Exception: problems.append(f"no price for {sym}"); continue
+        held = float(totals.get(coin, 0) or 0)
+        if held * price < 1.0:
+            cancel_orders(sym); remove_position(sym, "reconcile: not in account"); fixed.append(f"{coin}: not in the account, removed from tracking")
+        elif abs(held - p['quantity']) > p['quantity'] * QTY_DRIFT_PCT / 100:
+            update_position(sym, quantity=held); fixed.append(f"{coin}: quantity {p['quantity']:.6g} -> {held:.6g} to match the account")
+    tracked = {p['symbol'].split('/')[0].split(':')[0].upper() for p in get_positions()}
+    try: loose = [(c, a * px) for sym, c, a, px in held_coins(bal) if c.upper() not in tracked]
+    except Exception as e: problems.append(f"untracked check failed: {str(e)[:60]}"); return
+    if loose:
+        names = ", ".join(f"{c} (~${v:.2f})" for c, v in loose)
+        if ADOPT_UNTRACKED and not SELL_LEFTOVERS: adopt_untracked(); fixed.append(f"untracked coins now tracked with a stop: {names}")
+        else: problems.append(f"untracked coins not managed: {names}")
+
+def repair_stops(fixed, problems):
+    """Exactly one exchange stop per position, with the right size and price: place missing ones, cancel duplicates, replace wrong ones."""
+    for p in get_positions():
+        sym = p['symbol']; coin = sym.split('/')[0]; q = p['quantity']
+        if q * p['stop_loss'] < 1.05: continue
+        orders = stop_orders(sym)
+        if orders is None: problems.append(f"{coin}: stops unreadable"); continue
+        def right(o):
+            amt, px = o.get('amount'), _stop_price(o)
+            return (amt is None or abs(float(amt) - q) <= q * 0.02) and (px is None or abs(px / p['stop_loss'] - 1) <= 0.005)
+        good = [o for o in orders if right(o)]
+        if len(orders) == 1 and len(good) == 1: continue
+        keep = good[0] if good else None; cancelled = 0
+        for o in orders:
+            if o is keep: continue
+            try: exchange.cancel_order(o['id'], sym, {'trigger': True}); cancelled += 1
+            except Exception as e: log(f"cancel stop err {sym}: {e}")
+        if keep is None:
+            ok = ensure_stop(p)
+            if ok: fixed.append(f"{coin}: " + ("wrong stop replaced" if orders else "missing stop placed") + f" @ {p['stop_loss']:.6g}")
+            elif ok is False: problems.append(f"{coin}: could not place the exchange stop")
+        elif cancelled: fixed.append(f"{coin}: {cancelled} duplicate stop(s) cancelled")
+
+def audit_and_heal(manual=False):
+    """Repair what can be repaired, then report what is left. Runs on a timer inside run_bot and on /audit."""
+    fixed, problems = [], []
+    with LOCK:
+        for step in (merge_duplicate_positions, reconcile_balances, repair_stops):
+            try:
+                if step is merge_duplicate_positions: step(fixed)
+                else: step(fixed, problems)
+            except Exception as e: problems.append(f"{step.__name__} failed: {str(e)[:60]}"); note_error("heal", e)
+    remaining = audit_system()
+    for r in problems:
+        if r not in remaining: remaining.append(r)
+    if not (fixed or remaining) and not manual: return
+    msg = "🩺 AUDIT"
+    if fixed: msg += "\n🔧 Repaired:\n- " + "\n- ".join(fixed)
+    if remaining: msg += "\n⚠️ Still wrong:\n- " + "\n- ".join(remaining)
+    if not (fixed or remaining): msg += "\n✅ All checks passed."
+    if not manual and msg == STATE.get("audit_last") and time.time() - STATE.get("audit_last_t", 0) < 21600: return   # same open problem: stay quiet for 6 h
+    STATE["audit_last"], STATE["audit_last_t"] = msg, time.time()
+    send_alert(msg)
+
+def run_audit(): audit_and_heal(manual=True)
 
 # ---------------- CHAT ----------------
 def chat_context():
@@ -1417,11 +1542,14 @@ def run_bot():
         try: sweep_chat()
         except Exception as e: log(f"startup sweep err {e}")
     ensure_keyboard(); send_alert("🚀 Bot started."); last_scan = 0
+    last_audit = time.time() - AUDIT_SECONDS + min(60, AUDIT_SECONDS)   # first self-audit one minute after start
     while True:
         STATE["hb_engine"] = time.time()
         try:
             with LOCK:
                 manage_positions(); verify_stops()
+                if AUDIT_SECONDS and time.time() - last_audit >= AUDIT_SECONDS:
+                    last_audit = time.time(); audit_and_heal()   # self-audit and repair on a timer
                 if time.time() - last_scan >= SCAN_SECONDS:
                     last_scan = time.time()
                     scan_and_buy()               # pullback (BTC gated)
