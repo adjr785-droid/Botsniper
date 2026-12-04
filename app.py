@@ -154,6 +154,7 @@ PAGE_CHARS = 3300
 STARTUP_CLEAN = os.getenv("STARTUP_CLEAN", "1") == "1"
 SWEEP_SPAN = 400
 _IDLOCK = threading.Lock()
+_LAYER_LOCK = threading.RLock()      # keeps the alert layer and the output layer in order when several threads send at once
 
 class CtxPool(ThreadPoolExecutor):
     # worker threads inherit the caller's context so UI work stays on the UI exchange
@@ -192,8 +193,23 @@ def raw_send(msg, kb=None, mode=None):
     return (r.get("result") or {}).get("message_id") if r.get("ok") else None
 
 def nav_kb(): return inline([[("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0"), ("⚙️ System", "sys:panel")]])
+def alert_kb(): return inline([[("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0"), ("⚙️ System", "sys:panel")], [("🗑 Clear", "al:clear")]])
+
+def _repost_display():
+    """An alert is re-sent so it notifies you, which would drop it BELOW the output. Re-send the output right after it:
+    alerts stay in the upper layer, the output of buttons and commands stays in the lower layer (next to the keyboard)."""
+    last = STATE.get("disp_last"); old = kv_get("disp_mid")
+    if not last or not old: return
+    body = {"chat_id": TG_CHAT_ID, "text": last["text"][:4000]}
+    if last.get("kb"): body["reply_markup"] = last["kb"]
+    if last.get("mode"): body["parse_mode"] = last["mode"]
+    r = tg_api("sendMessage", body, quiet=True)
+    if r.get("ok"):
+        kv_set("disp_mid", r["result"]["message_id"])
+        tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
 
 def alert_layer(msg, kb=None):
+  with _LAYER_LOCK:
     try: ring = json.loads(kv_get("alert_ring", "[]") or "[]")
     except Exception: ring = []
     ring = (ring + [f"{time.strftime('%H:%M', time.gmtime(time.time() + 3600))} {str(msg).strip()[:450]}"])[-ALERT_KEEP:]
@@ -201,12 +217,13 @@ def alert_layer(msg, kb=None):
     text = "🔔 ALERTS (latest last)\n" + "\n──────\n".join(ring)
     while len(text) > 3900 and len(ring) > 1: ring = ring[1:]; text = "🔔 ALERTS (latest last)\n" + "\n──────\n".join(ring)
     old = kv_get("alert_mid")
-    mid = raw_send(text, kb if kb and "keyboard" in kb else inline([[("🗑 Clear", "al:clear")]]))
+    mid = raw_send(text, kb if kb and "keyboard" in kb else alert_kb())
     if mid:
         kv_set("alert_mid", mid)
         if old:
             try: tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)})
             except Exception: pass
+        _repost_display()
 
 def send_alert(msg, kb=None, mode=None, layer=None):
     ctx = getattr(_L, "ctx", None)
@@ -312,12 +329,15 @@ def pager_kb(kb, i, n):
     return {"inline_keyboard": rows}
 
 def show(text, kb=None, mode=None, mid=None, page=None):
+  with _LAYER_LOCK:
     text = str(text)
+    if kb is None: kb = nav_kb()                  # every output carries the navigation keys
     if mode is None and len(text) > PAGE_CHARS:
         pages = split_pages(text); STATE["pg"] = {"text": text, "kb": kb}
         i = min(max(page or 0, 0), len(pages) - 1)
         text = f"{pages[i]}\n\n📄 {i+1}/{len(pages)}"; kb = pager_kb(kb, i, len(pages))
     elif page is None: STATE["pg"] = None
+    STATE["disp_last"] = {"text": text, "kb": kb, "mode": mode}
     if not mid: mid = kv_get("disp_mid")
     body = {"chat_id": TG_CHAT_ID, "text": text[:4000]}
     if kb: body["reply_markup"] = kb
@@ -1663,11 +1683,19 @@ SAFE_ACTIONS = {
 }
 ACTION_COOLDOWN = 600
 
+def _friendly_err(e):
+    """Short, readable AI error (no 'HTTPSConnectionPool(host=...)' noise)."""
+    s = str(e or "")
+    if isinstance(e, requests.exceptions.Timeout) or "timed out" in s.lower():
+        m = re.search(r"timeout=\(?(?:\d+, ?)?(\d+)", s); return f"timed out after {m.group(1) if m else '?'}s (provider too slow)"
+    if isinstance(e, requests.exceptions.ConnectionError) or "connectionpool" in s.lower(): return "connection failed (network or provider unreachable)"
+    return re.sub(r"\s+", " ", s)[:140]
+
 def ai_note(name, ok, ms=0, err=None):
     d = STATE.setdefault("ai", {}).setdefault(name, {"ok": 0, "fail": 0, "streak": 0, "last_ok": 0, "last_err": "", "last_err_t": 0, "ms": 0})
     if ok: d["ok"] += 1; d["streak"] = 0; d["last_ok"] = time.time(); d["ms"] = int(ms)
     else:
-        d["fail"] += 1; d["streak"] += 1; d["last_err"] = str(err)[:140]; d["last_err_t"] = time.time()
+        d["fail"] += 1; d["streak"] += 1; d["last_err"] = _friendly_err(err); d["last_err_t"] = time.time()
         if _model_gone(err): repair_async(name)                  # model retired / not found -> self-repair starts at once
 
 AI_NAMES = ("🧠 Groq · Qwen", "✨ Gemini", "⚡ Groq · GPT-OSS")     # the chat / doctor AIs; buy advice uses BUY_AI_NAME on its own
@@ -1825,15 +1853,22 @@ def ai_doctor(manual=False):
         return
     if not manual:
         ok_v = [v for v in voices if ai_state(v[0])[0] != "🔴"] or voices
-        STATE["doc_i"] = (STATE.get("doc_i", -1) + 1) % len(ok_v); voices = [ok_v[STATE["doc_i"]]]
+        STATE["doc_i"] = (STATE.get("doc_i", -1) + 1) % len(ok_v); i = STATE["doc_i"]
+        voices = ok_v[i:] + ok_v[:i] + [v for v in voices if v not in ok_v]      # rotated start; every other AI is a fallback
     snap = system_snapshot()
     def ask(v):
         name, fn = v; t0 = time.time()
         try:
             r = fn([{"role": "system", "content": DOCTOR_SYSTEM}, {"role": "user", "content": snap}])
             ai_note(name, bool(r), (time.time() - t0) * 1000, None if r else "empty reply"); return (name, _parse_doctor(r), None)
-        except Exception as e: ai_note(name, False, err=e); return (name, None, str(e)[:80])
-    with CtxPool(max_workers=len(voices)) as ex: res = list(ex.map(ask, voices))
+        except Exception as e: ai_note(name, False, err=e); return (name, None, _friendly_err(e)[:80])
+    if manual:
+        with CtxPool(max_workers=len(voices)) as ex: res = list(ex.map(ask, voices))
+    else:
+        res = []
+        for v in voices:                                   # one AI is enough: the next one takes over if this one fails
+            res.append(ask(v))
+            if res[-1][1]: break
     good = [(n, d) for n, d, e in res if d]
     if not good:
         send_alert("🤖 DOCTOR: no AI answered - " + "; ".join(f"{n}: {e}" for n, d, e in res), layer="alert"); return
@@ -1915,7 +1950,7 @@ def gemini_voice():
         r = None
         for model in _current_models("gem"):
             r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
-                              json={"system_instruction": {"parts": [{"text": sysm}]}, "contents": con, "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900}}, timeout=20)
+                              json={"system_instruction": {"parts": [{"text": sysm}]}, "contents": con, "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900}}, timeout=(10, 45))      # Gemini 3 thinks before it answers: 20 s was too short
             if r.ok or r.status_code not in (429, 404, 400, 503): break
         if r.status_code == 429: raise RuntimeError("rate limit")
         if not r.ok: raise RuntimeError(_api_error(r))
@@ -1944,7 +1979,7 @@ def chat_room(text):
             msgs = [{"role": "system", "content": system}] + STATE["chat"][-10:] + [{"role": "user", "content": text}]
             r = fn(msgs) or None; ai_note(name, bool(r), (time.time() - t0) * 1000, None if r else "empty reply")
             return (name, r, None)
-        except Exception as e: ai_note(name, False, err=e); return (name, None, str(e)[:120])
+        except Exception as e: ai_note(name, False, err=e); return (name, None, _friendly_err(e)[:120])
     results = [None] * len(voices)
     with CtxPool(max_workers=len(voices)) as ex:
         futures = [ex.submit(ask, name, fn) for name, fn in voices]
@@ -2209,4 +2244,4 @@ if __name__ == "__main__":
     log("=== STARTING APP ===")
     prepare_telegram_polling()
     threading.Thread(target=supervisor, daemon=True).start()
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
