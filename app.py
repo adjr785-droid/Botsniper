@@ -1,6 +1,8 @@
 import os, re, json, math, html, time, sqlite3, requests, ccxt, threading
 from concurrent.futures import ThreadPoolExecutor
 from flask import Flask
+try: from flask import request as _flask_request
+except Exception: _flask_request = None
 
 # ---------------- CONFIGURATION ----------------
 API_KEY = os.getenv("BITGET_API_KEY")
@@ -42,6 +44,8 @@ GATE_MAX_SPREAD_PCT = 0.3
 GATE_MAX_15M_PCT = 4.0
 REBUY_COOLDOWN_HOURS = 6
 HANG_RESTART = os.getenv("HANG_RESTART", "1") == "1"
+LEARN = os.getenv("AI_LEARN", "1") == "1"            # the buy AI writes a lesson after every losing trade and reuses it
+BUY_MIN_CONF = int(os.getenv("BUY_MIN_CONF", "60"))      # buy advice needs at least this confidence (0-100)
 SCAN_WORKERS = min(16, max(1, int(os.getenv("SCAN_WORKERS", "8"))))      # parallel scan workers (8 default, 16 max)
 SCAN_RPS = max(2.0, float(os.getenv("SCAN_RPS", "14")))                 # all workers together stay under this many Bitget requests/second
 PULLBACK_MAX_CANDIDATES = int(os.getenv("PULLBACK_MAX_CANDIDATES", "400"))
@@ -137,6 +141,7 @@ STATE = {"gates": [], "audit_open": {}, "hb_engine": time.time(), "hb_tg": time.
          "best": None, "last_stop_check": 0, "chat_mode": False,
          "momentum": [], "momentum_last_scan": 0}
 LOCK = threading.RLock()
+STARTED = time.time()
 
 def log(*a):
     line = " ".join(str(x) for x in a); print(line, flush=True)
@@ -351,6 +356,9 @@ def kv_set(k, v):
     c = conn(); c.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (k, str(v))); c.commit(); c.close()
 def log_trade(sym, entry, px, qty, pnl, reason):
     c = conn(); c.execute("INSERT INTO trades VALUES (?,?,?,?,?,?,?)", (int(time.time()), sym, entry, px, qty, pnl, reason)); c.commit(); c.close()
+    if pnl < 0 and LEARN and GROQ_KEY:
+        try: threading.Thread(target=_lesson_bg, args=(sym, entry, px, pnl, reason), daemon=True).start()
+        except Exception: pass
 def get_positions():
     c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM positions")]; c.close(); return rows
 
@@ -492,7 +500,7 @@ def buy_ai(prompt, timeout=20):
     """ONE AI is enough for buy advice: Groq GPT-OSS (the second model is tried only if the first one fails).
     The chat and doctor AIs never take part, so they can be down without blocking buy advice."""
     last = None
-    for model in BUY_AI_MODELS:
+    for model in _current_models("buy"):
         t0 = time.time()
         try:
             r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
@@ -504,36 +512,102 @@ def buy_ai(prompt, timeout=20):
         except Exception as e: last = e
     ai_note(BUY_AI_NAME, False, err=last); raise last
 
-def ask_ai(symbol, change, volume, rsi):
-    if not GROQ_KEY: return "BUY", "No AI key (rules only)"
-    prompt = (f"Coin: {symbol}. 24h change: {change:.1f}%. Volume: ${volume/1e6:.1f}M. 1h RSI: {rsi:.1f}. "
-              f"The bot's hard rule blocks buying if RSI > {RSI_MAX}. "
-              "As an AI risk manager, independently verify the RSI. If overbought (> 65), reply SKIP. "
-              "Otherwise, evaluate if a small long trade is reasonable or a pump-and-dump. "
-              "Reply EXACTLY as:\nDECISION: BUY or SKIP\nREASON: one short sentence")
+# ---------------- BUY AI (one active AI, smart brief, learns from losses) ----------------
+def _json_obj(text):
+    m = re.search(r"\{.*\}", text or "", re.S)
+    try: return json.loads(m.group(0)) if m else None
+    except Exception: return None
+
+def performance_brief():
+    try:
+        c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM trades ORDER BY ts DESC LIMIT 40")]; c.close()
+    except Exception: return "no trade history"
+    if not rows: return "no closed trades yet"
+    w = [r['pnl'] for r in rows if r['pnl'] > 0]; l = [r['pnl'] for r in rows if r['pnl'] <= 0]
+    last = "; ".join(f"{r['symbol'].split('/')[0]} {r['pnl']:+.2f} ({r['reason']})" for r in rows[:6])
+    return (f"last {len(rows)} trades: win rate {len(w)/len(rows)*100:.0f}%, avg win ${(sum(w)/len(w)) if w else 0:.2f}, avg loss ${(sum(l)/len(l)) if l else 0:.2f}, net ${sum(r['pnl'] for r in rows):+.2f}. Latest: {last}")
+
+def lessons_brief():
+    try: ls = json.loads(kv_get("lessons", "[]") or "[]")
+    except Exception: ls = []
+    return " | ".join(ls[-6:]) if ls else "none yet"
+
+def coin_brief(sym, t=None, extra=""):
+    """Everything an analyst wants before buying: structure, momentum, volatility, BTC, account, own track record."""
+    L = []
+    try:
+        t = t or exchange.fetch_ticker(sym)
+        o1 = exchange.fetch_ohlcv(sym, '1h', limit=60); o4 = exchange.fetch_ohlcv(sym, '4h', limit=30)
+        cl = [c[4] for c in o1]; price = cl[-1]
+        ma = lambda n: sum(cl[-n:]) / n if len(cl) >= n else None
+        r1 = rsi_wilder(cl); r4 = rsi_wilder([c[4] for c in o4]) if len(o4) >= 16 else None
+        atr = _atr(o1, 14); vols = [c[5] for c in o1]
+        v_ratio = (sum(vols[-3:]) / 3) / (sum(vols[-27:-3]) / 24) if len(vols) >= 27 and sum(vols[-27:-3]) > 0 else None
+        hi24 = max(c[2] for c in o1[-24:]); lo12 = min(c[3] for c in o1[-12:]); chg4 = (cl[-1] / cl[-5] - 1) * 100 if len(cl) >= 5 else None
+        bid, ask = t.get('bid'), t.get('ask'); sp = (ask - bid) / ask * 100 if bid and ask else None
+        L.append(f"{sym} price {price:.6g} | 24H {t.get('percentage') or 0:+.1f}% | vol ${(t.get('quoteVolume') or 0)/1e6:.1f}M" + (f" | spread {sp:.2f}%" if sp is not None else ""))
+        L.append(f"RSI 1h {r1:.0f}" + (f", 4h {r4:.0f}" if r4 is not None else "") + (f" | ATR {atr/price*100:.2f}% of price" if atr else "") + (f" | 4h move {chg4:+.1f}%" if chg4 is not None else ""))
+        if ma(5) and ma(10): L.append(f"MA5 {ma(5):.6g} MA10 {ma(10):.6g}" + (f" MA20 {ma(20):.6g}" if ma(20) else "") + f" | price vs MA10 {(price/ma(10)-1)*100:+.2f}% | " + ("uptrend stack" if price > ma(5) > ma(10) else "no clean stack"))
+        if hi24 > 0 and lo12 > 0: L.append(f"24h high {hi24:.6g} ({(price/hi24-1)*100:+.1f}% away) | 12h swing low {lo12:.6g} ({(price/lo12-1)*100:+.1f}% above)" + (f" | recent volume x{v_ratio:.1f} of 24h avg" if v_ratio else ""))
+    except Exception as e: L.append(f"{sym}: market data partly unavailable ({str(e)[:50]})")
+    bt = STATE.get("btc")
+    L.append("BTC " + (f"RSI {bt[0]:.0f}, 1h {bt[1]:+.1f}%, filter {'BLOCKING' if STATE.get('btc_blocked') else 'ok'}" if bt else "no data"))
+    try:
+        d = daily_row(); L.append(f"ACCOUNT open {len(get_positions())}/{MAX_OPEN_POSITIONS}, today PnL ${d['pnl']:+.2f}, stop {STOP_LOSS_PCT}%, risk {RISK_PER_TRADE_PCT}%/trade")
+    except Exception: pass
+    if extra: L.append(extra)
+    L.append("BOT TRACK RECORD " + performance_brief()); L.append("LESSONS FROM PAST LOSSES " + lessons_brief())
+    return "\n".join(L)
+
+def _decide(kind, sym, brief):
+    """The ONE buy AI answers; BUY needs confidence >= BUY_MIN_CONF and risk not HIGH. Any failure = SKIP (safe)."""
+    prompt = ("You are the sole trade-approval AI of a small long-only spot crypto bot (no leverage). Decide if the bot should BUY now. "
+              "Think like a disciplined risk manager: check trend structure, whether volume confirms, distance from support and resistance, volatility versus the stop, BTC backdrop, "
+              "and especially the LESSONS and track record below - do not repeat a past mistake. Use ONLY the data given; if key data is missing, lower your confidence. "
+              "Reply with ONLY JSON: {\"decision\":\"BUY|SKIP\",\"confidence\":0-100,\"risk\":\"LOW|MED|HIGH\",\"reason\":\"max 25 words citing numbers\"}\n\n"
+              f"SETUP TYPE: {kind}\n{brief}")
     try:
         text = buy_ai(prompt, 25)
-        m = re.search(r'DECISION:\s*\**\s*(BUY|SKIP)', text.upper())
-        reason = text.split("REASON:")[-1].strip() if "REASON:" in text.upper() else "No reason"
-        return (m.group(1) if m else "SKIP"), reason
+        d = _json_obj(text)
+        if d:
+            dec = "BUY" if str(d.get("decision", "")).upper().startswith("BUY") else "SKIP"
+            try: conf = max(0, min(100, int(float(d.get("confidence", 50)))))
+            except Exception: conf = 50
+            risk = str(d.get("risk", "MED")).upper(); reason = str(d.get("reason", "")).strip()[:160] or "no reason"
+        else:                                                         # old plain format still accepted
+            m = re.search(r'DECISION:\s*\**\s*(BUY|SKIP)', text.upper()); dec = m.group(1) if m else "SKIP"
+            conf = BUY_MIN_CONF; risk = "MED"; reason = text.split("REASON:")[-1].strip()[:160] if "REASON:" in text.upper() else "No reason"
+        final = "BUY" if (dec == "BUY" and conf >= BUY_MIN_CONF and risk != "HIGH") else "SKIP"
+        why = f"{reason} (conf {conf}, risk {risk})" + ("" if final == dec else f" - below {BUY_MIN_CONF} conf or high risk")
+        v = STATE.setdefault("votes", []); v.append((time.time(), sym, final, why[:200])); del v[:-10]
+        if final == "BUY":
+            try: kv_set(f"brief:{sym}", brief[:1500])
+            except Exception: pass
+        return final, why
     except Exception as e:
         log(f"AI ERR: {e}"); return "SKIP", "AI unavailable"
 
-def ask_ai_momentum(symbol, change, volume, rsi_1h, rsi_4h, score, risk):
+def ask_ai(symbol, change, volume, rsi, t=None):
     if not GROQ_KEY: return "BUY", "No AI key (rules only)"
-    prompt = (f"Coin: {symbol}. 24h change: {change:.1f}%. Volume: ${volume/1e6:.1f}M. "
-              f"1h RSI: {rsi_1h:.1f}. 4h RSI: {rsi_4h:.1f}. "
-              f"Momentum score: {score}/100. Fake-pump risk: {risk}/100. "
-              "This coin passed technical filters (uptrend + volume + 1h RSI<=63 + 4h RSI<=65 + outperforming BTC). "
-              "Assess if momentum is real and likely to continue, or a late-stage pump. "
-              "Reply EXACTLY as:\nDECISION: BUY or SKIP\nREASON: one short sentence")
+    brief = coin_brief(symbol, t, f"Pullback setup: the bot's gates passed (24H {MIN_24H}-{MAX_24H}%, RSI {RSI_MIN:.0f}-{RSI_MAX:.0f}, price>MA5>MA10, extension<={MAX_EXTENSION_PCT}%). Independently verify the RSI; above 65 means SKIP.")
+    return _decide("pullback (buy the dip inside an uptrend)", symbol, brief)
+
+def ask_ai_momentum(symbol, change, volume, rsi_1h, rsi_4h, score, risk, rs=None):
+    if not GROQ_KEY: return "BUY", "No AI key (rules only)"
+    brief = coin_brief(symbol, None, f"Momentum setup: score {score}/100, fake-pump risk {risk}/100" + (f", outperforming BTC by {rs:+.1f}% over {MOMENTUM_RS_LOOKBACK_H}h" if rs is not None else "")
+                       + ". Passed trend, volume and RSI filters (1h<=63, 4h<=65). Decide if the momentum is real and likely to continue, or a late-stage pump.")
+    return _decide("momentum breakout (ride a strong trend)", symbol, brief)
+
+def _lesson_bg(sym, entry, px, pnl, reason):
+    """After a loss the same buy AI writes ONE reusable rule; it is fed into every later decision."""
     try:
-        text = buy_ai(prompt, 25)
-        m = re.search(r'DECISION:\s*\**\s*(BUY|SKIP)', text.upper())
-        reason = text.split("REASON:")[-1].strip() if "REASON:" in text.upper() else "No reason"
-        return (m.group(1) if m else "SKIP"), reason
-    except Exception as e:
-        log(f"AI momentum ERR: {e}"); return "SKIP", "AI unavailable"
+        prior = kv_get(f"brief:{sym}", "(no entry brief saved)")
+        text = buy_ai("You write post-mortems for a spot crypto bot. Reply with ONE sentence (max 25 words): the specific, reusable rule or warning that would have avoided this loss. No fluff.\n\n"
+                      f"Trade {sym}: entry {entry:.6g}, exit {px:.6g}, PnL ${pnl:+.2f}, closed by: {reason}.\nWhat the AI saw at entry:\n{prior}", 25)
+        out = (text or "").strip().replace("\n", " ")[:220]
+        if out:
+            ls = json.loads(kv_get("lessons", "[]") or "[]"); ls.append(f"{sym.split('/')[0]}: {out}"); kv_set("lessons", json.dumps(ls[-10:], ensure_ascii=False))
+    except Exception as e: log(f"lesson err {e}")
 
 # ---------------- ORDERS ----------------
 def cancel_orders(sym):
@@ -744,7 +818,7 @@ def scan_and_buy():
         chg, vol = t['percentage'], t['quoteVolume']
         STATE["best"] = (sym, chg, rsi, time.time())
         if not btc_clear: continue
-        decision, reason = ask_ai(sym, chg, vol, rsi)
+        decision, reason = ask_ai(sym, chg, vol, rsi, t)
         if decision == "BUY":
             try:
                 if open_trade(sym, chg, rsi, reason): _scan_note("pb", f"bought {sym}"); return True
@@ -876,7 +950,7 @@ def momentum_screener():
     if MOMENTUM_AI_GATE and to_check:
         def _check(r):
             try:
-                dec, reason = ask_ai_momentum(r["sym"], r["pct"], r["vol"], r["rsi"], r["rsi_4h"], r["score"], r["risk"])
+                dec, reason = ask_ai_momentum(r["sym"], r["pct"], r["vol"], r["rsi"], r["rsi_4h"], r["score"], r["risk"], r.get("rs"))
                 return (r["sym"], dec == "BUY", reason)
             except Exception as e:
                 return (r["sym"], False, f"AI error: {str(e)[:80]}")
@@ -1174,6 +1248,7 @@ def scan_monitor_text():
             ("Telegram", f"{int(time.time() - STATE['hb_tg'])}s ago", "🟢 ok" if time.time() - STATE["hb_tg"] < 120 else "🔴 SILENT"),
             ("Pullback", *res("pb", "scanned")), ("Momentum", *res("mo", "screened")), ("Mo. buy", *res("mo_buy", "")),
             ("Audit", _ago(au.get("t")), f"{len(au.get('fixed', []))} fixed · {len(au.get('open', []))} open" if au else "not run"),
+            ("UptimeRbt", _ago(STATE.get("last_ping")), "🔴 silent" if ping_problem() else ("🟢 ok" if STATE.get("last_ping") else "no ping yet")),
             ("Breaker", "—", "🛑 TRIPPED" if STATE["breaker"] else f"ok · err {len(STATE['errors'])}/{BREAKER_ERRORS}"),
             ("Workers", "—", f"{SCAN_WORKERS} · {SCAN_RPS:g} req/s")]
     t = f"{'Item':<9} {'Last':>7}  Result\n" + "\n".join(f"{a:<9} {b:>7}  {c}" for a, b, c in rows)
@@ -1291,6 +1366,7 @@ def system_panel(mid=None):
         [("⏸ Pause", "sys:pause"), ("▶️ Resume", "sys:resume")],
         [("📊 Stats", "sys:stats"), ("🩺 Audit", "sys:audit")],
         [("❤️ Health", "sys:health"), ("🤖 AI Doctor", "sys:doctor")],
+        [("🛠 Fix AIs", "sys:fixai")],
         [("💬 Chat", "sys:chat"), ("🧹 Clear chat", "chat:new")],
         [("🛑 Break", "sys:break")],
         [("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0")],
@@ -1311,7 +1387,8 @@ def audit_system():
             if p['quantity'] * p['stop_loss'] >= 1.05 and stop_open(sym) is False:
                 issues.append(f"{coin}: no verified exchange stop")
     except Exception as e: issues.append(f"account: {str(e)[:80]}")
-    now = time.time()
+    now = time.time(); pp = ping_problem()
+    if pp: issues.append(pp)
     if now - STATE["hb_engine"] > 180: issues.append(f"engine silent {int(now-STATE['hb_engine'])}s")
     if now - STATE["hb_tg"] > 180: issues.append(f"telegram silent {int(now-STATE['hb_tg'])}s")
     return issues
@@ -1425,6 +1502,155 @@ def audit_and_heal(manual=False):
 
 def run_audit(): audit_and_heal(manual=True)
 
+# ---------------- SYSTEM KNOWLEDGE (what the AIs know about their own home) ----------------
+ARCH_KNOWLEDGE = (
+ "ARCHITECTURE (you are part of this system):\n"
+ "- GitHub: the code repo (app.py = trading bot + Flask web server; requirements.txt; optional dashboard.py = Streamlit view of sniper.db). Render auto-deploys from GitHub on every push/commit and restarts the bot.\n"
+ "- Render: runs `python app.py` as a web service. Flask serves '/' so Render sees an open PORT and UptimeRobot can ping it. All secrets (Bitget keys, Telegram token, Groq/Gemini keys) are Render environment variables, never in GitHub.\n"
+ "- UptimeRobot: pings the Render URL every ~5 min. Without pings the free Render web service sleeps after ~15 min idle, and a sleeping bot stops scanning, trading, polling Telegram and managing positions.\n"
+ "- Inside app.py: Flask thread; supervisor thread (restarts dead engine/Telegram threads, exits the process if the engine hangs >10 min so Render restarts it); engine thread (every 20s manages positions and exchange stops, every 60s verified-stop check + pullback scan with parallel workers, momentum scan every 15 min, self-audit/heal every 15 min, AI probe + doctor + AI self-repair every 15 min); Telegram thread (long-polls getUpdates; buttons, two display layers, chat).\n"
+ "- Data: SQLite at DB_PATH (positions, trades, daily, kv for message ids/counters/chosen AI models). Without a Render persistent disk it resets on every deploy/restart; the bot then re-adopts coins from the exchange and rebuilds layers.\n"
+ "- Exchange: Bitget spot via ccxt, three clients (engine, Telegram UI, scan workers behind a shared rate limiter). Real stop-losses are exchange-side trigger orders that survive a bot crash.\n"
+ "- AIs: buy advice uses ONE AI (Groq GPT-OSS). Chat and doctor use Groq Qwen, Gemini and Groq GPT-OSS. Providers retire models; the AI self-repair lists the provider's live models, tests them and switches a failing AI to a working one.\n"
+ "- Typical faults: Telegram 409 = a second process polls the same token (old GitHub Actions bot, overlapping deploy); no UptimeRobot pings = Render sleeping; DB reset = no persistent disk; 429 = rate limit (self-throttles); 404 model gone = AI self-repair switches model; 401/403 from an AI = bad key (owner must replace it in Render); breaker tripped = 5 errors in 10 min; messages older than 48h cannot be deleted by the bot.")
+
+def runtime_facts():
+    e = os.environ; up = int((time.time() - STARTED) / 60)
+    on_render = bool(e.get("RENDER") or e.get("RENDER_SERVICE_NAME"))
+    parts = [f"host {'Render' if on_render else 'unknown (not Render env)'}" + (f" service {e.get('RENDER_SERVICE_NAME')}" if e.get("RENDER_SERVICE_NAME") else ""),
+             f"branch {e.get('RENDER_GIT_BRANCH', '?')} commit {str(e.get('RENDER_GIT_COMMIT', '?'))[:7]}", f"uptime {up//60}h{up%60:02d}m (since last deploy/restart)",
+             f"DB {DB_PATH} ({'persistent disk' if DB_PATH.startswith('/var/data') or e.get('RENDER_DISK_PATH') else 'EPHEMERAL: resets each deploy/restart'})"]
+    lp = STATE.get("last_ping")
+    parts.append(f"UptimeRobot/web pings: {STATE.get('pings', 0)} since start, last " + (f"{int(time.time() - lp)}s ago ({STATE.get('ping_src', '?')})" if lp else "NEVER"))
+    parts.append("keys present: " + ", ".join(f"{n}={'yes' if v else 'NO'}" for n, v in (("Bitget", API_KEY and API_SECRET and API_PASSPHRASE), ("Telegram", TG_TOKEN and TG_CHAT_ID), ("Groq", GROQ_KEY), ("Gemini", GEMINI_KEY))))
+    parts.append(f"switches SELL_LEFTOVERS={int(SELL_LEFTOVERS)} ADOPT_UNTRACKED={int(ADOPT_UNTRACKED)} STARTUP_CLEAN={int(STARTUP_CLEAN)} workers={SCAN_WORKERS}@{SCAN_RPS:g}rps")
+    return "; ".join(parts)
+
+def ping_problem():
+    """UptimeRobot silence on Render = the service is about to sleep."""
+    if not (os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_NAME")) or time.time() - STARTED < 900: return None
+    lp = STATE.get("last_ping")
+    if not lp: return "no web ping ever received - UptimeRobot is not reaching the Render URL (service will sleep)"
+    if time.time() - lp > 600: return f"no UptimeRobot ping for {int((time.time()-lp)/60)} min (Render may sleep)"
+    return None
+
+# ---------------- AI SELF-REPAIR ----------------
+# A provider retires a model -> the AI goes dark. The bot lists the provider's LIVE models, tests candidates and switches to a working one.
+AI_SLOTS = {   # slot: (AI name, provider, preferred model-name fragments, best first)
+    "buy":  (BUY_AI_NAME, "groq", ("gpt-oss-120b", "gpt-oss-20b", "gpt-oss")),
+    "qwen": ("🧠 Groq · Qwen", "groq", ("qwen",)),
+    "gpt":  ("⚡ Groq · GPT-OSS", "groq", ("gpt-oss-20b", "gpt-oss-120b", "gpt-oss")),
+    "gem":  ("✨ Gemini", "gemini", ("flash",)),
+}
+REPAIR_COOLDOWN = 1800
+_GONE = re.compile(r"404|not found|does not exist|decommission|deprecat|no longer|retired|shut ?down|model_not_found|unsupported model|not supported", re.I)
+
+def _model_gone(err): return bool(err) and bool(_GONE.search(str(err)))
+
+def model_for(slot, default=""):
+    m = STATE.setdefault("models", {})
+    if slot not in m:
+        try: m[slot] = kv_get(f"model:{slot}", "") or ""
+        except Exception: m[slot] = ""
+    return m[slot] or default
+
+def set_model(slot, model):
+    STATE.setdefault("models", {})[slot] = model
+    try: kv_set(f"model:{slot}", model)
+    except Exception: pass
+
+def _current_models(slot):
+    cur = model_for(slot, "")
+    base = {"buy": BUY_AI_MODELS, "qwen": [os.getenv("QWEN_MODEL", "qwen/qwen3.8-27b")], "gpt": ["openai/gpt-oss-20b"], "gem": GEMINI_MODELS}[slot]
+    return ([cur] if cur else []) + [m for m in base if m != cur]
+
+def list_models(provider):
+    if provider == "groq":
+        r = requests.get("https://api.groq.com/openai/v1/models", headers={"Authorization": f"Bearer {GROQ_KEY}"}, timeout=15)
+        if not r.ok: raise RuntimeError(_api_error(r))
+        bad = ("whisper", "guard", "tts", "orpheus", "embed", "safeguard", "playai", "distil", "moderation", "compound")
+        return [m["id"] for m in r.json().get("data", []) if m.get("active", True) and not any(b in m["id"].lower() for b in bad)]
+    r = requests.get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", headers={"x-goog-api-key": GEMINI_KEY}, timeout=15)
+    if not r.ok: raise RuntimeError(_api_error(r))
+    bad = ("image", "tts", "embed", "live", "audio", "vision", "robotics", "computer", "learnlm", "gemma", "aqa", "imagen", "veo", "native")
+    return [m["name"].replace("models/", "") for m in r.json().get("models", [])
+            if "generateContent" in (m.get("supportedGenerationMethods") or []) and not any(b in m["name"].lower() for b in bad)]
+
+def _ver(name): return [float(x) for x in re.findall(r"\d+(?:\.\d+)?", name)][:3] or [0.0]
+
+def rank_models(slot, ids):
+    prefs = AI_SLOTS[slot][2]
+    def score(i):
+        l = i.lower(); base = 0
+        for k, p in enumerate(prefs):
+            if p in l: base = 100 - k * 10; break
+        if any(w in l for w in ("preview", "exp", "beta")): base -= 5 if base else 0
+        if "lite" in l and base: base -= 3
+        return (base, _ver(l))
+    hit = sorted([i for i in ids if score(i)[0] > 0], key=score, reverse=True)
+    return hit or sorted(ids, key=lambda i: _ver(i), reverse=True)       # nothing matches the preference: any live chat model, newest first
+
+def _probe_model(provider, model):
+    try:
+        if provider == "groq":
+            r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
+                              json={"model": model, "messages": [{"role": "user", "content": "Reply with the single word OK"}], "max_tokens": 200, "temperature": 0}, timeout=20)
+            return r.ok and bool(r.json().get("choices"))
+        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
+                          json={"contents": [{"parts": [{"text": "Reply with the single word OK"}]}], "generationConfig": {"maxOutputTokens": 50, "temperature": 0}}, timeout=20)
+        return r.ok and bool(r.json().get("candidates"))
+    except Exception: return False
+
+def repair_ai(slot, force=False):
+    """Returns (status, message): ok | fixed | failed | skip."""
+    name, provider, _ = AI_SLOTS[slot]
+    if not (GEMINI_KEY if provider == "gemini" else GROQ_KEY): return "skip", f"{name}: no key set"
+    last = STATE.setdefault("repair_t", {})
+    if not force and time.time() - last.get(slot, 0) < REPAIR_COOLDOWN: return "skip", f"{name}: repair ran recently"
+    last[slot] = time.time()
+    for m in _current_models(slot):                                   # maybe it still works (transient fault)
+        if _probe_model(provider, m):
+            if m != model_for(slot, ""): set_model(slot, m)
+            ai_note(name, True); return "ok", f"{name}: working ({m}), no change"
+    try: ids = list_models(provider)
+    except Exception as e:
+        msg = str(e)
+        return "failed", f"{name}: " + ("API key rejected - replace it in Render env vars" if re.search(r"40[13]", msg) else f"cannot list provider models ({msg[:70]})")
+    tried = []
+    for m in rank_models(slot, ids)[:6]:
+        if _probe_model(provider, m):
+            old = model_for(slot, "") or (_current_models(slot) or ["?"])[0]; set_model(slot, m); ai_note(name, True)
+            return "fixed", f"{name}: model {old} -> {m}"
+        tried.append(m)
+    return "failed", f"{name}: no working model found (tried {', '.join(tried) or 'none'}; {len(ids)} live models listed)"
+
+def repair_all(manual=False):
+    out = []
+    for slot, (name, _, _) in AI_SLOTS.items():
+        d = (STATE.get("ai") or {}).get(name) or {}
+        if manual or d.get("streak", 0) >= 2 or (slot == "buy" and d.get("streak", 0) >= 1):
+            st, msg = repair_ai(slot, force=manual); out.append((st, msg))
+            if st in ("fixed", "failed"):
+                rp = STATE.setdefault("repairs", []); rp.append((time.time(), msg)); del rp[:-8]
+    return out
+
+def _report_repairs(res):
+    new = [(st, m) for st, m in res if st == "fixed" or (st == "failed" and time.time() - STATE.setdefault("rep_alert", {}).get(m[:20], 0) > 10800)]
+    for st, m in new:
+        if st == "failed": STATE["rep_alert"][m[:20]] = time.time()
+    if new: send_alert("🛠 AI SELF-REPAIR\n" + "\n".join(("✅ " if st == "fixed" else "⚠️ ") + m for st, m in new), layer="alert")
+
+def repair_async(name):
+    slot = next((k for k, v in AI_SLOTS.items() if v[0] == name), None)
+    if not slot or time.time() - STATE.setdefault("repair_t", {}).get(slot, 0) < REPAIR_COOLDOWN: return
+    def run():
+        try:
+            st, msg = repair_ai(slot)
+            if st in ("fixed", "failed"):
+                rp = STATE.setdefault("repairs", []); rp.append((time.time(), msg)); del rp[:-8]; _report_repairs([(st, msg)])
+        except Exception as e: log(f"repair err {e}")
+    threading.Thread(target=run, daemon=True).start()
+
 # ---------------- AI AWARENESS · HEALTH · DOCTOR ----------------
 DOCTOR_SECONDS = int(os.getenv("DOCTOR_SECONDS", "900"))      # AI health probe + doctor round (0 = off)
 SAFE_ACTIONS = {
@@ -1433,13 +1659,16 @@ SAFE_ACTIONS = {
     "RELOAD_MARKETS": "reload exchange market data",
     "RESCAN_NOW": "run the pullback and momentum scans on the next loop",
     "PROBE_AI": "test all AI connections now",
+    "REPAIR_AI": "find a working model for any failing AI and switch to it",
 }
 ACTION_COOLDOWN = 600
 
 def ai_note(name, ok, ms=0, err=None):
     d = STATE.setdefault("ai", {}).setdefault(name, {"ok": 0, "fail": 0, "streak": 0, "last_ok": 0, "last_err": "", "last_err_t": 0, "ms": 0})
     if ok: d["ok"] += 1; d["streak"] = 0; d["last_ok"] = time.time(); d["ms"] = int(ms)
-    else: d["fail"] += 1; d["streak"] += 1; d["last_err"] = str(err)[:140]; d["last_err_t"] = time.time()
+    else:
+        d["fail"] += 1; d["streak"] += 1; d["last_err"] = str(err)[:140]; d["last_err_t"] = time.time()
+        if _model_gone(err): repair_async(name)                  # model retired / not found -> self-repair starts at once
 
 AI_NAMES = ("🧠 Groq · Qwen", "✨ Gemini", "⚡ Groq · GPT-OSS")     # the chat / doctor AIs; buy advice uses BUY_AI_NAME on its own
 
@@ -1514,6 +1743,13 @@ def system_snapshot():
     L.append("OTHER AIs (chat and doctor only, never needed for buy advice) " + "; ".join(f"{n} {ai_state(n)[0]} {ai_state(n)[1]}" + (f" [{(STATE.get('ai') or {}).get(n, {}).get('last_err', '')[:60]}]" if ai_state(n)[0] != "🟢" and (STATE.get("ai") or {}).get(n) else "") for n in AI_NAMES))
     dc = STATE.get("doctor")
     if dc: L.append(f"LAST DOCTOR {_ago(dc['t'])}: {dc['status']} - {dc['summary'][:120]}")
+    vt = STATE.get("votes") or []
+    if vt: L.append("LAST BUY-AI DECISIONS " + " || ".join(f"{v[1].split('/')[0]} {v[2]} ({v[3][:80]})" for v in vt[-3:]))
+    L.append("LESSONS LEARNED " + lessons_brief())
+    L.append("RUNTIME " + runtime_facts())
+    L.append("AI MODELS in use: " + ", ".join(f"{v[0]}={(model_for(k, '') or (_current_models(k) or ['?'])[0])}" for k, v in AI_SLOTS.items()))
+    rp = STATE.get("repairs") or []
+    if rp: L.append("AI REPAIRS " + " | ".join(f"{_ago(t)} {m[:90]}" for t, m in rp[-3:]))
     L.append(f"CONFIG pullback {'ON' if STRATEGY_PULLBACK else 'OFF'}, momentum {'ON' if STRATEGY_MOMENTUM else 'OFF'} (auto-buy {'ON' if MOMENTUM_AUTO_BUY else 'off'}), stop {STOP_LOSS_PCT}%, risk {RISK_PER_TRADE_PCT}%/trade, min trade ${MIN_TRADE_USDT}")
     try:
         ring = json.loads(kv_get("alert_ring", "[]") or "[]")[-3:]
@@ -1545,6 +1781,9 @@ def do_action(name):
             _ENGINE_EX.load_markets(True); _UI_EX.set_markets(list(_ENGINE_EX.markets.values()))
         elif name == "RESCAN_NOW": STATE["force_scan"] = True
         elif name == "PROBE_AI": _as_engine(ai_probe)
+        elif name == "REPAIR_AI":
+            res = _as_engine(repair_all, True); _as_engine(_report_repairs, res)
+            return "REPAIR_AI: " + ("; ".join(m for _, m in res) or "nothing to do")
         return f"{name}: done"
     except Exception as e: return f"{name}: failed ({str(e)[:60]})"
 
@@ -1559,6 +1798,7 @@ DOCTOR_SYSTEM = ("You are the system doctor of a Bitget spot trading bot (Python
     "Judge the health of: the bot loop, scans, account, stops/audit, all three AIs, and the general system. "
     "Reply ONLY with JSON: {\"status\":\"OK|WARN|CRIT\",\"summary\":\"max 2 sentences\",\"problems\":[\"...\"],\"actions\":[],\"advice\":\"max 2 sentences for the owner\"}. "
     "actions may only contain these names: " + ", ".join(SAFE_ACTIONS) + " - include one only if it would really fix a problem you see; otherwise []. "
+    + ARCH_KNOWLEDGE + "\n"
     "You cannot trade, change code or settings; anything else goes in advice. A BTC filter blocking buys, or no buy-advice coins, is normal, not a fault. "
     "Buy advice needs only ONE working AI (the BUY-ADVICE AI line). The OTHER AIs serve chat and the doctor only: if they are down, mention it in one short problem line but it is NOT a reason for WARN and it never blocks buy advice. Only a down BUY-ADVICE AI is a real fault.")
 
@@ -1574,7 +1814,7 @@ def _parse_doctor(text):
 
 def abnormal():
     now = time.time(); au = STATE.get("audit") or {}
-    return bool(STATE["breaker"] or any(now - x < BREAKER_WINDOW for x in STATE["errors"]) or len(STATE["rl"]) >= 3 or au.get("open")
+    return bool(STATE["breaker"] or ping_problem() or any(now - x < BREAKER_WINDOW for x in STATE["errors"]) or len(STATE["rl"]) >= 3 or au.get("open")
                 or now - STATE["hb_engine"] > 120 or now - STATE["hb_tg"] > 120 or recent_errors(1, 15)
                 or (GROQ_KEY and ai_state(BUY_AI_NAME)[0] == "🔴"))      # only the buy-advice AI counts; the other two are chat/doctor helpers
 
@@ -1616,7 +1856,7 @@ def ai_doctor(manual=False):
 
 def _doctor_bg():
     try:
-        ai_probe()
+        ai_probe(); _report_repairs(repair_all(False))               # failing AI -> try to repair it before the doctor looks
         if abnormal(): ai_doctor(False)
         else: STATE["doctor"] = {"t": time.time(), "status": "OK", "summary": "no anomalies (rule check)"}
     except Exception as e: log(f"doctor err {e}")
@@ -1627,6 +1867,9 @@ def health_text():
     try:
         t0 = time.time(); exchange.fetch_ticker('BTC/USDT'); L.append(f"Bitget API 🟢 {int((time.time()-t0)*1000)}ms")
     except Exception as e: L.append(f"Bitget API 🔴 {str(e)[:60]}")
+    pp = ping_problem(); lp = STATE.get("last_ping")
+    L.append("UptimeRobot " + ("🔴 " + pp if pp else (f"🟢 last ping {int(now - lp)}s ago · {STATE.get('pings', 0)} pings" if lp else "⚪ not on Render / no ping yet")))
+    L.append(f"Uptime {int((now - STARTED)/3600)}h{int((now - STARTED)/60)%60:02d}m · DB {'persistent' if DB_PATH.startswith('/var/data') else 'ephemeral (resets on deploy)'}")
     try: kv_get("x"); L.append("Database 🟢 ok")
     except Exception as e: L.append(f"Database 🔴 {str(e)[:50]}")
     L.append(f"Trading {'PAUSED' if BOT_PAUSED else 'active'} · breaker {'🛑 TRIPPED' if STATE['breaker'] else 'ok'} · errors {len(STATE['errors'])}/{BREAKER_ERRORS} · rate-limit {len(STATE['rl'])}/h")
@@ -1655,8 +1898,9 @@ def chat_context():
 
 def groq_voice(model):
     def f(msgs):
+        m = model() if callable(model) else model
         r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
-                          json={"model": model, "messages": msgs, "temperature": 0.4, "max_tokens": 900}, timeout=20)
+                          json={"model": m, "messages": msgs, "temperature": 0.4, "max_tokens": 900}, timeout=20)
         if r.status_code == 429: raise RuntimeError("rate limit")
         if not r.ok: raise RuntimeError(_api_error(r))
         return (r.json()["choices"][0]["message"]["content"] or "").strip()
@@ -1669,7 +1913,7 @@ def gemini_voice():
         sysm = "\n".join(m["content"] for m in msgs if m["role"] == "system")
         con = [{"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["content"]}]} for m in msgs if m["role"] != "system"]
         r = None
-        for model in GEMINI_MODELS:
+        for model in _current_models("gem"):
             r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
                               json={"system_instruction": {"parts": [{"text": sysm}]}, "contents": con, "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900}}, timeout=20)
             if r.ok or r.status_code not in (429, 404, 400, 503): break
@@ -1680,9 +1924,9 @@ def gemini_voice():
 
 def chat_voices():
     v = []
-    if GROQ_KEY: v.append(("🧠 Groq · Qwen", groq_voice(os.getenv("QWEN_MODEL", "qwen/qwen3.8-27b"))))    # replaces Llama 3.3 70B (shut down 16 Aug 2026)
+    if GROQ_KEY: v.append(("🧠 Groq · Qwen", groq_voice(lambda: model_for("qwen", os.getenv("QWEN_MODEL", "qwen/qwen3.8-27b")))))    # replaces Llama 3.3 70B (shut down 16 Aug 2026)
     if GEMINI_KEY: v.append(("✨ Gemini", gemini_voice()))
-    if GROQ_KEY: v.append(("⚡ Groq · GPT-OSS", groq_voice("openai/gpt-oss-20b")))
+    if GROQ_KEY: v.append(("⚡ Groq · GPT-OSS", groq_voice(lambda: model_for("gpt", "openai/gpt-oss-20b"))))
     return v
 
 def chat_room(text):
@@ -1691,7 +1935,7 @@ def chat_room(text):
     system = ("You are one of three AIs in the owner's crypto trading control room. You can SEE the whole bot live (snapshot below): account, positions, scans, audit, errors, AI health. "
               "Answer briefly and use the real numbers. For buy/sell/hold use: My lean, For, Against. Never promise profit; advisory only. You cannot trade or edit code. "
               "If a safe system fix would help, end with a line 'ACTION: NAME' using only: " + ", ".join(SAFE_ACTIONS) + ". Otherwise add no ACTION line.\n"
-              f"LIVE SNAPSHOT:\n{snapshot_cached()}")
+              f"{ARCH_KNOWLEDGE}\nLIVE SNAPSHOT:\n{snapshot_cached()}")
     try: tg_api("sendChatAction", {"chat_id": TG_CHAT_ID, "action": "typing"})
     except Exception: pass
     def ask(name, fn):
@@ -1738,6 +1982,9 @@ def handle_command(txt):
     elif cmd == "/gates": send_alert(gates_text())
     elif cmd == "/audit": run_audit()
     elif cmd == "/health": send_alert(health_text())
+    elif cmd == "/fixai":
+        res = repair_all(True); STATE["last_fixai"] = time.time()
+        send_alert("🛠 AI SELF-REPAIR\n" + ("\n".join(("✅ " if st == "fixed" else "🟢 " if st == "ok" else "⚠️ ") + m for st, m in res) or "Nothing to repair."))
     elif cmd == "/doctor": ai_doctor(manual=True)
     elif cmd == "/balance":
         try: send_alert(f"💰 Free USDT: ${exchange.fetch_balance()['free'].get('USDT', 0):.2f}")
@@ -1762,7 +2009,7 @@ def handle_command(txt):
             t = exchange.fetch_ticker(sym)
             ok, fails, rsi = gate_check(sym, t)
             if not ok: send_alert(f"🚫 BOT BLOCKED BUY for {sym}:\n- " + "\n- ".join(fails)); return
-            decision, reason = ask_ai(sym, t['percentage'], t['quoteVolume'], rsi)
+            decision, reason = ask_ai(sym, t['percentage'], t['quoteVolume'], rsi, t)
             if decision == "SKIP": send_alert(f"🧠 AI BLOCKED BUY for {sym}:\n{reason}"); return
             if open_trade(sym, t['percentage'], rsi, reason): send_alert(f"✅ JOINT BUY EXECUTED for {sym}")
         except Exception as e: send_alert(f"❌ Manual buy error: {e}")
@@ -1815,6 +2062,7 @@ def handle_callback(data, mid=None):
     elif data == "sys:break": handle_command("/break")
     elif data == "sys:audit": _loading(); handle_command("/audit")
     elif data == "sys:health": _loading(); handle_command("/health")
+    elif data == "sys:fixai": _loading(); handle_command("/fixai")
     elif data == "sys:doctor": _loading(); handle_command("/doctor")
     elif data == "sys:gates": handle_command("/gates")
     elif data == "sys:chat": handle_command("/chat")
@@ -1831,7 +2079,7 @@ def handle_callback(data, mid=None):
         kv_set("alert_ring", "[]")
         if mid: tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": "🔔 ALERTS\nCleared."}, quiet=True)
 
-SLOW_CMDS = ("/portfolio", "/holdings", "/status", "/audit", "/momentum", "/health", "/doctor")
+SLOW_CMDS = ("/portfolio", "/holdings", "/status", "/audit", "/momentum", "/health", "/doctor", "/fixai")
 
 def _run_cmd_bg(text, mid=None):
     _L.ctx = "out"
@@ -1891,7 +2139,7 @@ def analyze_coin(sym):
     bot_reason = "All rules passed" if ok else "; ".join(fails)
     ai_verdict = "Not called (Bot blocked)"; ai_reason = "Bot rules failed"
     if ok and GROQ_KEY:
-        dec, ai_reason = ask_ai(sym, t['percentage'], t['quoteVolume'], rsi)
+        dec, ai_reason = ask_ai(sym, t['percentage'], t['quoteVolume'], rsi, t)
         ai_verdict = f"{'✅ BUY' if dec=='BUY' else '⛔ SKIP'}"
     joint = "🚫 NO TRADE"
     if ok and ai_verdict == "✅ BUY": joint = "🏆 JOINT BUY"
@@ -1944,8 +2192,18 @@ def supervisor():
             send_alert("🩺 Trading loop hung 10 min; restarting service.")
             time.sleep(2); os._exit(1)
 
+def _note_ping():
+    STATE["last_ping"] = time.time(); STATE["pings"] = STATE.get("pings", 0) + 1
+    try: STATE["ping_src"] = ("UptimeRobot" if "uptimerobot" in (_flask_request.headers.get("User-Agent", "").lower()) else "other") if _flask_request else "?"
+    except Exception: pass
+
 @app.route('/')
-def home(): return "Sniper Bot is running 24/7!"
+def home():
+    _note_ping(); return "Sniper Bot is running 24/7!"
+
+@app.route('/health')
+def health_route():
+    _note_ping(); return {"engine_beat_s": int(time.time() - STATE["hb_engine"]), "telegram_beat_s": int(time.time() - STATE["hb_tg"]), "paused": BOT_PAUSED, "breaker": STATE["breaker"]}
 
 if __name__ == "__main__":
     log("=== STARTING APP ===")
