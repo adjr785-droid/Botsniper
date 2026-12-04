@@ -41,20 +41,19 @@ TP1_PCT = 2.5
 TP1_SELL_FRACTION = 0.5
 TRAIL_PCT = 1.0
 DAILY_LOSS_LIMIT_PCT = 2.0
-MIN_24H, MAX_24H = 1.5, 25.0
-MIN_VOLUME_USDT = 5_000_000
-RSI_MIN, RSI_MAX = 45.0, 68.0
-MAX_EXTENSION_PCT = 3.0
+MIN_24H, MAX_24H = 1.25, 25.0
+MIN_VOLUME_USDT = 4_000_000
+RSI_MIN, RSI_MAX = 42.0, 68.0
+MAX_EXTENSION_PCT = 3.5
 LOOP_SECONDS = 20
 SCAN_SECONDS = 1
 HOURLY_BALANCE = os.getenv("HOURLY_BALANCE", "1") == "1"
 BTC_RSI_MIN = 45.0
 BTC_DROP_1H_PCT = 1.5
 BREAKER_ERRORS, BREAKER_WINDOW = 5, 600
-KEYBOARD = {"keyboard": [["💼 Portfolio", "🔎 Markets"], ["🛒 Buy", "💬 Chat", "⚙️ System"]], "resize_keyboard": True, "is_persistent": True}
 GATE_MAX_SPREAD_PCT = 0.3
 GATE_MAX_15M_PCT = 4.0
-REBUY_COOLDOWN_HOURS = 6
+REBUY_COOLDOWN_HOURS = 4
 HANG_RESTART = os.getenv("HANG_RESTART", "1") == "1"
 LEARN = os.getenv("AI_LEARN", "1") == "1"            # the buy AI writes a lesson after every losing trade and reuses it
 BUY_MIN_CONF = int(os.getenv("BUY_MIN_CONF", "60"))      # buy advice needs at least this confidence (0-100)
@@ -85,7 +84,7 @@ MOMENTUM_ATR_STOP_MULT  = 2.0
 MOMENTUM_ATR_TP1_MULT   = 3.0
 MOMENTUM_MAX_STOP_PCT   = 5.0
 MOMENTUM_MIN_RR         = 1.2
-MOMENTUM_MAX_PER_DAY    = 1
+MOMENTUM_MAX_PER_DAY    = 2
 MOMENTUM_TP1_SELL_FRACTION = 0.4
 MOMENTUM_TRAIL_PCT      = 2.0
 MOMENTUM_ANTI_CHASE_PRICE = 0.005
@@ -96,14 +95,14 @@ MOMENTUM_RSI_DRIFT_MAX    = 5.0
 MOMENTUM_USE_BTC_FILTER           = False   # no BTC gate
 MOMENTUM_USE_RELATIVE_STRENGTH    = True    # ← CHANGED: coin must beat BTC
 MOMENTUM_RS_LOOKBACK_H            = 4
-MOMENTUM_RS_MIN_PCT               = 3.0     # ← CHANGED: must beat BTC by 3% over 4h
+MOMENTUM_RS_MIN_PCT               = 2.0     # must beat BTC by this much over 4h (profile Balanced)
 MOMENTUM_BTC_DOWN_SAFETY          = True    # halve risk + tighten stop when BTC down
 MOMENTUM_RISK_PCT_BTC_DOWN        = 0.2
 MOMENTUM_ATR_STOP_MULT_BTC_DOWN   = 1.5
 
 def _mk_ex():
     return ccxt.bitget({'apiKey': API_KEY, 'secret': API_SECRET, 'password': API_PASSPHRASE,
-                        'enableRateLimit': True, 'options': {'createMarketBuyOrderRequiresPrice': False}})
+                        'enableRateLimit': True, 'options': {'createMarketBuyOrderRequiresPrice': False, 'createOrder': {'createMarketBuyOrderRequiresPrice': False}}})   # newer ccxt reads it from options['createOrder']
 _ENGINE_EX = _mk_ex()   # trading loop + scans (has its own rate-limit queue)
 _UI_EX = _mk_ex()       # Telegram taps/commands/chat (own queue -> instant)
 
@@ -208,16 +207,12 @@ def raw_send(msg, kb=None, mode=None):
     r = tg_api("sendMessage", body)
     return (r.get("result") or {}).get("message_id") if r.get("ok") else None
 
-def nav_kb(): return inline([[("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0"), ("⚙️ System", "sys:panel")]])
-def alert_kb(): return inline([[("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0"), ("⚙️ System", "sys:panel")], [("🗑 Clear", "al:clear")]])
+def nav_kb(): return inline([[("📋 Menu", "m:main"), ("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0"), ("⚙️ System", "sys:panel")]])
+def alert_kb(): return inline([[("📋 Menu", "m:main"), ("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0")], [("🗑 Clear", "al:clear")]])
 
 def _repost_display():
     """Rebuild lower Telegram layers after a fresh alert: Alerts first, then Menu, then command/dashboard output."""
-    old_kb = kv_get("kb_mid")
-    kb_mid = raw_send("⌨️ Menu", KEYBOARD)
-    if kb_mid:
-        kv_set("kb_mid", kb_mid)
-        if old_kb and str(old_kb).isdigit(): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old_kb)}, quiet=True)
+    # two layers only: Alerts (upper) and Output (lower). The reply keyboard is not a layer; it lives at the bottom of Telegram.
     last = STATE.get("disp_last"); old = kv_get("disp_mid")
     if not last or not old: return
     body = {"chat_id": TG_CHAT_ID, "text": last["text"][:4000]}
@@ -261,14 +256,20 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
+KEYBOARD_MSG_KEEP = os.getenv("KEYBOARD_MSG_KEEP", "0") == "1"   # 1 = keep a visible "Menu" line as a third message
 def ensure_keyboard(force=False):
-    if kv_get("kb_mid") and not force: return
-    old = kv_get("kb_mid"); mid = raw_send("⌨️ Menu", KEYBOARD)
-    if mid:
-        kv_set("kb_mid", mid)
-        if old:
-            try: tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)})
-            except Exception: pass
+    """Install the bottom keyboard (Menu + 2 shortcuts). The carrier message is removed again so only two layers remain: Alerts above, Output below."""
+    ver = "k2:" + ",".join(get_shortcuts())
+    if kv_get("kb_ver") == ver and not force: return
+    old = kv_get("kb_mid"); mid = raw_send("⌨️ Menu ready", keyboard())
+    if not mid: return
+    kv_set("kb_ver", ver)
+    if old and str(old).isdigit(): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
+    if KEYBOARD_MSG_KEEP: kv_set("kb_mid", mid)
+    else:
+        kv_set("kb_mid", "")
+        def _drop(m=mid): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(m)}, quiet=True)
+        t = threading.Timer(2.0, _drop); t.daemon = True; t.start()
 
 def note_error(kind, e=None):
     now = time.time(); msg = str(e or "")
@@ -404,7 +405,7 @@ def init_db():
         except Exception: pass
     c.execute('''CREATE TABLE IF NOT EXISTS daily (day TEXT PRIMARY KEY, start_equity REAL, pnl REAL)''')
     c.execute('''CREATE TABLE IF NOT EXISTS trades (ts INTEGER, symbol TEXT, entry REAL, exit REAL, qty REAL, pnl REAL, reason TEXT)''')
-    for col, typ in [("gross_pnl", "REAL DEFAULT 0"), ("entry_fee_usdt", "REAL DEFAULT 0"), ("exit_fee_usdt", "REAL DEFAULT 0"), ("fill_verified", "INTEGER DEFAULT 1"), ("fee_estimated", "INTEGER DEFAULT 0")]:
+    for col, typ in [("gross_pnl", "REAL DEFAULT 0"), ("entry_fee_usdt", "REAL DEFAULT 0"), ("exit_fee_usdt", "REAL DEFAULT 0"), ("fill_verified", "INTEGER DEFAULT 1"), ("fee_estimated", "INTEGER DEFAULT 0"), ("kind", "TEXT")]:
         try: c.execute(f"ALTER TABLE trades ADD COLUMN {col} {typ}")
         except Exception: pass
     c.execute('''CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)''')
@@ -418,14 +419,14 @@ def kv_get(k, d=None):
     c = conn(); r = c.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone(); c.close(); return r['v'] if r else d
 def kv_set(k, v):
     c = conn(); c.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (k, str(v))); c.commit(); c.close()
-def log_trade(sym, entry, px, qty, pnl, reason, gross_pnl=None, entry_fee_usdt=0.0, exit_fee_usdt=0.0, fill_verified=True, fee_estimated=False):
+def log_trade(sym, entry, px, qty, pnl, reason, gross_pnl=None, entry_fee_usdt=0.0, exit_fee_usdt=0.0, fill_verified=True, fee_estimated=False, kind=None):
     c = conn()
-    c.execute("INSERT INTO trades (ts,symbol,entry,exit,qty,pnl,reason,gross_pnl,entry_fee_usdt,exit_fee_usdt,fill_verified,fee_estimated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+    c.execute("INSERT INTO trades (ts,symbol,entry,exit,qty,pnl,reason,gross_pnl,entry_fee_usdt,exit_fee_usdt,fill_verified,fee_estimated,kind) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
               (int(time.time()), sym, entry, px, qty, pnl, reason,
                pnl + entry_fee_usdt + exit_fee_usdt if gross_pnl is None else gross_pnl,
-               entry_fee_usdt, exit_fee_usdt, int(bool(fill_verified)), int(bool(fee_estimated))))
+               entry_fee_usdt, exit_fee_usdt, int(bool(fill_verified)), int(bool(fee_estimated)), kind))
     c.commit(); c.close()
-    if pnl < 0 and LEARN and GROQ_KEY:
+    if pnl < 0 and LEARN and (GROQ_KEY or GEMINI_KEY):
         try: threading.Thread(target=_lesson_bg, args=(sym, entry, px, pnl, reason), daemon=True).start()
         except Exception: pass
 def get_positions():
@@ -705,11 +706,10 @@ def _api_error(r):
     except Exception: msg = ""
     return f"HTTP {r.status_code}" + (f": {str(msg).strip()[:110]}" if msg else "")
 
-def buy_ai(prompt, timeout=20):
-    """ONE AI is enough for buy advice: Groq GPT-OSS (the second model is tried only if the first one fails).
-    The chat and doctor AIs never take part, so they can be down without blocking buy advice."""
-    last = None
-    for model in _current_models("buy"):
+def _buy_primary(prompt, timeout=20):
+    """The primary buy AI: Groq GPT-OSS (its second model is tried only if the first fails)."""
+    last = RuntimeError("no Groq key") if not GROQ_KEY else None
+    for model in (_current_models("buy") if GROQ_KEY else []):
         t0 = time.time()
         try:
             r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
@@ -720,6 +720,37 @@ def buy_ai(prompt, timeout=20):
             ai_note(BUY_AI_NAME, True, (time.time() - t0) * 1000); return text
         except Exception as e: last = e
     ai_note(BUY_AI_NAME, False, err=last); raise last
+
+def _note_served(name):
+    prev = (STATE.get("buy_served") or (None, 0))[0]; STATE["buy_served"] = (name, time.time())
+    if prev and prev != name:
+        send_alert(f"✅ Buy advice is back on {name}." if name == BUY_AI_NAME else f"🔁 Buy advice switched to {name} (the primary AI is down). Buying continues.", layer="alert")
+
+def _buy_fallback(prompt):
+    """Primary down: any other working AI serves the buy advice. Healthy ones first; ones that just failed repeatedly are skipped unless nothing else is left."""
+    now = time.time(); rank = {"🟢": 0, "🟡": 1, "🔴": 2, "⚪": 3}
+    def dead(n):
+        d = (STATE.get("ai") or {}).get(n) or {}
+        return d.get("streak", 0) >= 3 and now - d.get("last_err_t", 0) < 300
+    voices = sorted(chat_voices(), key=lambda v: rank.get(ai_state(v[0])[0], 2))
+    for name, fn in ([v for v in voices if not dead(v[0])] or voices):
+        t0 = time.time()
+        try:
+            text = fn([{"role": "user", "content": prompt}])
+            if not text: raise RuntimeError("empty reply")
+            ai_note(name, True, (time.time() - t0) * 1000); _note_served(name); return text
+        except Exception as e: ai_note(name, False, err=e)
+    return None
+
+def buy_ai(prompt, timeout=20):
+    """ONE AI is active at a time. Primary = Groq GPT-OSS; if it is down, Qwen / Gemini / GPT-OSS(chat) take over automatically.
+    Only when EVERY AI is down does buy advice fail (and the bot then safely skips the buy)."""
+    try:
+        text = _buy_primary(prompt, timeout); _note_served(BUY_AI_NAME); return text
+    except Exception as primary_err:
+        text = _buy_fallback(prompt)
+        if text: return text
+        raise primary_err
 
 # ---------------- BUY AI (one active AI, smart brief, learns from losses) ----------------
 def _json_obj(text):
@@ -796,16 +827,23 @@ def _decide(kind, sym, brief):
     except Exception as e:
         log(f"AI ERR: {e}"); return "SKIP", "AI unavailable"
 
+def _count_ai(kind, res):
+    f = STATE.setdefault("funnel_ai", {}); 
+    if f.get("day") != today(): f.clear(); f["day"] = today()
+    k = f"{kind}_{'buy' if res[0] == 'BUY' else 'skip'}"; f[k] = f.get(k, 0) + 1
+    if res[0] != "BUY": f.setdefault("why", {})[kind] = str(res[1])[:90]
+    return res
+
 def ask_ai(symbol, change, volume, rsi, t=None):
-    if not GROQ_KEY: return "SKIP", "Groq buy approval key unavailable; automatic buying is blocked"
-    brief = coin_brief(symbol, t, f"Pullback setup: the bot's gates passed (24H {MIN_24H}-{MAX_24H}%, RSI {RSI_MIN:.0f}-{RSI_MAX:.0f}, price>MA5>MA10, extension<={MAX_EXTENSION_PCT}%). Independently verify the RSI; above 65 means SKIP.")
-    return _decide("pullback (buy the dip inside an uptrend)", symbol, brief)
+    if not (GROQ_KEY or GEMINI_KEY): return "SKIP", "No AI key available; automatic buying is blocked"
+    brief = coin_brief(symbol, t, f"Pullback setup: the bot's gates passed (24H {MIN_24H}-{MAX_24H}%, RSI {RSI_MIN:.0f}-{RSI_MAX:.0f}, price>MA5>MA10, extension<={MAX_EXTENSION_PCT}%). Independently verify the RSI; above {RSI_MAX - 3:.0f} means SKIP.")
+    return _count_ai("pb", _decide("pullback (buy the dip inside an uptrend)", symbol, brief))
 
 def ask_ai_momentum(symbol, change, volume, rsi_1h, rsi_4h, score, risk, rs=None):
-    if not GROQ_KEY: return "SKIP", "Groq buy approval key unavailable; automatic buying is blocked"
+    if not (GROQ_KEY or GEMINI_KEY): return "SKIP", "No AI key available; automatic buying is blocked"
     brief = coin_brief(symbol, None, f"Momentum setup: score {score}/100, fake-pump risk {risk}/100" + (f", outperforming BTC by {rs:+.1f}% over {MOMENTUM_RS_LOOKBACK_H}h" if rs is not None else "")
                        + ". Passed trend, volume and RSI filters (1h<=63, 4h<=65). Decide if the momentum is real and likely to continue, or a late-stage pump.")
-    return _decide("momentum breakout (ride a strong trend)", symbol, brief)
+    return _count_ai("mo", _decide("momentum breakout (ride a strong trend)", symbol, brief))
 
 def _lesson_bg(sym, entry, px, pnl, reason):
     """After a loss the same buy AI writes ONE reusable rule; it is fed into every later decision."""
@@ -940,7 +978,7 @@ def open_trade(sym, chg, rsi, reason):
         if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: return False
         spend = position_size()
         if spend < MIN_ORDER_USDT: log("Not enough USDT"); return False
-        o = exchange.create_market_buy_order(sym, spend)
+        o = exchange.create_market_buy_order(sym, spend, {'createMarketBuyOrderRequiresPrice': False})
         px, filled, fee = fill_info(o, sym, spend / exchange.fetch_ticker(sym)['last'])
         qty = max(0.0, filled - fee)
         if qty <= 0: raise RuntimeError(f"Buy fill for {sym} returned no net base quantity")
@@ -1031,7 +1069,7 @@ def exit_position(p, price, why, qty=None):
         gross_pnl = (px - p['entry_price']) * filled
         pnl = gross_pnl - entry_fee_alloc - exit_fee
         record_pnl(daily_realised_net(p, px, filled, entry_fee_alloc, exit_fee))
-        log_trade(sym, p['entry_price'], px, filled, pnl, why, gross_pnl, entry_fee_alloc, exit_fee, True, fee_estimated or bool(p.get('entry_fee_estimated')))
+        log_trade(sym, p['entry_price'], px, filled, pnl, why, gross_pnl, entry_fee_alloc, exit_fee, True, fee_estimated or bool(p.get('entry_fee_estimated')), p.get('kind'))
         if pnl < 0 and why.startswith("STOP"): kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
         remaining = max(0.0, old_qty - filled)
         if remaining > max(1e-12, old_qty * 1e-8):
@@ -1087,7 +1125,7 @@ def _manage_positions_locked():
                 entry_fee = float(p.get('entry_fee_usdt') or 0)
                 entry_fee_alloc = entry_fee
                 pnl = (fill_px - p['entry_price']) * fill_qty - entry_fee_alloc - exit_fee
-                record_pnl(daily_realised_net(p, fill_px, fill_qty, entry_fee_alloc, exit_fee)); log_trade(sym, p['entry_price'], fill_px, fill_qty, pnl, "exchange stop", (fill_px-p['entry_price'])*fill_qty, entry_fee_alloc, exit_fee, exact, fee_estimated or bool(p.get('entry_fee_estimated')))
+                record_pnl(daily_realised_net(p, fill_px, fill_qty, entry_fee_alloc, exit_fee)); log_trade(sym, p['entry_price'], fill_px, fill_qty, pnl, "exchange stop", (fill_px-p['entry_price'])*fill_qty, entry_fee_alloc, exit_fee, exact, fee_estimated or bool(p.get('entry_fee_estimated')), p.get('kind'))
                 if pnl < 0: kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
                 remove_position(sym, "exchange stop")
                 tag = "actual exchange fill" if exact else "ESTIMATE: Bitget fill history unavailable; slippage may differ"
@@ -1427,7 +1465,7 @@ def scan_and_buy_momentum():
                 if not trading_allowed() or any(p["symbol"] == sym for p in get_positions()) or len(get_positions()) >= MAX_OPEN_POSITIONS: continue
                 spend = position_size_momentum(sl_pct, btc_down=btc_down)
                 if spend < MIN_ORDER_USDT: return False
-                o = exchange.create_market_buy_order(sym, spend)
+                o = exchange.create_market_buy_order(sym, spend, {'createMarketBuyOrderRequiresPrice': False})
                 px, filled, fee = fill_info(o, sym, spend / price)
                 qty = max(0.0, filled - fee)
                 if qty <= 0: return False
@@ -1998,7 +2036,7 @@ ARCH_KNOWLEDGE = (
  "- Inside app.py: Flask thread; supervisor thread (restarts dead engine/Telegram threads, exits the process if the engine hangs >10 min so Render restarts it); engine heartbeat manages positions/stops every 20s; a separate rate-limited background scan cycle runs pullback + momentum discovery without blocking position management; self-audit/heal and AI doctor run periodically; Telegram thread long-polls getUpdates.\n"
  "- Data: SQLite at DB_PATH (positions, fee-aware trades, daily equity/PnL and kv safety state). Configure a Render persistent disk and RENDER_DISK_PATH=/var/data (or DB_PATH=/var/data/sniper.db); ephemeral storage loses position and safety history on restart. Pause and circuit-breaker states are restored from SQLite.\n"
  "- Exchange: Bitget spot via ccxt, three clients (engine, Telegram UI, scan workers behind a shared rate limiter). Real stop-losses are exchange-side trigger orders that survive a bot crash.\n"
- "- AIs: buy advice uses ONE AI (Groq GPT-OSS). Chat and doctor use Groq Qwen, Gemini and Groq GPT-OSS. Providers retire models; the AI self-repair lists the provider's live models, tests them and switches a failing AI to a working one.\n"
+ "- AIs: buy advice uses ONE AI at a time: the primary is Groq GPT-OSS; if it is down, Groq Qwen, Gemini or Groq GPT-OSS (chat) take over automatically, so buying only stops if ALL AIs are down. Chat and doctor use Qwen, Gemini and GPT-OSS. Providers retire models; the AI self-repair lists the provider's live models, tests them and switches a failing AI to a working one.\n"
  "- Typical faults: Telegram 409 = a second process polls the same token (old GitHub Actions bot, overlapping deploy); no UptimeRobot pings = Render sleeping; DB reset = no persistent disk; 429 = rate limit (self-throttles); 404 model gone = AI self-repair switches model; 401/403 from an AI = bad key (owner must replace it in Render); breaker tripped = 5 errors in 10 min; messages older than 48h cannot be deleted by the bot.")
 
 def runtime_facts():
@@ -2187,7 +2225,7 @@ def ai_probe():
     if voices:
         with CtxPool(max_workers=len(voices)) as ex: list(ex.map(one, voices))
     if GROQ_KEY:
-        try: buy_ai("Reply with the single word OK", 15)      # buy_ai records its own result
+        try: _buy_primary("Reply with the single word OK", 15)      # tests the primary alone so its health stays honest
         except Exception: pass
 
 def recent_errors(n=5, minutes=30):
@@ -2234,8 +2272,9 @@ def system_snapshot():
     L.append(f"HEALTH engine beat {int(now - STATE['hb_engine'])}s ago, telegram {int(now - STATE['hb_tg'])}s ago, errors {len(STATE['errors'])}/{BREAKER_ERRORS} in 10min, rate-limit hits {len(STATE['rl'])}/h")
     re_ = recent_errors()
     if re_: L.append("RECENT ERRORS " + " | ".join(re_))
-    L.append(f"BUY-ADVICE AI (the ONLY AI buy advice needs) {BUY_AI_NAME} {ai_state(BUY_AI_NAME)[0]} {ai_state(BUY_AI_NAME)[1]}")
-    L.append("OTHER AIs (chat and doctor only, never needed for buy advice) " + "; ".join(f"{n} {ai_state(n)[0]} {ai_state(n)[1]}" + (f" [{(STATE.get('ai') or {}).get(n, {}).get('last_err', '')[:60]}]" if ai_state(n)[0] != "🟢" and (STATE.get("ai") or {}).get(n) else "") for n in AI_NAMES))
+    bs = STATE.get("buy_served")
+    L.append(f"BUY-ADVICE: primary {BUY_AI_NAME} {ai_state(BUY_AI_NAME)[0]} {ai_state(BUY_AI_NAME)[1]}; last served by {bs[0] + ' ' + _ago(bs[1]) if bs else 'nobody yet'}")
+    L.append("BACKUP AIs (take over buy advice if the primary is down) " + "; ".join(f"{n} {ai_state(n)[0]} {ai_state(n)[1]}" + (f" [{(STATE.get('ai') or {}).get(n, {}).get('last_err', '')[:60]}]" if ai_state(n)[0] != "🟢" and (STATE.get("ai") or {}).get(n) else "") for n in AI_NAMES))
     dc = STATE.get("doctor")
     if dc: L.append(f"LAST DOCTOR {_ago(dc['t'])}: {dc['status']} - {dc['summary'][:120]}")
     vt = STATE.get("votes") or []
@@ -2295,7 +2334,7 @@ DOCTOR_SYSTEM = ("You are the system doctor of a Bitget spot trading bot (Python
     "actions may only contain these names: " + ", ".join(SAFE_ACTIONS) + " - include one only if it would really fix a problem you see; otherwise []. "
     + ARCH_KNOWLEDGE + "\n"
     "You cannot trade, change code or settings; anything else goes in advice. A BTC filter blocking buys, or no buy-advice coins, is normal, not a fault. "
-    "Buy advice needs only ONE working AI (the BUY-ADVICE AI line). The OTHER AIs serve chat and the doctor only: if they are down, mention it in one short problem line but it is NOT a reason for WARN and it never blocks buy advice. Only a down BUY-ADVICE AI is a real fault.")
+    "Buy advice needs only ONE working AI: the primary serves it and any backup AI takes over automatically. One or two AIs down is at most a short problem line, NOT a WARN, as long as buy advice is still being served. It is a real fault (CRIT) only if ALL AIs are down.")
 
 def _parse_doctor(text):
     m = re.search(r"\{.*\}", text or "", re.S)
@@ -2311,7 +2350,7 @@ def abnormal():
     now = time.time(); au = STATE.get("audit") or {}
     return bool(STATE["breaker"] or ping_problem() or any(now - x < BREAKER_WINDOW for x in STATE["errors"]) or len(STATE["rl"]) >= 3 or au.get("open")
                 or now - STATE["hb_engine"] > 120 or now - STATE["hb_tg"] > 120 or recent_errors(1, 15)
-                or (GROQ_KEY and ai_state(BUY_AI_NAME)[0] == "🔴"))      # only the buy-advice AI counts; the other two are chat/doctor helpers
+                or ((GROQ_KEY or GEMINI_KEY) and all(ai_state(n)[0] in ("🔴", "⚪") for n in (BUY_AI_NAME,) + AI_NAMES) and any(ai_state(n)[0] == "🔴" for n in (BUY_AI_NAME,) + AI_NAMES)))   # abnormal only when NO AI is working
 
 def ai_doctor(manual=False):
     voices = chat_voices()
@@ -2378,7 +2417,9 @@ def health_text():
     scan_age = int(now - STATE.get("scan_started", now)) if STATE.get("scan_running") else None
     L.append("Scanner " + (f"🟡 running {scan_age}s" if scan_age is not None else (f"🟢 last finished {int(now - STATE['scan_finished'])}s ago" if STATE.get("scan_finished") else "⚪ waiting for first cycle")))
     L.append("")
-    L.append("AI HEALTH (one AI is enough for buy advice)")
+    L.append("AI HEALTH (any one working AI can serve buy advice)")
+    bs = STATE.get("buy_served")
+    if bs: L.append(f"Buy advice served by: {bs[0]} ({_ago(bs[1])})")
     for n in (BUY_AI_NAME,) + AI_NAMES:
         i, t = ai_state(n); L.append(f"{i} {n}: {t}")
         d = (STATE.get("ai") or {}).get(n)
@@ -2485,6 +2526,7 @@ def manual_ai_comment(sym, t=None):
         return "HOLD", f"AI review unavailable: {str(e)[:120]}"
 
 MANUAL_OVERBOUGHT_RSI = float(os.getenv("MANUAL_OVERBOUGHT_RSI", "70"))
+MANUAL_DEFAULT_USDT = 10.0
 
 def execute_manual_buy(sym, amount_usdt=None):
     """Manual buys bypass automated strategy/AI/daily-loss gates, but block objectively overbought entries."""
@@ -2511,11 +2553,11 @@ def execute_manual_buy(sym, amount_usdt=None):
                        "Wait for RSI to cool and reassess before buying.", layer="alert")
             return False
         free = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
-        spend = min(float(amount_usdt) if amount_usdt is not None else min(10.0, max(MIN_TRADE_USDT, MIN_ORDER_USDT)), free)
+        spend = min(float(amount_usdt) if amount_usdt is not None else min(MANUAL_DEFAULT_USDT, max(MIN_TRADE_USDT, MIN_ORDER_USDT)), free)
         spend = math.floor(spend * 100) / 100
         if spend < MIN_ORDER_USDT: raise ValueError(f"Insufficient free USDT; available ${free:.2f}, minimum ${MIN_ORDER_USDT:.2f}")
         if spend > free: raise ValueError("Requested amount exceeds free USDT")
-        order = exchange.create_market_buy_order(sym, spend)
+        order = exchange.create_market_buy_order(sym, spend, {'createMarketBuyOrderRequiresPrice': False})
         px, filled, base_fee = fill_info(order, sym, spend / price)
         qty = max(0.0, float(filled) - float(base_fee or 0))
         if qty <= 0: raise RuntimeError("Exchange returned no net filled quantity; position not recorded")
@@ -2548,7 +2590,413 @@ def review_manual_positions():
         kv_set(key, current)
 
 # ---------------- COMMANDS ----------------
-BUTTONS = {"💼 portfolio": "/portfolio", "🔎 markets": "/markets", "🛒 buy": "/buy", "💬 chat": "/chat", "⚙️ system": "/system"}
+# ---------------- MENUS (MENU / TOOL / SYSTEM / MARKET / SETTING) ----------------
+SHORTCUT_CATALOG = {   # key: (button label, command)
+    "portfolio": ("💼 Portfolio", "/portfolio"), "positions": ("📈 Positions", "/positions"), "pnl": ("💰 PnL", "/pnl"),
+    "buy": ("🛒 Buy", "/buy"), "sell": ("💸 Sell", "/sell"), "markets": ("🔎 Markets", "/markets"), "gates": ("🚦 Gates", "/gates"),
+    "audit": ("🩺 Audit", "/audit"), "health": ("❤️ Health", "/health"), "history": ("🧾 History", "/history"),
+    "chat": ("💬 Ask AI", "/chat"), "system": ("⚙️ System", "/system"),
+}
+DEFAULT_SHORTCUTS = ["portfolio", "buy"]
+MENU_BUTTON = "📋 Menu"
+BUTTONS = {"📋 menu": "/menu", **{lab.lower(): cmd for lab, cmd in SHORTCUT_CATALOG.values()}, "💬 chat": "/chat"}
+
+def get_shortcuts():
+    try: ks = json.loads(kv_get("shortcuts", "") or "[]")
+    except Exception: ks = []
+    ks = [k for k in ks if k in SHORTCUT_CATALOG][:2]
+    for k in DEFAULT_SHORTCUTS:
+        if len(ks) < 2 and k not in ks: ks.append(k)
+    return ks[:2]
+
+def keyboard():
+    return {"keyboard": [[MENU_BUTTON] + [SHORTCUT_CATALOG[k][0] for k in get_shortcuts()]], "resize_keyboard": True, "is_persistent": True}
+
+# ---- editable settings (saved in the database, applied live, always inside safe limits) ----
+CFG = {   # key: (label, global name, step, min, max, type)
+    "sl": ("Stop-loss %", "STOP_LOSS_PCT", 0.25, 0.5, 5.0, float), "tp1": ("Take-profit 1 %", "TP1_PCT", 0.25, 1.0, 10.0, float),
+    "tps": ("TP1 sell share", "TP1_SELL_FRACTION", 0.1, 0.1, 1.0, float), "trail": ("Trailing stop %", "TRAIL_PCT", 0.25, 0.3, 5.0, float),
+    "risk": ("Risk per trade %", "RISK_PER_TRADE_PCT", 0.1, 0.1, 2.0, float), "maxtrade": ("Max trade % of equity", "MAX_TRADE_PCT_OF_EQUITY", 5.0, 5.0, 40.0, float),
+    "maxpos": ("Max open positions", "MAX_OPEN_POSITIONS", 1, 1, 6, int), "dll": ("Daily loss limit %", "DAILY_LOSS_LIMIT_PCT", 0.5, 0.5, 5.0, float),
+    "conf": ("Min AI confidence", "BUY_MIN_CONF", 5, 50, 90, int), "mdef": ("Manual buy default $", "MANUAL_DEFAULT_USDT", 5.0, 5.0, 100.0, float),
+    "mrsi": ("Manual overbought RSI", "MANUAL_OVERBOUGHT_RSI", 1.0, 60.0, 85.0, float),
+    "pb": ("Pullback strategy", "STRATEGY_PULLBACK", 0, 0, 1, bool), "mo": ("Momentum strategy", "STRATEGY_MOMENTUM", 0, 0, 1, bool),
+    "moauto": ("Momentum auto-buy", "MOMENTUM_AUTO_BUY", 0, 0, 1, bool), "learn": ("AI learns from losses", "LEARN", 0, 0, 1, bool),
+    "hourly": ("Hourly balance notice", "HOURLY_BALANCE", 0, 0, 1, bool),
+    "mpd": ("Momentum buys per day", "MOMENTUM_MAX_PER_DAY", 1, 1, 6, int), "rs": ("Beat BTC by % (4h)", "MOMENTUM_RS_MIN_PCT", 0.5, 0.0, 5.0, float),
+    "mscore": ("Momentum min score", "MOMENTUM_MIN_SCORE", 5, 50, 80, int), "min24": ("Min 24h gain %", "MIN_24H", 0.25, 0.5, 3.0, float),
+    "rsimin": ("Pullback RSI min", "RSI_MIN", 1.0, 35.0, 55.0, float), "rsimax": ("Pullback RSI max", "RSI_MAX", 1.0, 60.0, 68.0, float),
+    "ext": ("Max stretch above MA10 %", "MAX_EXTENSION_PCT", 0.5, 2.0, 5.0, float), "vol": ("Min 24h volume $", "MIN_VOLUME_USDT", 1e6, 1e6, 1e7, float),
+    "cool": ("Re-buy cooldown (h)", "REBUY_COOLDOWN_HOURS", 1.0, 1.0, 12.0, float),
+}
+PROFILES = {   # one-tap trade-frequency presets; risk per trade, stops, position cap and the daily loss lock are NOT changed by them
+    "careful":  {"mpd": 1, "rs": 3.0, "mscore": 60, "min24": 1.5,  "rsimin": 45.0, "rsimax": 68.0, "ext": 3.0, "vol": 5e6, "cool": 6.0},
+    "balanced": {"mpd": 2, "rs": 2.0, "mscore": 60, "min24": 1.25, "rsimin": 42.0, "rsimax": 68.0, "ext": 3.5, "vol": 4e6, "cool": 4.0},
+    "active":   {"mpd": 3, "rs": 1.0, "mscore": 55, "min24": 1.0,  "rsimin": 40.0, "rsimax": 68.0, "ext": 4.0, "vol": 3e6, "cool": 3.0},
+}
+def current_profile():
+    for n, d in PROFILES.items():
+        if all(abs(float(_cfg_get(k)) - v) < 1e-9 for k, v in d.items()): return n
+    return "custom"
+def set_profile(name):
+    for k, v in PROFILES[name].items():
+        typ = CFG[k][5]; val = typ(v); globals()[CFG[k][1]] = val; kv_set("cfg:" + k, val)
+    log(f"profile -> {name}")
+CFG_GROUPS = {   # menu item: (title, keys, note)
+    "auto": ("🤖 AUTO-TRADING", ["pb", "mo", "moauto"], "Turn each automatic strategy on or off."),
+    "manual": ("🖐 MANUAL TRADING", ["mdef", "mrsi"], "Default size for /buy and the RSI above which a manual buy is blocked."),
+    "risk": ("🛡 RISK MANAGEMENT", ["risk", "maxtrade", "maxpos", "dll"], "How much the bot may risk."),
+    "sl": ("🛑 STOP-LOSS", ["sl", "trail"], "Applies to NEW positions; open ones keep their stops."),
+    "tp": ("🎯 TAKE-PROFIT", ["tp1", "tps"], "Applies to NEW positions."),
+    "limits": ("📏 POSITION LIMITS", ["maxpos", "maxtrade"], "Cap on open positions and size per trade."),
+    "dll": ("📉 DAILY LOSS LIMIT", ["dll"], "New buys lock for the day when realised + unrealised loss reaches this."),
+    "ai": ("🧠 AI CONFIGURATION", ["conf", "learn"], "Buy advice below the confidence is skipped."),
+    "notif": ("🔔 NOTIFICATIONS", ["hourly"], ""),
+    "freq": ("🎚 TRADE FREQUENCY", ["mpd", "rs", "mscore", "min24", "rsimin", "rsimax", "ext", "vol", "cool"], "Looser = more trades but weaker setups. Risk per trade, stops, the position cap and the daily loss lock stay as set."),
+}
+
+def _cfg_get(k): return globals()[CFG[k][1]]
+def _cfg_fmt(k):
+    v = _cfg_get(k)
+    if CFG[k][5] is bool: return "ON" if v else "OFF"
+    if k == "vol": return f"{float(v) / 1e6:g}M"
+    return f"{v}" if CFG[k][5] is int else f"{float(v):g}"
+
+def apply_settings():
+    for k, (lab, name, step, lo, hi, typ) in CFG.items():
+        raw = kv_get("cfg:" + k)
+        if raw is None: continue
+        try:
+            v = (raw == "1") if typ is bool else typ(float(raw))
+            if typ is not bool and not (lo <= v <= hi): continue
+            globals()[name] = v
+        except Exception: pass
+
+def cfg_change(k, op):
+    lab, name, step, lo, hi, typ = CFG[k]; cur = globals()[name]
+    if typ is bool: new = not cur
+    else:
+        new = cur + step if op == "+" else cur - step
+        new = max(lo, min(hi, round(new, 4)))
+        if typ is int: new = int(round(new))
+    if k == "rsimin" and new > RSI_MAX - 8: return
+    if k == "rsimax" and new < RSI_MIN + 8: return
+    globals()[name] = new; kv_set("cfg:" + k, ("1" if new else "0") if typ is bool else new)
+    log(f"setting {k} -> {new}")
+
+def cfg_screen(group, mid=None):
+    title, keys, note = CFG_GROUPS[group]; rows = []; lines = [title, "━━━━━━━━━━"]
+    if group == "freq":
+        cp = current_profile(); lines.append(f"Profile: {cp.upper()}")
+        rows.append([(("✅ " if cp == n else "") + n.capitalize(), f"pr:{n}") for n in PROFILES])
+    for k in keys:
+        lab = CFG[k][0]; lines.append(f"{lab}: {_cfg_fmt(k)}")
+        if CFG[k][5] is bool: rows.append([(f"{'🟢' if _cfg_get(k) else '⚪'} {lab}: {_cfg_fmt(k)}", f"cf:{k}:t:{group}")])
+        else: rows.append([("➖", f"cf:{k}:-:{group}"), (f"{lab} {_cfg_fmt(k)}", f"cf:{k}:i:{group}"), ("➕", f"cf:{k}:+:{group}")])
+    if note: lines.append("\n" + note)
+    rows.append([("🔙 Setting", "m:setting"), ("📋 Menu", "m:menu")])
+    show("\n".join(lines), inline(rows), None, mid)
+
+def shortcut_screen(slot=None, mid=None):
+    cur = get_shortcuts()
+    if slot is None:
+        show(f"⌨️ SHORTCUTS\nBottom keyboard: {MENU_BUTTON} + two shortcuts.\nSlot 1: {SHORTCUT_CATALOG[cur[0]][0]}\nSlot 2: {SHORTCUT_CATALOG[cur[1]][0]}",
+             inline([[("Change slot 1", "sc:1"), ("Change slot 2", "sc:2")], [("🔙 Setting", "m:setting")]]), None, mid); return
+    items = [(SHORTCUT_CATALOG[k][0], f"sc:{slot}:{k}") for k in SHORTCUT_CATALOG if k not in cur or cur[int(slot) - 1] == k]
+    rows = [items[i:i + 2] for i in range(0, len(items), 2)] + [[("🔙 Shortcuts", "m:shortcuts")]]
+    show(f"⌨️ Pick shortcut for slot {slot}", inline(rows), None, mid)
+
+# ---- screens ----
+def _fmt_money(v): return f"${v:+,.2f}"
+
+def positions_text():
+    pos = get_positions()
+    if not pos: return "📈 OPEN POSITIONS\nNone. The bot is waiting for a setup."
+    lines = [f"📈 OPEN POSITIONS {len(pos)}/{MAX_OPEN_POSITIONS}", "━━━━━━━━━━"]; tot = 0.0
+    for p in pos:
+        try: px = _ticker_mark(p["symbol"])
+        except Exception: px = None
+        q = float(p["quantity"] or 0); e = float(p["entry_price"] or 0)
+        if px and e > 0:
+            pnl = (px - e) * q; tot += pnl
+            now = f"{(px / e - 1) * 100:+.2f}% ({_fmt_money(pnl)})"
+        else: now = "price unavailable"
+        tp = f" · TP1 {p['tp1_price']:.6g}" if p.get("tp1_price") else ""
+        lines += [f"{'🟢' if px and px >= e else '🔴' if px else '⚪'} {p['symbol'].split('/')[0]} [{p.get('kind') or 'pullback'}] {now}", f"   Qty {q:.6g} · Entry {e:.6g} · Stop {float(p['stop_loss'] or 0):.6g}{tp}", ""]
+    lines.append(f"Open PnL (before fees): {_fmt_money(tot)}")
+    return "\n".join(lines)
+
+def history_text(n=10):
+    c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM trades ORDER BY ts DESC LIMIT ?", (n,))]; c.close()
+    if not rows: return "🧾 TRADE HISTORY\nNo closed trades yet."
+    head = f"{'When':<11} {'Coin':<6} {'PnL$':>7}  Reason"
+    body = "\n".join(f"{time.strftime('%d%b %H:%M', time.gmtime(r['ts'] + 3600)):<11} {r['symbol'].split('/')[0][:6]:<6} {r['pnl']:>+7.2f}  {str(r['reason'])[:14]}" for r in rows)
+    return "🧾 <b>TRADE HISTORY</b> (last " + str(len(rows)) + ", UTC+1)\n<pre>" + html.escape(head + "\n" + body) + "</pre>"
+
+def pnl_text():
+    c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM trades")]; c.close(); now = time.time(); d = daily_row()
+    try: unreal = unrealised_net_pnl()
+    except Exception: unreal = None
+    def s(days): return sum(r["pnl"] for r in rows if r["ts"] >= now - days * 86400)
+    lines = ["💰 PROFIT & LOSS", "━━━━━━━━━━",
+             f"Today realised: {_fmt_money(d['pnl'])}" + (f" · open {_fmt_money(unreal)}" if unreal is not None else ""),
+             f"Last 7 days: {_fmt_money(s(7))}", f"Last 30 days: {_fmt_money(s(30))}", f"All time: {_fmt_money(sum(r['pnl'] for r in rows))}"]
+    if rows:
+        wins = [r["pnl"] for r in rows if r["pnl"] > 0]; losses = [r["pnl"] for r in rows if r["pnl"] <= 0]
+        fees = sum((r.get("entry_fee_usdt") or 0) + (r.get("exit_fee_usdt") or 0) for r in rows)
+        lines += [f"Trades {len(rows)} · win rate {len(wins) / len(rows) * 100:.0f}%",
+                  f"Avg win {_fmt_money(sum(wins) / len(wins)) if wins else '—'} · avg loss {_fmt_money(sum(losses) / len(losses)) if losses else '—'}",
+                  f"Best {_fmt_money(max(r['pnl'] for r in rows))} · worst {_fmt_money(min(r['pnl'] for r in rows))}", f"Fees paid: ${fees:.2f}"]
+    else: lines.append("No closed trades yet.")
+    return "\n".join(lines) + strategy_stats_text()
+
+def dashboard_text():
+    eq = equity(); d = daily_row(); bs = STATE.get("buy_served"); hb = time.time() - STATE["hb_engine"]
+    return "\n".join(["📊 DASHBOARD", "━━━━━━━━━━",
+        f"Equity ${eq:.2f}" if eq else "Equity unavailable (see Exchange Connection)",
+        f"Trading: {'⏸ PAUSED' if BOT_PAUSED else '🟢 active'}" + (" · 🛑 breaker" if STATE.get("breaker") else ""),
+        f"Open {len(get_positions())}/{MAX_OPEN_POSITIONS} · Today realised {_fmt_money(d['pnl'])}",
+        f"BTC filter: {'🔴 BLOCKING' if STATE.get('btc_blocked') else '🟢 ok'}",
+        f"Engine {'🟢' if hb < 120 else '🔴'} {int(hb)}s · AI buy advice: {bs[0] if bs else 'not used yet'}",
+        f"Strategies: pullback {'ON' if STRATEGY_PULLBACK else 'OFF'} · momentum {'ON' if STRATEGY_MOMENTUM else 'OFF'}"])
+
+def exchange_text():
+    L = ["🔌 EXCHANGE CONNECTION", "━━━━━━━━━━"]
+    for name, fn in (("Market data (BTC ticker)", lambda: exchange.fetch_ticker("BTC/USDT")), ("Account balance", lambda: exchange.fetch_balance())):
+        t0 = time.time()
+        try: fn(); L.append(f"🟢 {name}: {int((time.time() - t0) * 1000)} ms")
+        except Exception as e: L.append(f"🔴 {name}: {str(e)[:70]}")
+    L.append(f"Markets loaded: {len(getattr(exchange, 'markets', {}) or {})} · scan limit {SCAN_RPS:g} req/s · {SCAN_WORKERS} workers")
+    return "\n".join(L)
+
+def emergency_text():
+    L = ["🚨 EMERGENCY STATUS", "━━━━━━━━━━",
+         f"Buying: {'⏸ PAUSED' if BOT_PAUSED else '🟢 enabled'}", f"Circuit breaker: {'🛑 TRIPPED' if STATE.get('breaker') else 'ok'} (errors {len(STATE['errors'])}/{BREAKER_ERRORS})",
+         f"Daily loss lock: {'🛑 LOCKED' if kv_get('daily_loss_lock:' + today()) else 'ok'}",
+         f"Database: {'🟢 persistent' if DB_PERSISTENT else '🔴 NOT persistent (positions can be lost on restart)'}"]
+    for p in get_positions():
+        try: ok = bool(stop_open(p["symbol"], p["quantity"], p["stop_loss"]))
+        except Exception: ok = None
+        L.append(f"Stop {p['symbol'].split('/')[0]}: {'✅ on exchange' if ok else '⚠️ unverified' if ok is None else '🔴 MISSING'}")
+    if not get_positions(): L.append("No open positions to protect.")
+    try: L.append("Doctor: " + ("⚠️ abnormal, run AI Doctor" if abnormal() else "no abnormal condition"))
+    except Exception: pass
+    return "\n".join(L)
+
+def activity_text():
+    c = conn(); n = c.execute("SELECT COUNT(*) FROM trades WHERE ts>=?", (time.time() - 86400,)).fetchone()[0]; c.close()
+    try: mo = int(kv_get(f"momo_count:{today()}", 0) or 0)
+    except Exception: mo = 0
+    sc = STATE.get("scan") or {}; au = STATE.get("audit") or {}
+    return "\n".join(["📋 TRADING ACTIVITY", "━━━━━━━━━━", f"Trades closed in 24h: {n}", f"Momentum buys today: {mo}/{MOMENTUM_MAX_PER_DAY}",
+        f"Last pullback scan: {_ago((sc.get('pb') or {}).get('t'))}", f"Last momentum scan: {_ago((sc.get('mo') or {}).get('t'))}",
+        f"Last momentum buy check: {_ago((sc.get('mo_buy') or {}).get('t'))}", f"Last audit: {_ago(au.get('t'))}"])
+
+def errors_text():
+    e = recent_errors(12, 180)
+    return "🧯 ERROR LOG (last 3h)\n" + ("\n".join(e) if e else "No errors logged. ✅")
+
+def scan_history_text():
+    return scan_monitor_text() + "\n" + monitor_text()
+
+def _open_orders_all():
+    out = []
+    for trig in (False, True):
+        try:
+            for o in exchange.fetch_open_orders(None, params={"trigger": True} if trig else {}): out.append((o, trig))
+        except Exception as e: log(f"open orders (trigger={trig}): {str(e)[:80]}")
+    return out
+
+def orphan_orders():
+    tracked = {p["symbol"] for p in get_positions()}
+    return [(o, t) for o, t in _open_orders_all() if o.get("symbol") not in tracked]
+
+def cancel_orders_screen(mid=None):
+    orph = orphan_orders(); tracked = len(get_positions())
+    if not orph:
+        show(f"🧹 CANCEL ORDERS\nNo stray orders. Stops of your {tracked} open position(s) are never touched here.", inline([[("🔙 Tool", "m:tool")]]), None, mid); return
+    lines = [f"{o.get('symbol')} {o.get('side')} {o.get('amount')} @ {o.get('price') or o.get('triggerPrice') or '—'}" for o, _ in orph[:10]]
+    show("🧹 CANCEL ORDERS\n" + str(len(orph)) + " order(s) not linked to any tracked position:\n" + "\n".join(lines) + "\n\nStops of tracked positions are never touched.",
+         inline([[(f"🗑 Cancel these {len(orph)}", "cx:go"), ("🔙 Tool", "m:tool")]]), None, mid)
+
+def cancel_orphans():
+    n = 0
+    for o, trig in orphan_orders():
+        try: exchange.cancel_order(o["id"], o.get("symbol"), {"trigger": True} if trig else {}); n += 1
+        except Exception as e: log(f"cancel orphan: {str(e)[:80]}")
+    return n
+
+def sell_menu(mid=None):
+    pos = get_positions()
+    if not pos: show("💸 SELL\nNo open positions to sell.", inline([[("🔙 Tool", "m:tool")]]), None, mid); return
+    rows = [[(f"💸 {p['symbol'].split('/')[0]}", f"sl:{p['symbol'].split('/')[0]}")] for p in pos] + [[("🔙 Tool", "m:tool")]]
+    show("💸 SELL\nPick a position to sell at market (its stop order is cancelled first).", inline(rows), None, mid)
+
+def sell_confirm(base, mid=None):
+    p = next((x for x in get_positions() if x["symbol"] == f"{base}/USDT"), None)
+    if not p: show("💸 SELL\nThat position is no longer open.", inline([[("🔙 Sell", "m:sell")]]), None, mid); return
+    show(f"💸 SELL {base}?\nQty {float(p['quantity']):.6g} at market now. This cannot be undone.", inline([[(f"✅ Yes, sell {base}", f"sy:{base}"), ("✖ Cancel", "m:sell")]]), None, mid)
+
+def sell_do(base):
+    p = next((x for x in get_positions() if x["symbol"] == f"{base}/USDT"), None)
+    if not p: send_alert("Position is no longer open.", layer="alert"); return
+    try: exit_position(p, 0, "MANUAL SELL")
+    except Exception as e: send_alert(f"❌ MANUAL SELL FAILED {base}: {str(e)[:150]}", layer="alert")
+
+def buy_menu(mid=None):
+    held = {p["symbol"] for p in get_positions()}
+    cands = [r["sym"].split("/")[0] for r in (STATE.get("momentum") or []) if _is_buy_advice(r) and r["sym"] not in held][:5]
+    rows = [[(f"🛒 {b}", f"bz:{b}") for b in cands[i:i + 3]] for i in range(0, len(cands), 3)] + [[("🔙 Tool", "m:tool")]]
+    show("🛒 MANUAL BUY\n" + ("Coins the scanner currently likes:" if cands else "No coin has buy advice right now.") +
+         "\nFor any other coin type /buy COIN AMOUNT (e.g. /buy SOL 10).\nBlocked when 1h RSI is overbought.", inline(rows), None, mid)
+
+def buy_amount(base, mid=None):
+    amts = sorted({MANUAL_DEFAULT_USDT, 5.0, 10.0, 20.0})
+    show(f"🛒 BUY {base}\nHow much USDT? (market order, stop-loss placed at once)", inline([[(f"${a:g}", f"by:{base}:{a:g}") for a in amts], [("🔙 Buy", "m:buy")]]), None, mid)
+
+def coin_picker(mid=None):
+    held = [p["symbol"].split("/")[0] for p in get_positions()]
+    cands = [r["sym"].split("/")[0] for r in (STATE.get("momentum") or [])][:6]
+    bases = list(dict.fromkeys(held + cands))[:9]
+    rows = [[(b, f"analyze:{b}") for b in bases[i:i + 3]] for i in range(0, len(bases), 3)] + [[("🔙 Tool", "m:tool")]]
+    show("🔬 COIN ANALYSIS\nTap a coin, or type any coin name (e.g. SOL).", inline(rows), None, mid)
+
+def _grid(items, per=2): return [items[i:i + per] for i in range(0, len(items), per)]
+MENUS = {
+    "menu": ("📋 MENU", [("📊 Dashboard", "a:dash"), ("💼 Holdings", "pf:r"), ("📈 Open Positions", "a:pos"), ("🧾 Trade History", "a:hist"), ("💰 Profit & Loss", "a:pnl"), ("🤖 Ask AI", "a:ask")]),
+    "tool": ("🛠 TOOL", [("🛒 Buy", "m:buy"), ("💸 Sell", "m:sell"), ("🩺 Audit", "sys:audit"), ("📡 Scan History", "a:scanh"), ("🧹 Cancel Orders", "a:cancel"), ("🔬 Coin Analysis", "a:coin")]),
+    "system": ("🖥 SYSTEM", [("📟 Bot Status", "sys:panel"), ("📡 Scanner Status", "a:scanh"), ("🧠 AI Status", "sys:health"), ("🔌 Exchange", "a:exch"), ("🚨 Emergency", "a:emerg"),
+                           ("📋 Activity", "a:act"), ("🧯 Error Logs", "a:err"), ("⏸ Pause", "sys:pause"), ("▶️ Resume", "sys:resume"), ("🤖 AI Doctor", "sys:doctor"), ("🛠 Fix AIs", "sys:fixai"), ("🛑 Break", "sys:break")]),
+    "market": ("🌐 MARKET", [("📈 Gainers", "mk:0"), ("📉 Losers", "mk:1"), ("🚦 Market Gates", "mk:2"), ("₿ BTC Analysis", "mk:3"), ("🛒 Buy List", "mk:4"), ("⏱ Entry Timing", "mk:5"), ("🔬 Trade Funnel", "a:funnel")]),
+    "setting": ("⚙️ SETTING", [("🤖 Auto-Trading", "cg:auto"), ("🖐 Manual Trading", "cg:manual"), ("🛡 Risk Management", "cg:risk"), ("🛑 Stop-Loss", "cg:sl"), ("🎯 Take-Profit", "cg:tp"),
+                              ("📏 Position Limits", "cg:limits"), ("📉 Daily Loss Limit", "cg:dll"), ("🎚 Trade Frequency", "cg:freq"), ("🧠 AI Configuration", "cg:ai"), ("🔭 Scanner Config", "a:scancfg"), ("🔔 Notifications", "cg:notif"), ("⌨️ Shortcuts", "m:shortcuts")]),
+}
+
+def menu_text():
+    return "📋 MAIN MENU\nMENU · TOOL · SYSTEM · MARKET · SETTING"
+def menu_kb():
+    return inline([[("📋 MENU", "m:menu"), ("🛠 TOOL", "m:tool")], [("🖥 SYSTEM", "m:system"), ("🌐 MARKET", "m:market")], [("⚙️ SETTING", "m:setting")]])
+
+def show_menu(name, mid=None):
+    if name == "main": show(menu_text(), menu_kb(), None, mid); return
+    title, items = MENUS[name]
+    show(title + "\nPick an item.", inline(_grid(items) + [[("🏠 Main menu", "m:main")]]), None, mid)
+
+def _fail_bucket(f):
+    f = str(f)
+    for key, name in (("24H Change", "24h change out of range"), ("volume", "volume too low"), ("spread", "spread too wide"), ("bid/ask", "no bid/ask"), ("cooling", "cooling down"),
+                      ("RSI", "RSI out of range"), ("stretched", "stretched above MA10"), ("trend", "trend (price>MA5>MA10)"), ("spike", "15m vertical spike"), ("candle", "no candle data"), ("15m data", "no candle data"), ("gate error", "gate error")):
+        if key in f: return name
+    return f[:24]
+
+def funnel_text():
+    L = ["🔬 TRADE FUNNEL", "━━━━━━━━━━", f"Profile: {current_profile().upper()} · open {len(get_positions())}/{MAX_OPEN_POSITIONS}"]
+    block = []
+    if BOT_PAUSED: block.append("buying is PAUSED")
+    if STATE.get("breaker"): block.append("circuit breaker tripped")
+    if kv_get("daily_loss_lock:" + today()): block.append("daily loss lock")
+    if len(get_positions()) >= MAX_OPEN_POSITIONS: block.append("max positions reached")
+    if STATE.get("btc_blocked") and STRATEGY_PULLBACK: block.append("BTC filter (pullback only)")
+    L.append("Blocking buys now: " + (", ".join(block) if block else "nothing ✅"))
+    rows = STATE.get("gate_rows") or []
+    if rows:
+        cnt = {}
+        for r in rows:
+            if not r[3]: cnt[_fail_bucket((r[4] or ["?"])[0])] = cnt.get(_fail_bucket((r[4] or ["?"])[0]), 0) + 1
+        npass = sum(1 for r in rows if r[3])
+        L += ["", f"PULLBACK: {len(rows)} scanned → {npass} passed gates"] + [f"  {n:>4}  {k}" for k, n in sorted(cnt.items(), key=lambda x: -x[1])[:6]]
+    else: L += ["", "PULLBACK: no scan finished yet"]
+    m = STATE.get("monitor")
+    if m and m.get("rows") is not None:
+        cnt = {}
+        for r in m["rows"]:
+            if not _is_buy_advice(r): k = str(r.get("why") or "wait").split(" ")[0][:14]; cnt[k] = cnt.get(k, 0) + 1
+        adv = sum(1 for r in (STATE.get("momentum") or []) if _is_buy_advice(r))
+        try: mo = int(kv_get(f"momo_count:{today()}", 0) or 0)
+        except Exception: mo = 0
+        L += ["", f"MOMENTUM: {m.get('scored', 0)} scored → {adv} buy advice · bought today {mo}/{MOMENTUM_MAX_PER_DAY}"] + [f"  {n:>4}  held back: {k}" for k, n in sorted(cnt.items(), key=lambda x: -x[1])[:4]]
+        note = ((STATE.get("scan") or {}).get("mo_buy") or {}).get("status")
+        if note: L.append(f"  last buy check: {note[:60]}")
+    fa = STATE.get("funnel_ai") or {}
+    if fa.get("day") == today():
+        L += ["", f"AI TODAY: pullback BUY {fa.get('pb_buy', 0)} / SKIP {fa.get('pb_skip', 0)} · momentum BUY {fa.get('mo_buy', 0)} / SKIP {fa.get('mo_skip', 0)}"]
+        for k, v in (fa.get("why") or {}).items(): L.append(f"  last {k} skip: {v}")
+    L += ["", "Too few trades? Setting ▸ Trade Frequency (Careful / Balanced / Active)."]
+    return "\n".join(L)
+
+def strategy_stats_text():
+    c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM trades")]; c.close()
+    if not rows: return ""
+    L = ["", "BY STRATEGY (net of fees)"]; warn = []
+    for kind in ("pullback", "momentum", "manual"):
+        rs = [r for r in rows if (r.get("kind") or "pullback") == kind]
+        if not rs: continue
+        w = sum(1 for r in rs if r["pnl"] > 0); tot = sum(r["pnl"] for r in rs); exp = tot / len(rs)
+        L.append(f"  {kind:<8} {len(rs):>3} trades · win {w / len(rs) * 100:.0f}% · avg {_fmt_money(exp)} · total {_fmt_money(tot)}")
+        if len(rs) >= 15 and exp < 0: warn.append(f"⚠️ {kind} loses money on average after {len(rs)} trades; consider switching it off or tightening it.")
+    ex = {}
+    for r in rows:
+        k = str(r["reason"]).split(" ")[0]; ex.setdefault(k, []).append(r["pnl"])
+    L.append("EXITS: " + " · ".join(f"{k} {len(v)} ({sum(v):+.2f})" for k, v in sorted(ex.items(), key=lambda x: -len(x[1]))[:4]))
+    return "\n".join(L + warn)
+
+def scancfg_text():
+    return (f"🔭 SCANNER CONFIG\nWorkers: {SCAN_WORKERS} (max 16)\nRate cap: {SCAN_RPS:g} requests/s\nPullback candidates: {PULLBACK_MAX_CANDIDATES}\nMomentum candidates: {MOMENTUM_MAX_CANDIDATES}\nMomentum scan every {MOMENTUM_SCAN_SECONDS}s\n\n"
+            "These are set in Render environment variables (SCAN_WORKERS, SCAN_RPS, PULLBACK_MAX_CANDIDATES, MOMENTUM_MAX_CANDIDATES) because a wrong value can get the API key rate-limited.")
+
+_BACK = lambda m: inline([[("🔙 Back", f"m:{m}"), ("🏠 Main menu", "m:main")]])
+
+def menu_callback(data, use):
+    """Returns True when the tap belongs to the menu system."""
+    if data.startswith("m:"):
+        n = data[2:]
+        if n in MENUS or n == "main": show_menu(n, use)
+        elif n == "buy": buy_menu(use)
+        elif n == "sell": sell_menu(use)
+        elif n == "shortcuts": shortcut_screen(None, use)
+        else: return False
+    elif data.startswith("a:"):
+        a = data[2:]
+        screens = {"dash": (dashboard_text, "menu", None), "pos": (positions_text, "menu", None), "hist": (history_text, "menu", "HTML"), "pnl": (pnl_text, "menu", None),
+                   "scanh": (scan_history_text, "system", "HTML"), "exch": (exchange_text, "system", None), "emerg": (emergency_text, "system", None),
+                   "act": (activity_text, "system", None), "funnel": (funnel_text, "market", None), "err": (errors_text, "system", None), "scancfg": (scancfg_text, "setting", None)}
+        if a in screens:
+            fn, back, mode = screens[a]; show(fn(), _BACK(back), mode, use)
+        elif a == "ask": handle_command("/chat")
+        elif a == "cancel": cancel_orders_screen(use)
+        elif a == "coin": coin_picker(use)
+        else: return False
+    elif data.startswith("cg:"):
+        g = data[3:]
+        if g in CFG_GROUPS: cfg_screen(g, use)
+    elif data.startswith("cf:"):
+        _, k, op, g = (data.split(":") + ["", "", ""])[:4]
+        if k in CFG:
+            if op in ("+", "-", "t"): cfg_change(k, op)
+            if g in CFG_GROUPS: cfg_screen(g, use)
+    elif data.startswith("sc:"):
+        p = data.split(":")
+        if len(p) == 2 and p[1] in ("1", "2"): shortcut_screen(p[1], use)
+        elif len(p) == 3 and p[1] in ("1", "2") and p[2] in SHORTCUT_CATALOG:
+            cur = get_shortcuts(); cur[int(p[1]) - 1] = p[2]; kv_set("shortcuts", json.dumps(cur)); ensure_keyboard(True); shortcut_screen(None, use)
+    elif data.startswith("pr:"):
+        if data[3:] in PROFILES: set_profile(data[3:])
+        cfg_screen("freq", use)
+    elif data.startswith("sl:"): sell_confirm(data[3:].upper(), use)
+    elif data.startswith("sy:"):
+        show(f"💸 Selling {data[3:].upper()}…", _BACK("tool"), None, use); sell_do(data[3:].upper())
+    elif data.startswith("bz:"): buy_amount(data[3:].upper(), use)
+    elif data.startswith("by:"):
+        try: _, base, amt = data.split(":"); base = base.upper(); amt = float(amt)
+        except Exception: return True
+        show(f"🛒 Buying {base} for ${amt:g}…", _BACK("tool"), None, use)
+        try: execute_manual_buy(f"{base}/USDT", amt)
+        except Exception as e: send_alert(f"❌ MANUAL BUY NOT EXECUTED: {base}/USDT\n{str(e)[:220]}", layer="alert")
+    elif data == "cx:go":
+        n = cancel_orphans(); show(f"🧹 Cancelled {n} stray order(s).", _BACK("tool"), None, use)
+    else: return False
+    return True
+
 
 def handle_command(txt):
     global BOT_PAUSED
@@ -2558,6 +3006,11 @@ def handle_command(txt):
     elif cmd in ("/portfolio", "/holdings", "/status"): show_portfolio()
     elif cmd == "/markets": show_markets(0)
     elif cmd == "/system": system_panel()
+    elif cmd == "/menu": show(menu_text(), menu_kb())
+    elif cmd == "/positions": show(positions_text(), nav_kb())
+    elif cmd == "/pnl": show(pnl_text(), nav_kb())
+    elif cmd == "/history": show(history_text(), nav_kb(), "HTML")
+    elif cmd == "/sell": sell_menu()
     elif cmd == "/momentum": show(momentum_text(), momentum_kb())
     elif cmd == "/chat":
         if STATE.get("chat_mode"): STATE["chat_mode"] = False; send_alert("🚪 Left chat room.")
@@ -2594,9 +3047,7 @@ def handle_command(txt):
         else: send_alert("Nothing to confirm.")
     elif cmd == "/buy":
         parts = arg.upper().split()
-        if not parts:
-            send_alert("🛒 MANUAL BUY\nSend /buy COIN [USDT_AMOUNT]\nExample: /buy SOL 10\nManual buying remains available during automated pause/daily-loss locks; balance, duplicate, position-limit and exchange checks still apply.")
-            return
+        if not parts: buy_menu(); return
         sym = f"{parts[0]}/USDT"
         try:
             amount = float(parts[1]) if len(parts) > 1 else None
@@ -2622,7 +3073,7 @@ def handle_command(txt):
                 send_alert("Not in chat room. Type a coin name (e.g. SOL) or press 💬 Chat.")
     else: send_alert("Unknown command.")
 
-DISPLAY_CB = ("mk:", "mkr:", "pf:", "sys:panel", "sys:status", "analyze:", "moms", "pg:")
+DISPLAY_CB = ("mk:", "mkr:", "pf:", "sys:panel", "sys:status", "analyze:", "moms", "pg:", "m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:")
 
 def _claim_display(mid):
     # only a tap on the real output-layer message may edit it; stale older ones are deleted
@@ -2640,6 +3091,7 @@ def _slow_cb(data):
 
 def handle_callback(data, mid=None):
     use = _claim_display(mid) if data.startswith(DISPLAY_CB) else None
+    if data.startswith(("m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:")) and menu_callback(data, use): return
     if data.startswith(DISPLAY_CB) and _slow_cb(data): _loading(use)
     if data in ("pf:r", "sys:status"): _TICKS["t"] = 0
     if data.startswith("mk:") or data.startswith("mkr:"):
@@ -2772,7 +3224,7 @@ def _scan_cycle_bg():
 
 # ---------------- MAIN ENGINE ----------------
 def run_bot():
-    init_db(); exchange.load_markets()
+    init_db(); apply_settings(); exchange.load_markets()
     daily_row()  # capture the UTC-day baseline before adoption or automated trading
     if not DB_PERSISTENT:
         send_alert("⚠️ DATABASE STORAGE WARNING: configure a Render persistent disk and set RENDER_DISK_PATH=/var/data (or DB_PATH=/var/data/sniper.db); otherwise deploy/restart can erase positions, PnL and safety state.", layer="alert")
