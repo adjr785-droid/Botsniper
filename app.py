@@ -196,8 +196,12 @@ def nav_kb(): return inline([[("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0
 def alert_kb(): return inline([[("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0"), ("⚙️ System", "sys:panel")], [("🗑 Clear", "al:clear")]])
 
 def _repost_display():
-    """An alert is re-sent so it notifies you, which would drop it BELOW the output. Re-send the output right after it:
-    alerts stay in the upper layer, the output of buttons and commands stays in the lower layer (next to the keyboard)."""
+    """Rebuild lower Telegram layers after a fresh alert: Alerts first, then Menu, then command/dashboard output."""
+    old_kb = kv_get("kb_mid")
+    kb_mid = raw_send("⌨️ Menu", KEYBOARD)
+    if kb_mid:
+        kv_set("kb_mid", kb_mid)
+        if old_kb and str(old_kb).isdigit(): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old_kb)}, quiet=True)
     last = STATE.get("disp_last"); old = kv_get("disp_mid")
     if not last or not old: return
     body = {"chat_id": TG_CHAT_ID, "text": last["text"][:4000]}
@@ -231,6 +235,15 @@ def send_alert(msg, kb=None, mode=None, layer=None):
     if layer == "chat": track_chat(raw_send(msg, kb, mode))
     elif layer == "out": show(msg, None if (kb and "keyboard" in kb) else (kb or nav_kb()), mode)
     else: alert_layer(msg, kb)
+
+def reset_display_layers():
+    """Recreate the three persistent Telegram layers in the correct top-to-bottom order after a process restart."""
+    for key in ("disp_mid", "alert_mid", "kb_mid"):
+        mid = kv_get(key)
+        if str(mid or "").isdigit():
+            tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, quiet=True)
+        kv_set(key, "")
+    STATE["disp_last"] = None
 
 def ensure_keyboard(force=False):
     if kv_get("kb_mid") and not force: return
@@ -362,7 +375,7 @@ def conn():
 def init_db():
     c = conn()
     c.execute('''CREATE TABLE IF NOT EXISTS positions (symbol TEXT PRIMARY KEY, entry_price REAL, quantity REAL, stop_loss REAL, peak_price REAL, opened_at INTEGER, tp1_done INTEGER DEFAULT 0)''')
-    for col, typ in [("tp1_done", "INTEGER DEFAULT 0"), ("tp1_price", "REAL"), ("trail_pct", "REAL"), ("kind", "TEXT DEFAULT 'pullback'")]:
+    for col, typ in [("tp1_done", "INTEGER DEFAULT 0"), ("tp1_price", "REAL"), ("trail_pct", "REAL"), ("kind", "TEXT DEFAULT 'pullback'"), ("entry_fee_usdt", "REAL DEFAULT 0")]:
         try: c.execute(f"ALTER TABLE positions ADD COLUMN {col} {typ}")
         except Exception: pass
     c.execute('''CREATE TABLE IF NOT EXISTS daily (day TEXT PRIMARY KEY, start_equity REAL, pnl REAL)''')
@@ -382,10 +395,10 @@ def log_trade(sym, entry, px, qty, pnl, reason):
 def get_positions():
     c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM positions")]; c.close(); return rows
 
-def add_position(sym, entry, qty, sl, tp1_price=None, trail_pct=None, kind="pullback"):
+def add_position(sym, entry, qty, sl, tp1_price=None, trail_pct=None, kind="pullback", entry_fee_usdt=0.0):
     c = conn()
-    c.execute("INSERT OR REPLACE INTO positions (symbol,entry_price,quantity,stop_loss,peak_price,opened_at,tp1_done,tp1_price,trail_pct,kind) VALUES (?,?,?,?,?,?,0,?,?,?)",
-              (sym, entry, qty, sl, entry, int(time.time()), tp1_price, trail_pct, kind))
+    c.execute("INSERT OR REPLACE INTO positions (symbol,entry_price,quantity,stop_loss,peak_price,opened_at,tp1_done,tp1_price,trail_pct,kind,entry_fee_usdt) VALUES (?,?,?,?,?,?,0,?,?,?,?)",
+              (sym, entry, qty, sl, entry, int(time.time()), tp1_price, trail_pct, kind, entry_fee_usdt))
     c.commit(); c.close()
 
 def update_position(sym, **kw):
@@ -421,10 +434,74 @@ def daily_row():
     r = dict(r); c.close(); return r
 def record_pnl(pnl):
     daily_row(); c = conn(); c.execute("UPDATE daily SET pnl=pnl+? WHERE day=?", (pnl, today())); c.commit(); c.close()
+def _fee_rate(sym):
+    try:
+        rate = exchange.market(sym).get('taker')
+        return float(rate) if rate is not None and float(rate) >= 0 else 0.001
+    except Exception: return 0.001
+
+def _estimated_fee(sym, notional):
+    return max(0.0, float(notional or 0) * _fee_rate(sym))
+
+def unrealised_net_pnl():
+    """Today's mark-to-market change, with entry fees only for positions opened today."""
+    total = 0.0; day_start = int(time.time() // 86400 * 86400)
+    for p in get_positions():
+        ticker = exchange.fetch_ticker(p['symbol']); price = ticker.get('last')
+        if not price or float(price) <= 0: raise ValueError(f"Live price unavailable for {p['symbol']}")
+        price = float(price); qty = float(p['quantity'] or 0)
+        opened = int(p.get('opened_at') or 0)
+        if opened >= day_start:
+            baseline = float(p['entry_price']); entry_fee = float(p.get('entry_fee_usdt') or 0)
+        else:
+            mark_key = f"daily_mark:{today()}:{p['symbol']}"
+            mark = kv_get(mark_key)
+            if mark is None:
+                kv_set(mark_key, price); mark = price
+            baseline = float(mark); entry_fee = 0.0
+        gross = (price - baseline) * qty
+        exit_fee = _estimated_fee(p['symbol'], price * qty)
+        total += gross - entry_fee - exit_fee
+    return total
+
+def daily_realised_net(p, exit_price, filled, entry_fee_alloc, exit_fee):
+    """Convert lifetime trade PnL to today's PnL for the daily loss guard."""
+    day_start = int(time.time() // 86400 * 86400)
+    if int(p.get('opened_at') or 0) >= day_start:
+        return (float(exit_price) - float(p['entry_price'])) * float(filled) - float(entry_fee_alloc) - float(exit_fee)
+    key = f"daily_mark:{today()}:{p['symbol']}"
+    mark = kv_get(key)
+    if mark is None:
+        mark = float(exit_price); kv_set(key, mark)
+    return (float(exit_price) - float(mark)) * float(filled) - float(exit_fee)
+
+def daily_loss_allowed():
+    d = daily_row(); start = float(d.get('start_equity') or 0)
+    if start <= 0:
+        if not STATE.get('daily_equity_alert'):
+            STATE['daily_equity_alert'] = True
+            send_alert("⚠️ Daily loss protection: starting equity is unavailable; new buys are blocked.", layer="alert")
+        return False
+    lock_key = "daily_loss_lock:" + today()
+    if kv_get(lock_key): return False
+    try: combined = float(d['pnl']) + unrealised_net_pnl()
+    except Exception as e:
+        log(f"daily drawdown valuation failed: {e}")
+        if not STATE.get('daily_valuation_alert'):
+            STATE['daily_valuation_alert'] = True
+            send_alert("⚠️ Daily loss protection cannot value open positions; new buys are blocked until valuation recovers.", layer="alert")
+        return False
+    limit = start * DAILY_LOSS_LIMIT_PCT / 100
+    if combined <= -limit:
+        kv_set(lock_key, "1")
+        if STATE.get('daily_loss_alert_day') != today():
+            STATE['daily_loss_alert_day'] = today()
+            send_alert(f"🛑 DAILY LOSS LIMIT reached: realised + unrealised net PnL ${combined:+.2f} (limit −${limit:.2f}). New buys locked until tomorrow; open positions remain managed.", layer="alert")
+        return False
+    return True
+
 def trading_allowed():
-    if BOT_PAUSED: return False
-    d = daily_row()
-    return not (d['start_equity'] > 0 and d['pnl'] <= -d['start_equity'] * DAILY_LOSS_LIMIT_PCT / 100)
+    return False if BOT_PAUSED else daily_loss_allowed()
 
 # ---------------- INDICATORS ----------------
 def rsi_wilder(closes, n=14):
@@ -608,12 +685,12 @@ def _decide(kind, sym, brief):
         log(f"AI ERR: {e}"); return "SKIP", "AI unavailable"
 
 def ask_ai(symbol, change, volume, rsi, t=None):
-    if not GROQ_KEY: return "BUY", "No AI key (rules only)"
+    if not GROQ_KEY: return "SKIP", "Groq buy approval key unavailable; automatic buying is blocked"
     brief = coin_brief(symbol, t, f"Pullback setup: the bot's gates passed (24H {MIN_24H}-{MAX_24H}%, RSI {RSI_MIN:.0f}-{RSI_MAX:.0f}, price>MA5>MA10, extension<={MAX_EXTENSION_PCT}%). Independently verify the RSI; above 65 means SKIP.")
     return _decide("pullback (buy the dip inside an uptrend)", symbol, brief)
 
 def ask_ai_momentum(symbol, change, volume, rsi_1h, rsi_4h, score, risk, rs=None):
-    if not GROQ_KEY: return "BUY", "No AI key (rules only)"
+    if not GROQ_KEY: return "SKIP", "Groq buy approval key unavailable; automatic buying is blocked"
     brief = coin_brief(symbol, None, f"Momentum setup: score {score}/100, fake-pump risk {risk}/100" + (f", outperforming BTC by {rs:+.1f}% over {MOMENTUM_RS_LOOKBACK_H}h" if rs is not None else "")
                        + ". Passed trend, volume and RSI filters (1h<=63, 4h<=65). Decide if the momentum is real and likely to continue, or a late-stage pump.")
     return _decide("momentum breakout (ride a strong trend)", symbol, brief)
@@ -647,28 +724,76 @@ def place_stop(sym, qty, price):
         log(f"stop err {sym}: {e}"); return None
 
 def fill_info(o, sym, fallback_qty=0.0):
+    """Resolve actual average fill price and filled quantity; never substitute a live ticker for execution data."""
     px, filled = o.get('average') or o.get('price'), o.get('filled')
-    if not px or not filled:
+    if (not px or not filled) and o.get('id'):
         try:
             time.sleep(1); o2 = exchange.fetch_order(o['id'], sym)
-            px = o2.get('average') or o2.get('price') or px; filled = o2.get('filled') or filled; o = o2
-        except Exception: pass
-    if not px: px = exchange.fetch_ticker(sym)['last']
-    if not filled: filled = fallback_qty
+            if o2:
+                px = o2.get('average') or o2.get('price') or px
+                filled = o2.get('filled') or filled
+                o.update(o2)
+        except Exception as e: log(f"fill lookup {sym}: {e}")
+    if (not px or not filled) and o.get('id'):
+        try:
+            trades = exchange.fetch_my_trades(sym, since=int(time.time() * 1000) - 300000, limit=100) or []
+            matched = [t for t in trades if str(t.get('order') or (t.get('info') or {}).get('orderId') or '') == str(o['id'])]
+            amount = sum(float(t.get('amount') or 0) for t in matched)
+            cost = sum(float(t.get('cost') or (float(t.get('amount') or 0) * float(t.get('price') or 0))) for t in matched)
+            if amount > 0 and cost > 0:
+                filled = amount; px = cost / amount
+                trade_fees = [t.get('fee') for t in matched if t.get('fee')]
+                if trade_fees: o['fees'] = trade_fees
+                o['filled'], o['average'] = filled, px
+        except Exception as e: log(f"trade fill lookup {sym}: {e}")
+    if not px or not filled or float(px) <= 0 or float(filled) <= 0:
+        raise RuntimeError(f"Actual fill price/quantity unavailable for {sym}; order not safely accounted")
     fee = 0.0; coin = sym.split('/')[0]
     for f in ([o.get('fee')] if o.get('fee') else []) + list(o.get('fees') or []):
         if f and f.get('currency') == coin: fee += float(f.get('cost') or 0)
     return float(px), float(filled), fee
 
-def market_sell(sym, qty):
+def order_fee_usdt(order, sym, price, filled):
+    """Return actual reported order fees in USDT, or a conservative taker-fee estimate if absent."""
+    try:
+        if order.get('id'):
+            fresh = exchange.fetch_order(order['id'], sym)
+            if fresh:
+                prior_fees = list(order.get('fees') or [])
+                prior_fee = order.get('fee')
+                order = {**order, **fresh}
+                if not order.get('fees') and prior_fees: order['fees'] = prior_fees
+                if not order.get('fee') and prior_fee: order['fee'] = prior_fee
+    except Exception: pass
+    fees = ([order.get('fee')] if order.get('fee') else []) + list(order.get('fees') or [])
+    total = 0.0; found = False; base, quote = sym.split('/')[:2]
+    for fee in fees:
+        if not fee or fee.get('cost') is None: continue
+        cost = float(fee.get('cost') or 0); currency = str(fee.get('currency') or '').upper()
+        if cost <= 0: continue
+        if currency == 'USDT': value = cost
+        elif currency == quote: value = cost
+        elif currency == base: value = cost * float(price)
+        else:
+            fsym = f"{currency}/USDT"
+            try: value = cost * float(exchange.fetch_ticker(fsym)['last']) if fsym in exchange.markets else 0.0
+            except Exception: value = 0.0
+        if value > 0: total += value; found = True
+    if found: return total
+    estimate = _estimated_fee(sym, float(price) * float(filled))
+    log(f"fee not returned by exchange for {sym}; using estimated taker fee ${estimate:.6f}")
+    return estimate
+
+def market_sell(sym, qty, with_fee=False):
     cancel_orders(sym); time.sleep(0.7)
     coin = sym.split('/')[0]
     free = float(exchange.fetch_balance()['free'].get(coin, 0) or 0)
     q = float(exchange.amount_to_precision(sym, min(qty, free)))
-    if q <= 0: return None, 0.0
+    if q <= 0: return (None, 0.0, 0.0) if with_fee else (None, 0.0)
     o = exchange.create_market_sell_order(sym, q)
     px, filled, _ = fill_info(o, sym, q)
-    return px, filled
+    fee = order_fee_usdt(o, sym, px, filled) if with_fee else 0.0
+    return (px, filled, fee) if with_fee else (px, filled)
 
 def position_size():
     eq = equity()
@@ -700,26 +825,68 @@ def open_trade(sym, chg, rsi, reason):
     o = exchange.create_market_buy_order(sym, spend)
     px, filled, fee = fill_info(o, sym, spend / exchange.fetch_ticker(sym)['last'])
     qty = max(0.0, filled - fee)
+    entry_fee_usdt = order_fee_usdt(o, sym, px, filled)
     sl = px * (1 - STOP_LOSS_PCT / 100)
-    add_position(sym, px, qty, sl, kind="pullback")
-    sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym)
+    add_position(sym, px, qty, sl, kind="pullback", entry_fee_usdt=entry_fee_usdt)
+    sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym, qty, sl)
     send_alert(f"🟢 PULLBACK BUY: {sym}\nSpent ${spend:.2f} @ {px:.6g}\n24H {chg:+.1f}% | RSI {rsi:.0f}\nStop {sl:.6g} ({'✅' if sid else '⚠️'}) | Target +{TP1_PCT}%\n🧠 {reason}", layer="alert")
     return True
 
 # ---------------- VERIFIED EXCHANGE STOP ----------------
-def stop_open(sym):
-    try: return any(o.get('side') == 'sell' for o in exchange.fetch_open_orders(sym, params={'trigger': True}))
+def _stop_price(o):
+    info = o.get('info') or {}
+    for v in (o.get('triggerPrice'), o.get('stopPrice'), info.get('triggerPrice'), info.get('trigger_price'), info.get('planPrice'), info.get('triggerPx')):
+        try:
+            if v is not None and float(v) > 0: return float(v)
+        except (TypeError, ValueError): pass
+    return None
+
+def _stop_amount(o):
+    info = o.get('info') or {}
+    for v in (o.get('amount'), info.get('size'), info.get('quantity'), info.get('qty'), info.get('baseVolume')):
+        try:
+            if v is not None and float(v) > 0: return float(v)
+        except (TypeError, ValueError): pass
+    return None
+
+def _stop_matches(o, sym, qty, price):
+    if str(o.get('side') or '').lower() != 'sell': return False
+    status = str(o.get('status') or 'open').lower()
+    if status not in ('open', 'new', 'pending', ''): return False
+    actual_qty, actual_price = _stop_amount(o), _stop_price(o)
+    if actual_qty is None or actual_price is None: return False
+    try:
+        expected_qty = float(exchange.amount_to_precision(sym, qty))
+        expected_price = float(exchange.price_to_precision(sym, price))
+        qty_tol = max(1e-12, abs(expected_qty) * 1e-8)
+        price_tol = max(1e-12, abs(expected_price) * 1e-8)
+        return abs(actual_qty - expected_qty) <= qty_tol and abs(actual_price - expected_price) <= price_tol
+    except Exception: return False
+
+def stop_open(sym, qty, price):
+    """True only when exactly one open sell trigger matches BOTH the intended amount and trigger price."""
+    try:
+        orders = [o for o in exchange.fetch_open_orders(sym, params={'trigger': True}) if str(o.get('side') or '').lower() == 'sell']
+        matches = [o for o in orders if _stop_matches(o, sym, qty, price)]
+        return len(orders) == 1 and len(matches) == 1
     except Exception as e: note_error("stop check", e); return None
 
 def ensure_stop(p):
-    sym = p['symbol']
-    if p['quantity'] * p['stop_loss'] < 1.05: return None
-    st = stop_open(sym)
+    sym, qty, price = p['symbol'], float(p['quantity']), float(p['stop_loss'])
+    if qty * price < 1.05: return None
+    st = stop_open(sym, qty, price)
     if st is None or st: return st
+    # Remove stale, wrong-sized, wrong-price or duplicate trigger sells before replacing them.
+    try:
+        for o in exchange.fetch_open_orders(sym, params={'trigger': True}):
+            if str(o.get('side') or '').lower() == 'sell':
+                try: exchange.cancel_order(o['id'], sym, {'trigger': True})
+                except Exception as e: log(f"cancel stale stop err {sym}: {e}")
+    except Exception as e: log(f"read stale stops err {sym}: {e}")
     for _ in range(3):
-        place_stop(sym, p['quantity'], p['stop_loss']); time.sleep(1)
-        if stop_open(sym): send_alert(f"🛡 Stop re-placed: {sym} @ {p['stop_loss']:.6g}"); return True
-    send_alert(f"⚠️ NO EXCHANGE STOP on {sym}!"); return False
+        place_stop(sym, qty, price); time.sleep(1)
+        if stop_open(sym, qty, price): send_alert(f"🛡 Stop re-placed and verified: {sym} @ {price:.6g} | qty {qty:.8g}", layer="alert"); return True
+    send_alert(f"⚠️ NO EXACT EXCHANGE STOP on {sym}! Expected {qty:.8g} @ {price:.8g}; bot-side monitoring remains active.", layer="alert"); return False
 
 def verify_stops():
     if time.time() - STATE["last_stop_check"] < 60: return
@@ -729,13 +896,45 @@ def verify_stops():
 # ---------------- MANAGE OPEN POSITIONS ----------------
 def exit_position(p, price, why, qty=None):
     sym = p['symbol']; q = qty if qty else p['quantity']
-    px, filled = market_sell(sym, q)
-    if px is None: send_alert(f"⚠️ SELL NOT CONFIRMED for {sym}"); return
-    pnl = (px - p['entry_price']) * filled; record_pnl(pnl); log_trade(sym, p['entry_price'], px, filled, pnl, why)
+    px, filled, exit_fee = market_sell(sym, q, with_fee=True)
+    if px is None or filled <= 0:
+        send_alert(f"⚠️ SELL NOT CONFIRMED for {sym}; position remains tracked.", layer="alert"); return
+    old_qty = float(p['quantity'] or 0)
+    entry_fee_total = float(p.get('entry_fee_usdt') or 0)
+    entry_fee_alloc = entry_fee_total * min(1.0, filled / old_qty) if old_qty > 0 else 0.0
+    pnl = (px - p['entry_price']) * filled - entry_fee_alloc - exit_fee
+    record_pnl(daily_realised_net(p, px, filled, entry_fee_alloc, exit_fee)); log_trade(sym, p['entry_price'], px, filled, pnl, why)
     if pnl < 0 and why.startswith("STOP"): kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
-    if qty and qty < p['quantity'] - 1e-12: update_position(sym, quantity=p['quantity'] - filled)
+    remaining = max(0.0, old_qty - filled)
+    if remaining > max(1e-12, old_qty * 1e-8):
+        update_position(sym, quantity=remaining, entry_fee_usdt=max(0.0, entry_fee_total - entry_fee_alloc))
     else: remove_position(sym, why)
-    send_alert(f"{'🟢' if pnl >= 0 else '🔴'} *EXIT:* {why} {sym}\nSold @ {px:.6g} | PnL ${pnl:.2f}", layer="alert")
+    send_alert(f"{'🟢' if pnl >= 0 else '🔴'} *EXIT:* {why} {sym}\nSold @ {px:.6g} | Net PnL ${pnl:.2f} (entry fee ${entry_fee_alloc:.4f}, exit fee ${exit_fee:.4f})", layer="alert")
+
+def closed_stop_fill(p):
+    """Retrieve actual Bitget trigger-sell fill and fees; use a disclosed stop-price estimate only if history is unavailable."""
+    sym = p['symbol']; candidates = []
+    for method in ("fetch_closed_orders", "fetch_orders"):
+        fn = getattr(exchange, method, None)
+        if not fn: continue
+        try:
+            rows = fn(sym, since=int(p.get('opened_at') or 0) * 1000, limit=50, params={'trigger': True}) or []
+            candidates.extend(rows)
+            if rows: break
+        except Exception as e: log(f"closed stop history {sym}: {e}")
+    for o in reversed(candidates):
+        if str(o.get('side') or '').lower() != 'sell' or str(o.get('status') or '').lower() not in ('closed', 'filled'):
+            continue
+        trigger_px = _stop_price(o)
+        if trigger_px is None or abs(trigger_px - float(p['stop_loss'])) > max(1e-12, float(p['stop_loss']) * 1e-8): continue
+        qty = float(o.get('filled') or o.get('amount') or 0)
+        px = float(o.get('average') or o.get('price') or 0)
+        if qty <= 0 or px <= 0: continue
+        fee = order_fee_usdt(o, sym, px, qty)
+        return px, min(qty, float(p['quantity'])), fee, True
+    px = float(p['stop_loss']); qty = float(p['quantity'])
+    fee = _estimated_fee(sym, px * qty)
+    return px, qty, fee, False
 
 def manage_positions():
     pos = get_positions()
@@ -752,8 +951,15 @@ def manage_positions():
             sell_frac = MOMENTUM_TP1_SELL_FRACTION if is_mom else TP1_SELL_FRACTION
 
             if totals is not None and float(totals.get(coin, 0) or 0) * price < 1.0:
-                pnl = (p['stop_loss'] - p['entry_price']) * p['quantity']; record_pnl(pnl); log_trade(sym, p['entry_price'], p['stop_loss'], p['quantity'], pnl, "exchange stop"); kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600) if pnl < 0 else None; remove_position(sym, "exchange stop")
-                send_alert(f"🔴 *EXCHANGE STOP* {sym} PnL ${pnl:.2f}", layer="alert"); continue
+                fill_px, fill_qty, exit_fee, exact = closed_stop_fill(p)
+                entry_fee = float(p.get('entry_fee_usdt') or 0)
+                entry_fee_alloc = entry_fee
+                pnl = (fill_px - p['entry_price']) * fill_qty - entry_fee_alloc - exit_fee
+                record_pnl(daily_realised_net(p, fill_px, fill_qty, entry_fee_alloc, exit_fee)); log_trade(sym, p['entry_price'], fill_px, fill_qty, pnl, "exchange stop")
+                if pnl < 0: kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
+                remove_position(sym, "exchange stop")
+                tag = "actual exchange fill" if exact else "ESTIMATE: Bitget fill history unavailable; slippage may differ"
+                send_alert(f"🔴 *EXCHANGE STOP* {sym}\nExit {fill_px:.8g} | Net PnL ${pnl:+.2f} (entry fee ${entry_fee_alloc:.4f}, exit fee ${exit_fee:.4f})\n{tag}", layer="alert"); continue
 
             peak = max(p['peak_price'] or p['entry_price'], price)
             if peak != p['peak_price']: update_position(sym, peak_price=peak)
@@ -791,8 +997,10 @@ def gate_check(sym, t):
         elif not (MIN_24H < pct < MAX_24H): fails.append(f"24H Change {pct:+.1f}% outside {MIN_24H}-{MAX_24H}%")
         if not vol or vol < MIN_VOLUME_USDT: fails.append("volume too low")
         bid, ask = t.get('bid'), t.get('ask')
-        if bid and ask:
-            sp = (ask - bid) / ask * 100
+        if bid is None or ask is None or float(bid or 0) <= 0 or float(ask or 0) <= 0 or float(ask) < float(bid):
+            fails.append("bid/ask unavailable or invalid")
+        else:
+            sp = (float(ask) - float(bid)) / float(ask) * 100
             if sp > GATE_MAX_SPREAD_PCT: fails.append(f"spread {sp:.2f}% too wide")
         if cooldown_left(sym) > 0: fails.append("cooling down")
         if not fails:
@@ -1065,8 +1273,9 @@ def scan_and_buy_momentum():
             px, filled, fee = fill_info(o, sym, spend / price)
             qty = max(0.0, filled - fee)
             if qty <= 0: return False
-            add_position(sym, px, qty, sl, tp1_price=tp1, trail_pct=MOMENTUM_TRAIL_PCT, kind="momentum")
-            sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym)
+            entry_fee_usdt = order_fee_usdt(o, sym, px, filled)
+            add_position(sym, px, qty, sl, tp1_price=tp1, trail_pct=MOMENTUM_TRAIL_PCT, kind="momentum", entry_fee_usdt=entry_fee_usdt)
+            sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym, qty, sl)
             kv_set(key, count + 1)
             kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
             btc_note = "⚠️ BTC DOWN (reduced size)" if btc_down else "✅ BTC ok"
@@ -1404,7 +1613,7 @@ def audit_system():
             except Exception: issues.append(f"no price for {sym}"); continue
             held = float(totals.get(coin, 0) or 0)
             if held * price < 1.0: issues.append(f"{coin}: tracked but not in account")
-            if p['quantity'] * p['stop_loss'] >= 1.05 and stop_open(sym) is False:
+            if p['quantity'] * p['stop_loss'] >= 1.05 and stop_open(sym, p['quantity'], p['stop_loss']) is False:
                 issues.append(f"{coin}: no verified exchange stop")
     except Exception as e: issues.append(f"account: {str(e)[:80]}")
     now = time.time(); pp = ping_problem()
@@ -1422,11 +1631,6 @@ def stop_orders(sym):
     try: return [o for o in exchange.fetch_open_orders(sym, params={'trigger': True}) if o.get('side') == 'sell']
     except Exception as e: note_error("stop list", e); return None
 
-def _stop_price(o):
-    try:
-        v = o.get('triggerPrice') or o.get('stopPrice') or (o.get('info') or {}).get('triggerPrice')
-        return float(v) if v else None
-    except Exception: return None
 
 def merge_duplicate_positions(fixed):
     """The same coin tracked twice (symbol variants): merge into one row with the summed quantity and the weighted entry."""
@@ -1438,7 +1642,8 @@ def merge_duplicate_positions(fixed):
         keep = canon[0] if canon else max(ps, key=lambda x: x['quantity'] * x['entry_price'])
         q = sum(x['quantity'] for x in ps); entry = sum(x['quantity'] * x['entry_price'] for x in ps) / q if q > 0 else keep['entry_price']
         update_position(keep['symbol'], quantity=q, entry_price=entry, peak_price=max((x['peak_price'] or 0) for x in ps),
-                        opened_at=min((x['opened_at'] or int(time.time())) for x in ps))
+                        opened_at=min((x['opened_at'] or int(time.time())) for x in ps),
+                        entry_fee_usdt=sum(float(x.get('entry_fee_usdt') or 0) for x in ps))
         for x in ps:
             if x['symbol'] != keep['symbol']: cancel_orders(x['symbol']); remove_position(x['symbol'], "merged duplicate")
         fixed.append(f"{coin}: {len(ps)} duplicate rows merged into one ({q:.6g})")
@@ -1455,7 +1660,9 @@ def reconcile_balances(fixed, problems):
         if held * price < 1.0:
             cancel_orders(sym); remove_position(sym, "reconcile: not in account"); fixed.append(f"{coin}: not in the account, removed from tracking")
         elif abs(held - p['quantity']) > p['quantity'] * QTY_DRIFT_PCT / 100:
-            update_position(sym, quantity=held); fixed.append(f"{coin}: quantity {p['quantity']:.6g} -> {held:.6g} to match the account")
+            old_qty = float(p['quantity'] or 0); fee = float(p.get('entry_fee_usdt') or 0)
+            fee_left = fee * min(1.0, held / old_qty) if old_qty > 0 else 0.0
+            update_position(sym, quantity=held, entry_fee_usdt=fee_left); fixed.append(f"{coin}: quantity {p['quantity']:.6g} -> {held:.6g} to match the account")
     tracked = {p['symbol'].split('/')[0].split(':')[0].upper() for p in get_positions()}
     try: loose = [(c, a * px) for sym, c, a, px in held_coins(bal) if c.upper() not in tracked]
     except Exception as e: problems.append(f"untracked check failed: {str(e)[:60]}"); return
@@ -1472,8 +1679,13 @@ def repair_stops(fixed, problems):
         orders = stop_orders(sym)
         if orders is None: problems.append(f"{coin}: stops unreadable"); continue
         def right(o):
-            amt, px = o.get('amount'), _stop_price(o)
-            return (amt is None or abs(float(amt) - q) <= q * 0.02) and (px is None or abs(px / p['stop_loss'] - 1) <= 0.005)
+            amt, px = _stop_amount(o), _stop_price(o)
+            if amt is None or px is None: return False
+            try:
+                expected_q = float(exchange.amount_to_precision(sym, q))
+                expected_px = float(exchange.price_to_precision(sym, p['stop_loss']))
+                return abs(amt - expected_q) <= max(1e-12, expected_q * 1e-8) and abs(px - expected_px) <= max(1e-12, expected_px * 1e-8)
+            except Exception: return False
         good = [o for o in orders if right(o)]
         if len(orders) == 1 and len(good) == 1: continue
         keep = good[0] if good else None; cancelled = 0
@@ -1488,7 +1700,7 @@ def repair_stops(fixed, problems):
         for _ in range(3):
             time.sleep(1); place_stop(sym, q, p['stop_loss']); time.sleep(1)
             now = stop_orders(sym) or []
-            if any(o['id'] not in old_ids for o in now): ok = True; break      # a genuinely NEW stop exists on the exchange
+            if stop_open(sym, q, p['stop_loss']): ok = True; break      # exact amount and trigger price are confirmed
         if ok: fixed.append(f"{coin}: " + ("wrong stop replaced" if orders else "missing stop placed") + f" @ {p['stop_loss']:.6g} (verified)")
         else: problems.append(f"{coin}: could not place a verified exchange stop")
 
@@ -1542,7 +1754,7 @@ def runtime_facts():
              f"DB {DB_PATH} ({'persistent disk' if DB_PATH.startswith('/var/data') or e.get('RENDER_DISK_PATH') else 'EPHEMERAL: resets each deploy/restart'})"]
     lp = STATE.get("last_ping")
     parts.append(f"UptimeRobot/web pings: {STATE.get('pings', 0)} since start, last " + (f"{int(time.time() - lp)}s ago ({STATE.get('ping_src', '?')})" if lp else "NEVER"))
-    parts.append("keys present: " + ", ".join(f"{n}={'yes' if v else 'NO'}" for n, v in (("Bitget", API_KEY and API_SECRET and API_PASSPHRASE), ("Telegram", TG_TOKEN and TG_CHAT_ID), ("Groq", GROQ_KEY), ("Gemini", GEMINI_KEY))))
+    parts.append("keys present: " + ", ".join(f"{n}={'yes' if v else 'NO'}" for n, v in (("Bitget", API_KEY and API_SECRET and API_PASSPHRASE), ("Telegram", TG_TOKEN and TG_CHAT_ID), ("Groq buy approval", GROQ_KEY), ("Gemini", GEMINI_KEY))))
     parts.append(f"switches SELL_LEFTOVERS={int(SELL_LEFTOVERS)} ADOPT_UNTRACKED={int(ADOPT_UNTRACKED)} STARTUP_CLEAN={int(STARTUP_CLEAN)} workers={SCAN_WORKERS}@{SCAN_RPS:g}rps")
     return "; ".join(parts)
 
@@ -2036,6 +2248,7 @@ def handle_command(txt):
             else: send_alert("Unknown pending action.")
         else: send_alert("Nothing to confirm.")
     elif cmd == "/buy":
+        if not daily_loss_allowed(): send_alert("🛑 Buy blocked by daily loss protection (realised + unrealised PnL).", layer="out"); return
         parts = arg.upper().split()
         if len(parts) < 1: send_alert("Usage: /buy COIN"); return
         sym = f"{parts[0]}/USDT"
@@ -2193,7 +2406,8 @@ def run_bot():
     if STARTUP_CLEAN and not kv_get("disp_mid") and not kv_get("alert_mid"):
         try: sweep_chat()
         except Exception as e: log(f"startup sweep err {e}")
-    ensure_keyboard(); send_alert("🚀 Bot started."); last_scan = 0
+    reset_display_layers()
+    send_alert("🚀 Bot started.", layer="alert"); ensure_keyboard(); last_scan = 0
     last_audit = time.time() - AUDIT_SECONDS + min(60, AUDIT_SECONDS); last_doc = time.time() - DOCTOR_SECONDS + min(120, DOCTOR_SECONDS)   # first self-audit one minute after start
     while True:
         STATE["hb_engine"] = time.time()
@@ -2244,4 +2458,4 @@ if __name__ == "__main__":
     log("=== STARTING APP ===")
     prepare_telegram_polling()
     threading.Thread(target=supervisor, daemon=True).start()
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
