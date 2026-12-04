@@ -41,8 +41,10 @@ KEYBOARD = {"keyboard": [["💼 Portfolio", "🔎 Markets"], ["💬 Chat", "⚙�
 GATE_MAX_SPREAD_PCT = 0.3
 GATE_MAX_15M_PCT = 4.0
 REBUY_COOLDOWN_HOURS = 6
-AUDIT_SECONDS = 300
 HANG_RESTART = os.getenv("HANG_RESTART", "1") == "1"
+SCAN_WORKERS = min(16, max(1, int(os.getenv("SCAN_WORKERS", "8"))))      # parallel scan workers (8 default, 16 max)
+SCAN_RPS = max(2.0, float(os.getenv("SCAN_RPS", "14")))                 # all workers together stay under this many Bitget requests/second
+PULLBACK_MAX_CANDIDATES = int(os.getenv("PULLBACK_MAX_CANDIDATES", "400"))
 STABLES = {'USDT', 'USDC', 'DAI', 'FDUSD', 'TUSD', 'USDD', 'USDE'}
 
 # ---------------- STRATEGY SWITCHES ----------------
@@ -56,7 +58,7 @@ MOMENTUM_AI_POOL        = 8
 MOMENTUM_MIN_VOLUME     = 20_000_000
 MOMENTUM_MIN_SCORE      = 60
 MOMENTUM_MAX_FAKE_RISK  = 40
-MOMENTUM_MAX_CANDIDATES = 40
+MOMENTUM_MAX_CANDIDATES = 200
 MOMENTUM_MAX_RSI_1H     = 63.0
 MOMENTUM_MAX_RSI_4H     = 65.0
 MOMENTUM_MAX_24H        = 25.0
@@ -89,15 +91,43 @@ def _mk_ex():
 _ENGINE_EX = _mk_ex()   # trading loop + scans (has its own rate-limit queue)
 _UI_EX = _mk_ex()       # Telegram taps/commands/chat (own queue -> instant)
 
+_SCAN_EX = _mk_ex(); _SCAN_EX.enableRateLimit = False   # scan workers: shared global limiter below instead
+_SC = {"lock": threading.Lock(), "next": 0.0, "iv": 1.0 / SCAN_RPS}
+def _scan_wait():
+    with _SC["lock"]:
+        now = time.time(); t = max(now, _SC["next"]); _SC["next"] = t + _SC["iv"]
+        _SC["iv"] = max(1.0 / SCAN_RPS, _SC["iv"] * 0.98)       # slowly return to full speed after a back-off
+    if t > now: time.sleep(t - now)
+def _scan_backoff():
+    with _SC["lock"]: _SC["iv"] = min(1.0, _SC["iv"] * 2)
+
+class _Gated:
+    def __init__(self, ex): self.ex = ex
+    def __getattr__(self, name):
+        a = getattr(self.ex, name)
+        if not callable(a): return a
+        def call(*x, **k):
+            _scan_wait()
+            try: return a(*x, **k)
+            except Exception as e:
+                if any(w in str(e).lower() for w in ("429", "rate limit", "too many")): _scan_backoff()
+                raise
+        return call
+_SCAN_GATED = _Gated(_SCAN_EX)
+
+def _sync_markets(ex):
+    if not ex.markets:
+        try:
+            if _ENGINE_EX.markets: ex.set_markets(list(_ENGINE_EX.markets.values()))
+            else: ex.load_markets()
+        except Exception as e: log(f"markets sync err {e}")
+
 class _ExRouter:
     def __getattr__(self, name):
-        if getattr(_L, "ctx", None) not in ("out", "chat"): return getattr(_ENGINE_EX, name)
-        if not _UI_EX.markets:
-            try:
-                if _ENGINE_EX.markets: _UI_EX.set_markets(list(_ENGINE_EX.markets.values()))
-                else: _UI_EX.load_markets()
-            except Exception as e: log(f"ui markets sync err {e}")
-        return getattr(_UI_EX, name)
+        ctx = getattr(_L, "ctx", None)
+        if ctx == "scan": _sync_markets(_SCAN_EX); return getattr(_SCAN_GATED, name)
+        if ctx not in ("out", "chat"): return getattr(_ENGINE_EX, name)
+        _sync_markets(_UI_EX); return getattr(_UI_EX, name)
 exchange = _ExRouter()
 app = Flask(__name__)
 BOT_PAUSED = False
@@ -108,7 +138,11 @@ STATE = {"gates": [], "audit_open": {}, "hb_engine": time.time(), "hb_tg": time.
          "momentum": [], "momentum_last_scan": 0}
 LOCK = threading.RLock()
 
-def log(*a): print(*a, flush=True)
+def log(*a):
+    line = " ".join(str(x) for x in a); print(line, flush=True)
+    try:
+        lg = STATE.setdefault("logs", []); lg.append((time.time(), line[:200])); del lg[:-80]
+    except Exception: pass
 _L = threading.local()
 ALERT_KEEP = 6
 PAGE_CHARS = 3300
@@ -125,6 +159,20 @@ class CtxPool(ThreadPoolExecutor):
             try: return fn(*aa, **kk)
             finally: _L.ctx = None
         return super().submit(run, *a, **k)
+
+class ScanPool(ThreadPoolExecutor):
+    # worker threads run in 'scan' context: own exchange instance + the global request limiter
+    def submit(self, fn, *a, **k):
+        def run(*aa, **kk):
+            _L.ctx = "scan"
+            try: return fn(*aa, **kk)
+            finally: _L.ctx = None
+        return super().submit(run, *a, **k)
+
+def scan_map(fn, items):
+    items = list(items)
+    if not items: return []
+    with ScanPool(max_workers=min(SCAN_WORKERS, len(items))) as ex: return list(ex.map(fn, items))
 
 def _safe_int(x):
     try: return int(x)
@@ -439,15 +487,17 @@ def ask_ai(symbol, change, volume, rsi):
               "Otherwise, evaluate if a small long trade is reasonable or a pump-and-dump. "
               "Reply EXACTLY as:\nDECISION: BUY or SKIP\nREASON: one short sentence")
     try:
+        _t0 = time.time()
         r = requests.post("https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
             json={"model": "llama-3.3-70b-versatile", "messages": [{"role": "user", "content": prompt}], "temperature": 0.2}, timeout=20)
-        text = r.json()['choices'][0]['message']['content']
+        if not r.ok: raise RuntimeError(f"HTTP {r.status_code}")
+        text = r.json()['choices'][0]['message']['content']; ai_note("🧠 Groq · Llama", True, (time.time() - _t0) * 1000)
         m = re.search(r'DECISION:\s*\**\s*(BUY|SKIP)', text.upper())
         reason = text.split("REASON:")[-1].strip() if "REASON:" in text.upper() else "No reason"
         return (m.group(1) if m else "SKIP"), reason
     except Exception as e:
-        log(f"AI ERR: {e}"); return "SKIP", "AI unavailable"
+        log(f"AI ERR: {e}"); ai_note("🧠 Groq · Llama", False, err=e); return "SKIP", "AI unavailable"
 
 def ask_ai_momentum(symbol, change, volume, rsi_1h, rsi_4h, score, risk):
     if not GROQ_KEY: return "BUY", "No AI key (rules only)"
@@ -458,15 +508,17 @@ def ask_ai_momentum(symbol, change, volume, rsi_1h, rsi_4h, score, risk):
               "Assess if momentum is real and likely to continue, or a late-stage pump. "
               "Reply EXACTLY as:\nDECISION: BUY or SKIP\nREASON: one short sentence")
     try:
+        _t0 = time.time()
         r = requests.post("https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
             json={"model": "llama-3.3-70b-versatile", "messages": [{"role": "user", "content": prompt}], "temperature": 0.2}, timeout=15)
-        text = r.json()['choices'][0]['message']['content']
+        if not r.ok: raise RuntimeError(f"HTTP {r.status_code}")
+        text = r.json()['choices'][0]['message']['content']; ai_note("🧠 Groq · Llama", True, (time.time() - _t0) * 1000)
         m = re.search(r'DECISION:\s*\**\s*(BUY|SKIP)', text.upper())
         reason = text.split("REASON:")[-1].strip() if "REASON:" in text.upper() else "No reason"
         return (m.group(1) if m else "SKIP"), reason
     except Exception as e:
-        log(f"AI momentum ERR: {e}"); return "SKIP", "AI unavailable"
+        log(f"AI momentum ERR: {e}"); ai_note("🧠 Groq · Llama", False, err=e); return "SKIP", "AI unavailable"
 
 # ---------------- ORDERS ----------------
 def cancel_orders(sym):
@@ -542,7 +594,7 @@ def open_trade(sym, chg, rsi, reason):
     sl = px * (1 - STOP_LOSS_PCT / 100)
     add_position(sym, px, qty, sl, kind="pullback")
     sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym)
-    send_alert(f"🟢 *PULLBACK BUY:* {sym}\nSpent ${spend:.2f} @ {px:.6g}\n24H {chg:+.1f}% | RSI {rsi:.0f}\nStop {sl:.6g} ({'✅' if sid else '⚠️'}) | Target +{TP1_PCT}%\n🧠 {reason}", layer="alert")
+    send_alert(f"🟢 PULLBACK BUY: {sym}\nSpent ${spend:.2f} @ {px:.6g}\n24H {chg:+.1f}% | RSI {rsi:.0f}\nStop {sl:.6g} ({'✅' if sid else '⚠️'}) | Target +{TP1_PCT}%\n🧠 {reason}", layer="alert")
     return True
 
 # ---------------- VERIFIED EXCHANGE STOP ----------------
@@ -649,9 +701,14 @@ def gate_check(sym, t):
     return (not fails), fails, rsi
 
 # ---------------- PULLBACK SCAN ----------------
+def _scan_note(kind, status):
+    STATE.setdefault("scan", {})[kind] = {"t": time.time(), "status": status}
+
 def scan_and_buy():
-    if not STRATEGY_PULLBACK: return False
-    if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: return False
+    if not STRATEGY_PULLBACK: _scan_note("pb", "OFF"); return False
+    npos = len(get_positions())
+    if not trading_allowed(): _scan_note("pb", "skipped - paused / daily loss limit"); return False
+    if npos >= MAX_OPEN_POSITIONS: _scan_note("pb", f"skipped - max positions {npos}/{MAX_OPEN_POSITIONS}"); return False
     btc_clear = btc_ok()   # BTC down only blocks BUYING: the scan below keeps running so Gates and the scanner monitor stay fresh
     tickers = exchange.fetch_tickers(); cands = []
     held = {p['symbol'] for p in get_positions()}
@@ -661,9 +718,13 @@ def scan_and_buy():
         if re.search(r'\d+[LS]$', base): continue
         if (t.get('percentage') or 0) > 0 and (t.get('quoteVolume') or 0) > MIN_VOLUME_USDT and t.get('last'): cands.append((sym, t))
     cands.sort(key=lambda x: x[1].get('quoteVolume') or 0, reverse=True)
-    STATE["gates"] = []
-    for sym, t in cands[:12]:
-        ok, fails, rsi = gate_check(sym, t); STATE["gates"].append((sym, ok, fails))
+    universe = sum(1 for k in tickers if k.endswith('/USDT') and ':' not in k)
+    cands = cands[:PULLBACK_MAX_CANDIDATES]; t0 = time.time()
+    res = scan_map(lambda c: (c[0], c[1], *gate_check(c[0], c[1])), cands)      # all workers in parallel, volume order kept
+    STATE["gates"] = [(sym, ok, fails) for sym, t, ok, fails, rsi in res]
+    STATE["gate_rows"] = [(sym, t.get('percentage'), rsi, ok, fails) for sym, t, ok, fails, rsi in res]
+    STATE.setdefault("scanstat", {})["pb"] = {"universe": universe, "n": len(cands), "secs": time.time() - t0, "workers": min(SCAN_WORKERS, max(1, len(cands)))}
+    for sym, t, ok, fails, rsi in res:
         if not ok: continue
         chg, vol = t['percentage'], t['quoteVolume']
         STATE["best"] = (sym, chg, rsi, time.time())
@@ -671,8 +732,10 @@ def scan_and_buy():
         decision, reason = ask_ai(sym, chg, vol, rsi)
         if decision == "BUY":
             try:
-                if open_trade(sym, chg, rsi, reason): return True
+                if open_trade(sym, chg, rsi, reason): _scan_note("pb", f"bought {sym}"); return True
             except Exception as e: log(f"Buy error {sym}: {e}"); note_error("buy", e)
+    g = STATE["gates"]; npass = sum(1 for x in g if x[1])
+    _scan_note("pb", f"scanned {len(g)} of {STATE['scanstat']['pb']['universe']} coins in {STATE['scanstat']['pb']['secs']:.1f}s ({STATE['scanstat']['pb']['workers']} workers) · {npass} passed gates · " + ("buy BLOCKED by BTC filter" if not btc_clear and npass else "no buy"))
     return False
 
 # ---------------- MOMENTUM SCREENER ----------------
@@ -752,7 +815,9 @@ def momentum_screener():
         cheap.append((sym, t))
     cheap.sort(key=lambda x: x[1].get('quoteVolume') or 0, reverse=True)
     out = []; mon = []
-    for sym, t in cheap[:MOMENTUM_MAX_CANDIDATES]:
+    universe = sum(1 for k in tickers if k.endswith('/USDT') and ':' not in k); t0 = time.time()
+    def _work(item):
+        sym, t = item
         try:
             o1h = exchange.fetch_ohlcv(sym, '1h', limit=60)
             o4h = exchange.fetch_ohlcv(sym, '4h', limit=30)
@@ -763,31 +828,33 @@ def momentum_screener():
                  "ma5": sum(cl[-5:]) / 5 if len(cl) >= 5 else None, "ma10": sum(cl[-10:]) / 10 if len(cl) >= 10 else None,
                  "ma20": sum(cl[-20:]) / 20 if len(cl) >= 20 else None}
             mon.append(m)
-            if ms < 30: m["why"] = f"score {ms}<30"; continue
-            if rsi_1h is None or rsi_1h > MOMENTUM_MAX_RSI_1H: m["why"] = "no RSI" if rsi_1h is None else f"RSI 1h {rsi_1h:.0f} high"; continue
+            if ms < 30: m["why"] = f"score {ms}<30"; return
+            if rsi_1h is None or rsi_1h > MOMENTUM_MAX_RSI_1H: m["why"] = "no RSI" if rsi_1h is None else f"RSI 1h {rsi_1h:.0f} high"; return
             rsi_4h = rsi_wilder([c[4] for c in o4h]) if o4h and len(o4h) >= 20 else None
             m["rsi_4h"] = rsi_4h
-            if rsi_4h is None or rsi_4h > MOMENTUM_MAX_RSI_4H: m["why"] = "no 4h RSI" if rsi_4h is None else f"RSI 4h {rsi_4h:.0f} high"; continue
+            if rsi_4h is None or rsi_4h > MOMENTUM_MAX_RSI_4H: m["why"] = "no 4h RSI" if rsi_4h is None else f"RSI 4h {rsi_4h:.0f} high"; return
             fr, hard, flags = fake_risk_score(sym, t, o1h)
             m["risk"] = fr
-            if hard: m["why"] = "risk: " + ", ".join(flags)[:30]; continue
+            if hard: m["why"] = "risk: " + ", ".join(flags)[:30]; return
             # Relative strength — coin must outperform BTC over lookback
             if MOMENTUM_USE_RELATIVE_STRENGTH:
-                if btc_1h is None or len(btc_1h) < MOMENTUM_RS_LOOKBACK_H + 1: m["why"] = "no BTC data for RS"; continue
-                if len(o1h) < MOMENTUM_RS_LOOKBACK_H + 1: m["why"] = "short history"; continue
+                if btc_1h is None or len(btc_1h) < MOMENTUM_RS_LOOKBACK_H + 1: m["why"] = "no BTC data for RS"; return
+                if len(o1h) < MOMENTUM_RS_LOOKBACK_H + 1: m["why"] = "short history"; return
                 btc_change = (btc_1h[-1][4] / btc_1h[-MOMENTUM_RS_LOOKBACK_H - 1][4] - 1) * 100
                 coin_change = (o1h[-1][4] / o1h[-MOMENTUM_RS_LOOKBACK_H - 1][4] - 1) * 100
                 rs = coin_change - btc_change; m["rs"] = rs
-                if rs < MOMENTUM_RS_MIN_PCT: m["why"] = f"RS {rs:+.1f}% vs BTC"; continue
+                if rs < MOMENTUM_RS_MIN_PCT: m["why"] = f"RS {rs:+.1f}% vs BTC"; return
             else:
                 rs = None
             atr = _atr(o1h, 14)
-            if not atr: m["why"] = "no ATR"; continue
+            if not atr: m["why"] = "no ATR"; return
             out.append({"sym": sym, "score": ms, "risk": fr, "pct": t.get('percentage') or 0,
                         "flags": flags, "rsi": rsi_1h, "rsi_4h": rsi_4h,
                         "price": t.get('last') or 0, "vol": t.get('quoteVolume') or 0,
                         "atr": atr, "rs": rs, "ai_approved": None, "ai_reason": ""})
         except Exception as e: log(f"momentum score {sym}: {e}")
+    scan_map(_work, cheap[:MOMENTUM_MAX_CANDIDATES])                       # every candidate scored in parallel
+    STATE.setdefault("scanstat", {})["mo"] = {"universe": universe, "n": len(cheap[:MOMENTUM_MAX_CANDIDATES]), "secs": time.time() - t0, "workers": min(SCAN_WORKERS, max(1, len(cheap)))}
     out.sort(key=lambda x: x["score"], reverse=True)
     to_check = out[:min(MOMENTUM_AI_POOL, len(out))]
 
@@ -835,22 +902,24 @@ def momentum_scan():
     if not STRATEGY_MOMENTUM: return
     if time.time() - STATE.get("momentum_last_scan", 0) < MOMENTUM_SCAN_SECONDS: return
     STATE["momentum_last_scan"] = time.time()
-    if not trading_allowed(): return
-    try: STATE["momentum"] = momentum_screener()
-    except Exception as e: log(f"momentum_scan err: {e}")
+    if not trading_allowed(): _scan_note("mo", "screen skipped - paused / daily loss limit"); return
+    try:
+        STATE["momentum"] = momentum_screener()
+        _scan_note("mo", f"screened {(STATE.get('monitor') or {}).get('scored', 0)} of {STATE['scanstat']['mo']['universe']} coins in {STATE['scanstat']['mo']['secs']:.1f}s ({STATE['scanstat']['mo']['workers']} workers) · {sum(1 for r in STATE['momentum'] if _is_buy_advice(r))} buy-advice")
+    except Exception as e: log(f"momentum_scan err: {e}"); _scan_note("mo", f"screen error: {str(e)[:60]}")
 
 def scan_and_buy_momentum():
     if not STRATEGY_MOMENTUM or not MOMENTUM_AUTO_BUY: return False
-    if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: return False
-    if MOMENTUM_USE_BTC_FILTER and not btc_ok(): return False
+    if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: _scan_note("mo_buy", "no buy - paused / max positions"); return False
+    if MOMENTUM_USE_BTC_FILTER and not btc_ok(): _scan_note("mo_buy", "no buy - BTC filter blocking"); return False
     # ensure BTC state known (for reduced size logic) even if pullback is off
     if STATE.get("btc_blocked") is None: btc_ok()
     key = f"momo_count:{today()}"
     try: count = int(kv_get(key, 0) or 0)
     except Exception: count = 0
-    if count >= MOMENTUM_MAX_PER_DAY: return False
+    if count >= MOMENTUM_MAX_PER_DAY: _scan_note("mo_buy", f"daily limit used {count}/{MOMENTUM_MAX_PER_DAY}"); return False
     candidates = [r for r in (STATE.get("momentum") or []) if _is_buy_advice(r)]
-    if not candidates: return False
+    if not candidates: _scan_note("mo_buy", "no buy-advice coins"); return False
     held = {p['symbol'] for p in get_positions()}
     btc_down = bool(STATE.get("btc_blocked"))
     for r in candidates:
@@ -894,7 +963,7 @@ def scan_and_buy_momentum():
             btc_note = "⚠️ BTC DOWN (reduced size)" if btc_down else "✅ BTC ok"
             rs_note = f"RS +{r['rs']:.1f}% vs BTC" if r.get("rs") is not None else "RS off"
             send_alert(
-                f"🚀 *MOMENTUM BUY:* {sym}\n"
+                f"🚀 MOMENTUM BUY: {sym}\n"
                 f"Spent ${spend:.2f} @ {px:.6g} | {btc_note}\n"
                 f"Score {r['score']}/100 | Risk {r['risk']}/100 | {rs_note}\n"
                 f"RSI {r['rsi']:.0f} (1h) | {r['rsi_4h']:.0f} (4h)\n"
@@ -902,9 +971,11 @@ def scan_and_buy_momentum():
                 f"Trail {MOMENTUM_TRAIL_PCT}% after TP1 | {'✅ verified' if sid else '⚠️ pending'}\n"
                 f"🧠 {r.get('ai_reason','')[:120]}",
                 layer="alert")
+            _scan_note("mo_buy", f"bought {sym}")
             return True
         except Exception as e:
             log(f"momentum buy err {sym}: {e}"); note_error("momentum_buy", e)
+    _scan_note("mo_buy", f"{len(candidates)} advice coin(s) rejected by live re-check")
     return False
 
 # ---------------- EXISTING COINS ----------------
@@ -1039,10 +1110,10 @@ def markets_page(n, force=False):
         if n == 2: return hdr + "\n<pre>" + html.escape(gates_text()) + "</pre>"
         if n == 3:
             bt = STATE.get("btc"); b = STATE.get("best")
-            lines = [hdr, "<b>₿ BTC</b>"]
+            lines = [hdr, "<b>₿ BTC FILTER</b>"]
             lines.append(f"RSI {bt[0]:.0f} | 1h {bt[1]:+.1f}% | {'BLOCKING' if STATE['btc_blocked'] else 'ok'}" if bt else "No BTC data yet.")
             if b and time.time() - b[3] < 900: lines.append(f"Best pullback: {b[0]} (24H {b[1]:+.1f}%, RSI {b[2]:.0f})")
-            return "\n".join(lines)
+            return "\n".join(lines) + "\n" + scan_monitor_text() + "\n" + monitor_text()
         if n == 4:
             if force or STATE.get("momentum") is None:
                 try: STATE["momentum"] = momentum_screener()
@@ -1059,28 +1130,51 @@ def markets_page(n, force=False):
             if not buys:
                 return (f"{hdr}\n<b>🚀 BUY-ADVICE</b> {status}\n{btc_banner}\n"
                         f"<pre>No coins pass momentum + RSI 1h≤{int(MOMENTUM_MAX_RSI_1H)} & 4h≤{int(MOMENTUM_MAX_RSI_4H)}"
-                        + (f" + RS ≥ {MOMENTUM_RS_MIN_PCT}%" if MOMENTUM_USE_RELATIVE_STRENGTH else "") + " + AI.</pre>\n" + monitor_text())
+                        + (f" + RS ≥ {MOMENTUM_RS_MIN_PCT}%" if MOMENTUM_USE_RELATIVE_STRENGTH else "") + " + AI.</pre>")
             th = f"{'#':<2} {'Coin':<7} {'Price':>10} {'24H%':>7} {'1h':>3} {'4h':>3} {'RS':>5} {'M':>3} {'R':>3}"
             body = "\n".join(
                 f"{i:<2} {r['sym'].split('/')[0][:7]:<7} {_px(r.get('price') or 0):>10} {r['pct']:>+6.1f}% {int(r['rsi'] or 0):>3} {int(r['rsi_4h'] or 0):>3} "
                 f"{(('+' + format(r['rs'], '.1f') + '%') if r.get('rs') is not None else '—'):>5} {r['score']:>3} {r['risk']:>3}"
                 for i, r in enumerate(buys, 1))
-            return f"{hdr}\n<b>🚀 BUY-ADVICE</b> — {status}\n{btc_banner}\n<pre>{th}\n{body}</pre>\n" + monitor_text()
+            return f"{hdr}\n<b>🚀 BUY-ADVICE</b> — {status}\n{btc_banner}\n<pre>{th}\n{body}</pre>"
     except Exception as e: return f"❌ Markets error: {html.escape(str(e)[:120])}"
+
+def _ago(t):
+    if not t: return "never"
+    d = int(time.time() - t)
+    return f"{d}s ago" if d < 90 else f"{d//60}m ago" if d < 5400 else f"{d//3600}h ago"
+
+def scan_monitor_text():
+    sc = STATE.get("scan") or {}; au = STATE.get("audit") or {}; ss = STATE.get("scanstat") or {}; hb = time.time() - STATE["hb_engine"]
+    def res(key, ok_start):
+        x = sc.get(key)
+        if not x: return "never", "—"
+        st = x["status"]
+        if key == "pb" and st.startswith("scanned") and ss.get("pb"):
+            st = f"{ss['pb']['n']}/{ss['pb']['universe']} · {sum(1 for g in STATE['gates'] if g[1])} pass"
+        elif key == "mo" and st.startswith("screened"):
+            m = STATE.get("monitor") or {}; st = f"{m.get('scored', 0)} · {sum(1 for r in (STATE.get('momentum') or []) if _is_buy_advice(r))} advice"
+        return _ago(x["t"]), st[:20]
+    rows = [("Engine", f"{int(hb)}s ago", "🟢 alive" if hb < 120 else "🔴 SILENT"),
+            ("Telegram", f"{int(time.time() - STATE['hb_tg'])}s ago", "🟢 ok" if time.time() - STATE["hb_tg"] < 120 else "🔴 SILENT"),
+            ("Pullback", *res("pb", "scanned")), ("Momentum", *res("mo", "screened")), ("Mo. buy", *res("mo_buy", "")),
+            ("Audit", _ago(au.get("t")), f"{len(au.get('fixed', []))} fixed · {len(au.get('open', []))} open" if au else "not run"),
+            ("Breaker", "—", "🛑 TRIPPED" if STATE["breaker"] else f"ok · err {len(STATE['errors'])}/{BREAKER_ERRORS}"),
+            ("Workers", "—", f"{SCAN_WORKERS} · {SCAN_RPS:g} req/s")]
+    t = f"{'Item':<9} {'Last':>7}  Result\n" + "\n".join(f"{a:<9} {b:>7}  {c}" for a, b, c in rows)
+    return "📡 <b>SCAN MONITOR</b>\n<pre>" + html.escape(t) + "</pre>"
 
 def monitor_text():
     m = STATE.get("monitor")
-    if not m or not m.get("rows"): return "🛰 <b>SCANNER MONITOR</b>\n<pre>No scan finished yet. Tap Refresh.</pre>"
-    f = lambda v: _px(v) if v else "—"
+    if not m: return "🛰 <b>COIN MONITOR</b>\n<pre>No momentum scan finished yet. Tap Refresh.</pre>"
+    ago = int((time.time() - m["t"]) / 60)
+    if not m.get("rows"):
+        return f"🛰 <b>COIN MONITOR</b> · {ago} min ago\n<pre>Scan done: no coin passed the pre-filter (24H +3..{MOMENTUM_MAX_24H:.0f}%, vol ≥ ${MOMENTUM_MIN_VOLUME/1e6:.0f}M).</pre>"
     n = lambda v: f"{v:.0f}" if v is not None else "—"
-    head = f"🛰 <b>SCANNER MONITOR</b> · {time.strftime('%H:%M', time.gmtime(m['t']))} UTC ({int((time.time() - m['t']) / 60)} min ago) · scanned {m['scored']} of {m['n']}"
-    lines = []
-    for i, r in enumerate(m["rows"][:5], 1):
-        st = "✅ BUY-ADVICE" if _is_buy_advice(r) else (r.get("why") or "wait")
-        lines.append(f"{i} {r['sym'].split('/')[0][:7]:<7} {f(r['price']):>10}  RSI {n(r['rsi'])}/{n(r['rsi_4h'])}  M{r['score']}")
-        lines.append(f"  MA5 {f(r['ma5'])} | MA10 {f(r['ma10'])} | {r['pct']:+.1f}%")
-        lines.append(f"  {st}")
-    return head + "\n<pre>" + html.escape("\n".join(lines)) + "</pre>"
+    head = f"{'#':<2} {'Coin':<6} {'Price':>8} {'RSI':>5} {'M':>3}  Result"
+    body = "\n".join(f"{i:<2} {r['sym'].split('/')[0][:6]:<6} {_px(r['price']) if r['price'] else '—':>8} {n(r['rsi']) + '/' + n(r['rsi_4h']):>5} {r['score']:>3}  "
+                      + ("✅ BUY" if _is_buy_advice(r) else (r.get("why") or "wait")[:13]) for i, r in enumerate(m["rows"][:6], 1))
+    return f"🛰 <b>COIN MONITOR</b> · {ago}m ago · {m['scored']}/{m['n']} scored\n<pre>{html.escape(head + chr(10) + body)}</pre>"
 
 def mk_kb(n):
     n %= len(MK_PAGES); p, q = (n - 1) % len(MK_PAGES), (n + 1) % len(MK_PAGES)
@@ -1094,14 +1188,28 @@ def mk_kb(n):
     rows.append([("🔄 Refresh", f"mkr:{n}")])
     return inline(rows)
 
+def _short_fail(f):
+    f = f or ""
+    for k, v in (("RSI", None), ("24H", "24H range"), ("volume", "volume"), ("spread", "spread"), ("cooling", "cooldown"), ("stretched", "stretched"),
+                 ("spike", "15m spike"), ("trend", "trend"), ("candle", "no data"), ("15m data", "no data"), ("gate error", "error")):
+        if k in f:
+            if k == "RSI":
+                m = re.search(r"RSI (\d+) outside (\d+)-(\d+)", f)
+                return f"RSI {m.group(1)} {'low' if int(m.group(1)) < int(m.group(2)) else 'high'}" if m else "RSI"
+            return v
+    return f[:12]
+
 def gates_text():
-    g = STATE["gates"]
-    if not g: return "🚦 GATES\nNo scan yet."
-    out = ["🚦 GATES (pullback, last scan)", ""]
-    for sym, ok, fails in g: out.append(f"{'✅' if ok else '⛔'} {sym.split('/')[0]}: " + ("passed" if ok else "; ".join(fails)))
+    rows = STATE.get("gate_rows") or []
+    if not rows: return "🚦 GATES\nNo scan yet."
+    ss = (STATE.get("scanstat") or {}).get("pb"); npass = sum(1 for r in rows if r[3])
+    ranked = sorted(rows, key=lambda r: (not r[3], len(r[4] or []), 0))[:12]          # passes first, then the closest misses
+    head = f"{'#':<2} {'Coin':<6} {'24H%':>7} {'RSI':>4}  Result"
+    body = "\n".join(f"{i:<2} {r[0].split('/')[0][:6]:<6} {(('%+.1f%%' % r[1]) if r[1] is not None else '—'):>7} {(round(r[2]) if r[2] is not None else '—'):>4}  "
+                      + ("✅ PASS" if r[3] else _short_fail((r[4] or [''])[0])) for i, r in enumerate(ranked, 1))
+    line = f"🚦 GATES · {len(rows)}" + (f"/{ss['universe']}" if ss else "") + f" coins · ✅ {npass} pass" + (f" · {ss['secs']:.1f}s" if ss else "")
     bt = STATE.get("btc")
-    if bt: out += ["", f"₿ BTC RSI {bt[0]:.0f} | {'BLOCKING' if STATE['btc_blocked'] else 'ok'}"]
-    return "\n".join(out)
+    return f"{line}\n{head}\n{body}" + (f"\n₿ RSI {bt[0]:.0f} {'BLOCKING' if STATE['btc_blocked'] else 'ok'}" if bt else "")
 
 def show_markets(n=0, mid=None, force=False): show(markets_page(n, force), mk_kb(n), "HTML", mid)
 def show_portfolio(mid=None): show(holdings_text(), inline([[("🔄 Refresh", "pf:r"), ("⚙️ System", "sys:panel")]]), None, mid)
@@ -1167,6 +1275,7 @@ def system_panel(mid=None):
     show(system_text(), inline([
         [("⏸ Pause", "sys:pause"), ("▶️ Resume", "sys:resume")],
         [("📊 Stats", "sys:stats"), ("🩺 Audit", "sys:audit")],
+        [("❤️ Health", "sys:health"), ("🤖 AI Doctor", "sys:doctor")],
         [("💬 Chat", "sys:chat"), ("🧹 Clear chat", "chat:new")],
         [("🛑 Break", "sys:break")],
         [("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0")],
@@ -1244,7 +1353,7 @@ def reconcile_balances(fixed, problems):
         else: problems.append(f"untracked coins not managed: {names}")
 
 def repair_stops(fixed, problems):
-    """Exactly one exchange stop per position, with the right size and price: place missing ones, cancel duplicates, replace wrong ones."""
+    """Exactly one exchange stop per position, right size and price. Spot stops lock the coins, so a wrong/duplicate stop is cancelled first, then a new one is placed and VERIFIED."""
     for p in get_positions():
         sym = p['symbol']; coin = sym.split('/')[0]; q = p['quantity']
         if q * p['stop_loss'] < 1.05: continue
@@ -1260,34 +1369,256 @@ def repair_stops(fixed, problems):
             if o is keep: continue
             try: exchange.cancel_order(o['id'], sym, {'trigger': True}); cancelled += 1
             except Exception as e: log(f"cancel stop err {sym}: {e}")
-        if keep is None:
-            ok = ensure_stop(p)
-            if ok: fixed.append(f"{coin}: " + ("wrong stop replaced" if orders else "missing stop placed") + f" @ {p['stop_loss']:.6g}")
-            elif ok is False: problems.append(f"{coin}: could not place the exchange stop")
-        elif cancelled: fixed.append(f"{coin}: {cancelled} duplicate stop(s) cancelled")
+        if keep is not None:
+            if cancelled: fixed.append(f"{coin}: {cancelled} duplicate stop(s) cancelled")
+            continue
+        old_ids = {o['id'] for o in orders}; ok = False
+        for _ in range(3):
+            time.sleep(1); place_stop(sym, q, p['stop_loss']); time.sleep(1)
+            now = stop_orders(sym) or []
+            if any(o['id'] not in old_ids for o in now): ok = True; break      # a genuinely NEW stop exists on the exchange
+        if ok: fixed.append(f"{coin}: " + ("wrong stop replaced" if orders else "missing stop placed") + f" @ {p['stop_loss']:.6g} (verified)")
+        else: problems.append(f"{coin}: could not place a verified exchange stop")
 
 def audit_and_heal(manual=False):
     """Repair what can be repaired, then report what is left. Runs on a timer inside run_bot and on /audit."""
     fixed, problems = [], []
-    with LOCK:
+    if not LOCK.acquire(timeout=20):
+        if manual: send_alert("🩺 AUDIT: the trading loop is busy scanning (holds the lock). Try again in a minute - the automatic audit still runs.")
+        return
+    try:
         for step in (merge_duplicate_positions, reconcile_balances, repair_stops):
             try:
                 if step is merge_duplicate_positions: step(fixed)
                 else: step(fixed, problems)
             except Exception as e: problems.append(f"{step.__name__} failed: {str(e)[:60]}"); note_error("heal", e)
+    finally: LOCK.release()
     remaining = audit_system()
     for r in problems:
         if r not in remaining: remaining.append(r)
+    prev = STATE.get("audit") or {}
+    STATE["audit"] = {"t": time.time(), "fixed": fixed, "open": remaining, "fixed_total": prev.get("fixed_total", 0) + len(fixed)}
     if not (fixed or remaining) and not manual: return
     msg = "🩺 AUDIT"
     if fixed: msg += "\n🔧 Repaired:\n- " + "\n- ".join(fixed)
     if remaining: msg += "\n⚠️ Still wrong:\n- " + "\n- ".join(remaining)
     if not (fixed or remaining): msg += "\n✅ All checks passed."
-    if not manual and msg == STATE.get("audit_last") and time.time() - STATE.get("audit_last_t", 0) < 21600: return   # same open problem: stay quiet for 6 h
+    # repairs are always reported (a repeating repair is a symptom); only an unchanged list of open problems stays quiet for 6 h
+    if not manual and not fixed and msg == STATE.get("audit_last") and time.time() - STATE.get("audit_last_t", 0) < 21600: return
     STATE["audit_last"], STATE["audit_last_t"] = msg, time.time()
     send_alert(msg)
 
 def run_audit(): audit_and_heal(manual=True)
+
+# ---------------- AI AWARENESS · HEALTH · DOCTOR ----------------
+DOCTOR_SECONDS = int(os.getenv("DOCTOR_SECONDS", "900"))      # AI health probe + doctor round (0 = off)
+SAFE_ACTIONS = {
+    "RUN_AUDIT": "run the self-audit and repair now",
+    "REFRESH_CACHES": "clear price / verdict / market caches",
+    "RELOAD_MARKETS": "reload exchange market data",
+    "RESCAN_NOW": "run the pullback and momentum scans on the next loop",
+    "PROBE_AI": "test all AI connections now",
+}
+ACTION_COOLDOWN = 600
+
+def ai_note(name, ok, ms=0, err=None):
+    d = STATE.setdefault("ai", {}).setdefault(name, {"ok": 0, "fail": 0, "streak": 0, "last_ok": 0, "last_err": "", "last_err_t": 0, "ms": 0})
+    if ok: d["ok"] += 1; d["streak"] = 0; d["last_ok"] = time.time(); d["ms"] = int(ms)
+    else: d["fail"] += 1; d["streak"] += 1; d["last_err"] = str(err)[:70]; d["last_err_t"] = time.time()
+
+def ai_state(name):
+    if not (GEMINI_KEY if "Gemini" in name else GROQ_KEY): return "⚪", "no key set"
+    d = (STATE.get("ai") or {}).get(name)
+    if not d: return "🟡", "not tested yet"
+    if d["streak"] >= 3: return "🔴", f"DOWN x{d['streak']} ({d['last_err']})"
+    if d["streak"] > 0: return "🟡", f"failing x{d['streak']} ({d['last_err']})"
+    return "🟢", f"ok {d['ms']}ms · {d['ok']} ok/{d['fail']} fail"
+
+def ai_probe():
+    """Tiny live test of every AI voice; keeps the health table current."""
+    def one(v):
+        name, fn = v; t0 = time.time()
+        try:
+            out = fn([{"role": "user", "content": "Reply with the single word OK"}])
+            ai_note(name, bool(out), (time.time() - t0) * 1000, None if out else "empty reply")
+        except Exception as e: ai_note(name, False, err=e)
+    voices = chat_voices()
+    if voices:
+        with CtxPool(max_workers=len(voices)) as ex: list(ex.map(one, voices))
+
+def recent_errors(n=5, minutes=30):
+    cut = time.time() - minutes * 60
+    pat = re.compile(r"err|fail|exception|traceback|timeout|409|429", re.I)
+    return [f"{time.strftime('%H:%M', time.gmtime(t))} {l[:110]}" for t, l in (STATE.get("logs") or []) if t >= cut and pat.search(l)][-n:]
+
+def system_snapshot():
+    L = [f"TIME {time.strftime('%Y-%m-%d %H:%M', time.gmtime())} UTC"]
+    try:
+        bal = exchange.fetch_balance(); free = float(bal['free'].get('USDT', 0) or 0)
+        coins = held_coins(bal); cv = sum(a * px for _, _, a, px in coins)
+        L.append(f"ACCOUNT cash ${free:.2f} | coins ${cv:.2f} | total ${free + cv:.2f} | holdings: " + (", ".join(f"{c} ${a*px:.2f}" for _, c, a, px in coins) or "none"))
+    except Exception as e: L.append(f"ACCOUNT unreadable: {str(e)[:70]}")
+    try:
+        d = daily_row()
+        L.append(f"TODAY pnl ${d['pnl']:+.2f} (start equity ${d['start_equity']:.2f}, loss limit {DAILY_LOSS_LIMIT_PCT}%) | trading {'PAUSED' if BOT_PAUSED else 'active'} | breaker {'TRIPPED' if STATE['breaker'] else 'ok'}")
+    except Exception as e: L.append(f"TODAY unreadable: {str(e)[:50]}")
+    pl = []
+    for p in get_positions():
+        try: px = exchange.fetch_ticker(p['symbol'])['last']; pl.append(f"{p['symbol']} [{p.get('kind','?')}] entry {p['entry_price']:.6g} now {px:.6g} ({(px/p['entry_price']-1)*100:+.2f}%) stop {p['stop_loss']:.6g} tp1_done {p.get('tp1_done', 0)}")
+        except Exception: pl.append(p['symbol'])
+    L.append(f"POSITIONS {len(pl)}/{MAX_OPEN_POSITIONS}: " + ("; ".join(pl) or "none"))
+    try:
+        c = conn(); tr = [dict(r) for r in c.execute("SELECT * FROM trades ORDER BY ts DESC LIMIT 3")]; c.close()
+        if tr: L.append("LAST TRADES " + "; ".join(f"{t['symbol']} {t['pnl']:+.2f} ({t['reason']})" for t in tr))
+    except Exception: pass
+    bt = STATE.get("btc")
+    L.append("BTC FILTER " + (f"RSI {bt[0]:.0f}, 1h {bt[1]:+.1f}%, {'BLOCKING buys' if STATE['btc_blocked'] else 'ok'}" if bt else "no data yet"))
+    sc = STATE.get("scan") or {}
+    for k, nm in (("pb", "PULLBACK SCAN"), ("mo", "MOMENTUM SCAN"), ("mo_buy", "MOMENTUM BUY")):
+        x = sc.get(k); L.append(f"{nm} {_ago(x['t'])}: {x['status']}" if x else f"{nm} none yet")
+    g = STATE.get("gates") or []
+    if g:
+        fails = {}
+        for _, ok, fl in g:
+            for f_ in (fl or []): fails[f_.split(" ")[0]] = fails.get(f_.split(" ")[0], 0) + 1
+        L.append(f"GATES {sum(1 for x in g if x[1])}/{len(g)} passed; top blockers: " + ", ".join(f"{k}x{v}" for k, v in sorted(fails.items(), key=lambda kv: -kv[1])[:3]))
+    m = STATE.get("monitor")
+    if m and m.get("rows"): L.append("TOP MOMENTUM " + "; ".join(f"{r['sym'].split('/')[0]} M{r['score']} {('BUY-ADVICE' if _is_buy_advice(r) else r.get('why') or 'wait')}" for r in m["rows"][:3]))
+    au = STATE.get("audit")
+    L.append("AUDIT " + (f"{_ago(au['t'])}: {len(au['fixed'])} repaired, open: {'; '.join(au['open'][:3]) or 'none'}; {au.get('fixed_total', 0)} repairs total" if au else "not run yet"))
+    now = time.time()
+    L.append(f"HEALTH engine beat {int(now - STATE['hb_engine'])}s ago, telegram {int(now - STATE['hb_tg'])}s ago, errors {len(STATE['errors'])}/{BREAKER_ERRORS} in 10min, rate-limit hits {len(STATE['rl'])}/h")
+    re_ = recent_errors()
+    if re_: L.append("RECENT ERRORS " + " | ".join(re_))
+    L.append("AI HEALTH " + "; ".join(f"{n} {ai_state(n)[0]} {ai_state(n)[1]}" for n in ("🧠 Groq · Llama", "✨ Gemini", "⚡ Groq · GPT-OSS")))
+    dc = STATE.get("doctor")
+    if dc: L.append(f"LAST DOCTOR {_ago(dc['t'])}: {dc['status']} - {dc['summary'][:120]}")
+    L.append(f"CONFIG pullback {'ON' if STRATEGY_PULLBACK else 'OFF'}, momentum {'ON' if STRATEGY_MOMENTUM else 'OFF'} (auto-buy {'ON' if MOMENTUM_AUTO_BUY else 'off'}), stop {STOP_LOSS_PCT}%, risk {RISK_PER_TRADE_PCT}%/trade, min trade ${MIN_TRADE_USDT}")
+    try:
+        ring = json.loads(kv_get("alert_ring", "[]") or "[]")[-3:]
+        if ring: L.append("LAST ALERTS " + " | ".join(x.replace("\n", " ")[:90] for x in ring))
+    except Exception: pass
+    return "\n".join(L)
+
+_SNAP = {"t": 0, "s": ""}
+def snapshot_cached(ttl=20):
+    if time.time() - _SNAP["t"] > ttl:
+        _SNAP["s"] = system_snapshot(); _SNAP["t"] = time.time()
+    return _SNAP["s"]
+
+def _as_engine(fn, *a):
+    old = getattr(_L, "ctx", None); _L.ctx = None
+    try: return fn(*a)
+    finally: _L.ctx = old
+
+def do_action(name):
+    """Whitelisted, NON-TRADING repairs only. The AIs can never buy, sell, delete or edit code."""
+    if name not in SAFE_ACTIONS: return f"{name}: not allowed"
+    last = STATE.setdefault("act_t", {})
+    if time.time() - last.get(name, 0) < ACTION_COOLDOWN: return f"{name}: skipped (ran {int((time.time()-last[name])/60)} min ago)"
+    last[name] = time.time()
+    try:
+        if name == "RUN_AUDIT": _as_engine(audit_and_heal, False)
+        elif name == "REFRESH_CACHES": _TICKS["t"] = 0; _VC.clear(); STATE["mk"] = None
+        elif name == "RELOAD_MARKETS":
+            _ENGINE_EX.load_markets(True); _UI_EX.set_markets(list(_ENGINE_EX.markets.values()))
+        elif name == "RESCAN_NOW": STATE["force_scan"] = True
+        elif name == "PROBE_AI": _as_engine(ai_probe)
+        return f"{name}: done"
+    except Exception as e: return f"{name}: failed ({str(e)[:60]})"
+
+def _vote_actions(lists):
+    n = len([l for l in lists if l is not None]); need = 1 if n <= 1 else 2
+    count = {}
+    for l in lists:
+        for a in set(l or []): count[a] = count.get(a, 0) + 1
+    return [a for a, c in count.items() if c >= need and a in SAFE_ACTIONS]
+
+DOCTOR_SYSTEM = ("You are the system doctor of a Bitget spot trading bot (Python, Render, Telegram). You see a live snapshot. "
+    "Judge the health of: the bot loop, scans, account, stops/audit, all three AIs, and the general system. "
+    "Reply ONLY with JSON: {\"status\":\"OK|WARN|CRIT\",\"summary\":\"max 2 sentences\",\"problems\":[\"...\"],\"actions\":[],\"advice\":\"max 2 sentences for the owner\"}. "
+    "actions may only contain these names: " + ", ".join(SAFE_ACTIONS) + " - include one only if it would really fix a problem you see; otherwise []. "
+    "You cannot trade, change code or settings; anything else goes in advice. A BTC filter blocking buys, or no buy-advice coins, is normal, not a fault.")
+
+def _parse_doctor(text):
+    m = re.search(r"\{.*\}", text or "", re.S)
+    try:
+        d = json.loads(m.group(0)); st = str(d.get("status", "WARN")).upper()
+        return {"status": st if st in ("OK", "WARN", "CRIT") else "WARN", "summary": str(d.get("summary", ""))[:300],
+                "problems": [str(x)[:120] for x in (d.get("problems") or [])][:5],
+                "actions": [str(x).upper().strip() for x in (d.get("actions") or [])][:5], "advice": str(d.get("advice", ""))[:300]}
+    except Exception:
+        return {"status": "WARN", "summary": (text or "no reply")[:200], "problems": [], "actions": [], "advice": ""}
+
+def abnormal():
+    now = time.time(); au = STATE.get("audit") or {}
+    return bool(STATE["breaker"] or any(now - x < BREAKER_WINDOW for x in STATE["errors"]) or len(STATE["rl"]) >= 3 or au.get("open")
+                or now - STATE["hb_engine"] > 120 or now - STATE["hb_tg"] > 120 or recent_errors(1, 15)
+                or any(ai_state(n)[0] == "🔴" for n in ("🧠 Groq · Llama", "✨ Gemini", "⚡ Groq · GPT-OSS") if (GEMINI_KEY if "Gemini" in n else GROQ_KEY)))
+
+def ai_doctor(manual=False):
+    voices = chat_voices()
+    if not voices:
+        if manual: send_alert("🤖 DOCTOR: no AI key set.")
+        return
+    if not manual:
+        ok_v = [v for v in voices if ai_state(v[0])[0] != "🔴"] or voices
+        STATE["doc_i"] = (STATE.get("doc_i", -1) + 1) % len(ok_v); voices = [ok_v[STATE["doc_i"]]]
+    snap = system_snapshot()
+    def ask(v):
+        name, fn = v; t0 = time.time()
+        try:
+            r = fn([{"role": "system", "content": DOCTOR_SYSTEM}, {"role": "user", "content": snap}])
+            ai_note(name, bool(r), (time.time() - t0) * 1000, None if r else "empty reply"); return (name, _parse_doctor(r), None)
+        except Exception as e: ai_note(name, False, err=e); return (name, None, str(e)[:80])
+    with CtxPool(max_workers=len(voices)) as ex: res = list(ex.map(ask, voices))
+    good = [(n, d) for n, d, e in res if d]
+    if not good:
+        send_alert("🤖 DOCTOR: no AI answered - " + "; ".join(f"{n}: {e}" for n, d, e in res), layer="alert"); return
+    sev = {"OK": 0, "WARN": 1, "CRIT": 2}; worst = max((d["status"] for _, d in good), key=lambda x: sev[x])
+    acts = _vote_actions([d["actions"] for _, d in good]); done = [do_action(a) for a in acts]
+    summ = good[0][1]["summary"] if len(good) == 1 else "; ".join(f"{n.split(' ')[-1]}: {d['status']}" for n, d in good)
+    STATE["doctor"] = {"t": time.time(), "status": worst, "summary": summ}
+    if not manual and worst == "OK" and not done: return
+    key = worst + "|" + "; ".join((STATE.get("audit") or {}).get("open", []))
+    if not manual and not done and key == STATE.get("doc_key") and time.time() - STATE.get("doc_key_t", 0) < 10800: return   # same unresolved state: no repeat alert for 3h
+    STATE["doc_key"], STATE["doc_key_t"] = key, time.time()
+    out = [f"🤖 AI DOCTOR — {worst}"]
+    for n, d in good:
+        out.append(f"{n} [{d['status']}] {d['summary']}")
+        out += [f"  • {x}" for x in d["problems"][:3]]
+        if d["advice"]: out.append(f"  ➜ {d['advice']}")
+    out += [f"🔧 {x}" for x in done] or ["🔧 no automatic fix needed"]
+    out += [f"⚠️ {n}: {e}" for n, d, e in res if e]
+    send_alert("\n".join(out), layer=None if manual else "alert")
+
+def _doctor_bg():
+    try:
+        ai_probe()
+        if abnormal(): ai_doctor(False)
+        else: STATE["doctor"] = {"t": time.time(), "status": "OK", "summary": "no anomalies (rule check)"}
+    except Exception as e: log(f"doctor err {e}")
+
+def health_text():
+    now = time.time(); L = ["🩺 HEALTH", "━━━━━━━━━━"]
+    L.append(f"Engine {'🟢' if now - STATE['hb_engine'] < 120 else '🔴'} beat {int(now - STATE['hb_engine'])}s ago · Telegram {'🟢' if now - STATE['hb_tg'] < 120 else '🔴'} {int(now - STATE['hb_tg'])}s")
+    try:
+        t0 = time.time(); exchange.fetch_ticker('BTC/USDT'); L.append(f"Bitget API 🟢 {int((time.time()-t0)*1000)}ms")
+    except Exception as e: L.append(f"Bitget API 🔴 {str(e)[:60]}")
+    try: kv_get("x"); L.append("Database 🟢 ok")
+    except Exception as e: L.append(f"Database 🔴 {str(e)[:50]}")
+    L.append(f"Trading {'PAUSED' if BOT_PAUSED else 'active'} · breaker {'🛑 TRIPPED' if STATE['breaker'] else 'ok'} · errors {len(STATE['errors'])}/{BREAKER_ERRORS} · rate-limit {len(STATE['rl'])}/h")
+    L.append("")
+    L.append("AI HEALTH")
+    for n in ("🧠 Groq · Llama", "✨ Gemini", "⚡ Groq · GPT-OSS"):
+        i, t = ai_state(n); L.append(f"{i} {n}: {t}")
+    au = STATE.get("audit"); dc = STATE.get("doctor")
+    L.append("")
+    L.append("Audit: " + (f"{_ago(au['t'])} · {len(au['fixed'])} repaired · {len(au['open'])} open" if au else "not run yet"))
+    L.append("Doctor: " + (f"{_ago(dc['t'])} · {dc['status']} · {dc['summary'][:100]}" if dc else "not run yet"))
+    re_ = recent_errors(4)
+    if re_: L += ["", "Recent errors:"] + [f"  {x}" for x in re_]
+    return "\n".join(L)
 
 # ---------------- CHAT ----------------
 def chat_context():
@@ -1331,27 +1662,35 @@ def chat_voices():
 def chat_room(text):
     voices = chat_voices()
     if not voices: send_alert("No AI key set."); return
-    system = ("You are the user's crypto trading partner. Answer briefly. For buy/sell/hold use: My lean, For, Against. Never promise profit; advisory only. "
-              f"Bot data: {chat_context()}")
+    system = ("You are one of three AIs in the owner's crypto trading control room. You can SEE the whole bot live (snapshot below): account, positions, scans, audit, errors, AI health. "
+              "Answer briefly and use the real numbers. For buy/sell/hold use: My lean, For, Against. Never promise profit; advisory only. You cannot trade or edit code. "
+              "If a safe system fix would help, end with a line 'ACTION: NAME' using only: " + ", ".join(SAFE_ACTIONS) + ". Otherwise add no ACTION line.\n"
+              f"LIVE SNAPSHOT:\n{snapshot_cached()}")
     try: tg_api("sendChatAction", {"chat_id": TG_CHAT_ID, "action": "typing"})
     except Exception: pass
     def ask(name, fn):
+        t0 = time.time()
         try:
             msgs = [{"role": "system", "content": system}] + STATE["chat"][-10:] + [{"role": "user", "content": text}]
-            return (name, fn(msgs) or None, None)
-        except Exception as e: return (name, None, str(e)[:120])
+            r = fn(msgs) or None; ai_note(name, bool(r), (time.time() - t0) * 1000, None if r else "empty reply")
+            return (name, r, None)
+        except Exception as e: ai_note(name, False, err=e); return (name, None, str(e)[:120])
     results = [None] * len(voices)
     with CtxPool(max_workers=len(voices)) as ex:
         futures = [ex.submit(ask, name, fn) for name, fn in voices]
         for i, f in enumerate(futures): results[i] = f.result()
-    new = [{"role": "user", "content": text}]
+    new = [{"role": "user", "content": text}]; votes = []
     for i, (name, ans, err) in enumerate(results):
         if err: note_error("chat", err); send_alert(f"💬 {name}\n⚠️ {err}")
         else:
+            acts = [x.upper() for x in re.findall(r"ACTION:\s*\**\s*([A-Za-z_]+)", ans, re.I)]; votes.append(acts)
+            ans = re.sub(r"ACTION:\s*\**\s*[A-Za-z_]+\**", "", ans, flags=re.I).strip()
             kb = inline([[("🧹 Clear", "chat:new")]]) if i == len(voices) - 1 else None
             send_alert(f"💬 {name}\n{ans[:3500]}", kb)
             new.append({"role": "assistant", "content": f"[{name}] {ans[:1200]}"})
     STATE["chat"] = (STATE["chat"] + new)[-12:]
+    acts = _vote_actions(votes)
+    if acts: send_alert("🔧 AIs agreed on a safe fix:\n" + "\n".join(do_action(a) for a in acts))
 
 # ---------------- COMMANDS ----------------
 BUTTONS = {"💼 portfolio": "/portfolio", "🔎 markets": "/markets", "💬 chat": "/chat", "⚙️ system": "/system"}
@@ -1372,6 +1711,8 @@ def handle_command(txt):
     elif cmd == "/stats": send_alert(stats_text())
     elif cmd == "/gates": send_alert(gates_text())
     elif cmd == "/audit": run_audit()
+    elif cmd == "/health": send_alert(health_text())
+    elif cmd == "/doctor": ai_doctor(manual=True)
     elif cmd == "/balance":
         try: send_alert(f"💰 Free USDT: ${exchange.fetch_balance()['free'].get('USDT', 0):.2f}")
         except Exception as e: send_alert(f"❌ {str(e)[:150]}")
@@ -1447,6 +1788,8 @@ def handle_callback(data, mid=None):
     elif data == "sys:stats": handle_command("/stats")
     elif data == "sys:break": handle_command("/break")
     elif data == "sys:audit": _loading(); handle_command("/audit")
+    elif data == "sys:health": _loading(); handle_command("/health")
+    elif data == "sys:doctor": _loading(); handle_command("/doctor")
     elif data == "sys:gates": handle_command("/gates")
     elif data == "sys:chat": handle_command("/chat")
     elif data.startswith("analyze:"):
@@ -1462,7 +1805,7 @@ def handle_callback(data, mid=None):
         kv_set("alert_ring", "[]")
         if mid: tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": "🔔 ALERTS\nCleared."}, quiet=True)
 
-SLOW_CMDS = ("/portfolio", "/holdings", "/status", "/audit", "/momentum")
+SLOW_CMDS = ("/portfolio", "/holdings", "/status", "/audit", "/momentum", "/health", "/doctor")
 
 def _run_cmd_bg(text, mid=None):
     _L.ctx = "out"
@@ -1542,12 +1885,15 @@ def run_bot():
         try: sweep_chat()
         except Exception as e: log(f"startup sweep err {e}")
     ensure_keyboard(); send_alert("🚀 Bot started."); last_scan = 0
-    last_audit = time.time() - AUDIT_SECONDS + min(60, AUDIT_SECONDS)   # first self-audit one minute after start
+    last_audit = time.time() - AUDIT_SECONDS + min(60, AUDIT_SECONDS); last_doc = time.time() - DOCTOR_SECONDS + min(120, DOCTOR_SECONDS)   # first self-audit one minute after start
     while True:
         STATE["hb_engine"] = time.time()
         try:
             with LOCK:
                 manage_positions(); verify_stops()
+                if STATE.pop("force_scan", False): last_scan = 0; STATE["momentum_last_scan"] = 0
+                if DOCTOR_SECONDS and time.time() - last_doc >= DOCTOR_SECONDS:
+                    last_doc = time.time(); threading.Thread(target=_doctor_bg, daemon=True).start()   # AI health + doctor, off the trading thread
                 if AUDIT_SECONDS and time.time() - last_audit >= AUDIT_SECONDS:
                     last_audit = time.time(); audit_and_heal()   # self-audit and repair on a timer
                 if time.time() - last_scan >= SCAN_SECONDS:
