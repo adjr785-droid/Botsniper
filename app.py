@@ -479,6 +479,31 @@ def btc_ok():
         if STATE.get("btc_blocked") is not True: send_alert("⚠️ BTC data unavailable; pullback buying blocked.")
         STATE["btc_blocked"] = True; STATE["btc"] = None; return False
 
+BUY_AI_NAME = "📈 Buy advice · GPT-OSS"
+BUY_AI_MODELS = [m.strip() for m in os.getenv("BUY_AI_MODELS", "openai/gpt-oss-120b,openai/gpt-oss-20b").split(",") if m.strip()]   # Groq replaced llama-3.3-70b-versatile (shut down 16 Aug 2026) with these
+
+def _api_error(r):
+    """HTTP status plus the provider's own error message, e.g. 'HTTP 404: The model ... does not exist'."""
+    try: msg = (r.json().get("error") or {}).get("message") or ""
+    except Exception: msg = ""
+    return f"HTTP {r.status_code}" + (f": {str(msg).strip()[:110]}" if msg else "")
+
+def buy_ai(prompt, timeout=20):
+    """ONE AI is enough for buy advice: Groq GPT-OSS (the second model is tried only if the first one fails).
+    The chat and doctor AIs never take part, so they can be down without blocking buy advice."""
+    last = None
+    for model in BUY_AI_MODELS:
+        t0 = time.time()
+        try:
+            r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
+                              json={"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.2}, timeout=timeout)
+            if not r.ok: raise RuntimeError(_api_error(r))
+            text = (r.json()["choices"][0]["message"]["content"] or "").strip()
+            if not text: raise RuntimeError("empty reply")
+            ai_note(BUY_AI_NAME, True, (time.time() - t0) * 1000); return text
+        except Exception as e: last = e
+    ai_note(BUY_AI_NAME, False, err=last); raise last
+
 def ask_ai(symbol, change, volume, rsi):
     if not GROQ_KEY: return "BUY", "No AI key (rules only)"
     prompt = (f"Coin: {symbol}. 24h change: {change:.1f}%. Volume: ${volume/1e6:.1f}M. 1h RSI: {rsi:.1f}. "
@@ -487,17 +512,12 @@ def ask_ai(symbol, change, volume, rsi):
               "Otherwise, evaluate if a small long trade is reasonable or a pump-and-dump. "
               "Reply EXACTLY as:\nDECISION: BUY or SKIP\nREASON: one short sentence")
     try:
-        _t0 = time.time()
-        r = requests.post("https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
-            json={"model": "llama-3.3-70b-versatile", "messages": [{"role": "user", "content": prompt}], "temperature": 0.2}, timeout=20)
-        if not r.ok: raise RuntimeError(f"HTTP {r.status_code}")
-        text = r.json()['choices'][0]['message']['content']; ai_note("🧠 Groq · Llama", True, (time.time() - _t0) * 1000)
+        text = buy_ai(prompt, 25)
         m = re.search(r'DECISION:\s*\**\s*(BUY|SKIP)', text.upper())
         reason = text.split("REASON:")[-1].strip() if "REASON:" in text.upper() else "No reason"
         return (m.group(1) if m else "SKIP"), reason
     except Exception as e:
-        log(f"AI ERR: {e}"); ai_note("🧠 Groq · Llama", False, err=e); return "SKIP", "AI unavailable"
+        log(f"AI ERR: {e}"); return "SKIP", "AI unavailable"
 
 def ask_ai_momentum(symbol, change, volume, rsi_1h, rsi_4h, score, risk):
     if not GROQ_KEY: return "BUY", "No AI key (rules only)"
@@ -508,17 +528,12 @@ def ask_ai_momentum(symbol, change, volume, rsi_1h, rsi_4h, score, risk):
               "Assess if momentum is real and likely to continue, or a late-stage pump. "
               "Reply EXACTLY as:\nDECISION: BUY or SKIP\nREASON: one short sentence")
     try:
-        _t0 = time.time()
-        r = requests.post("https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
-            json={"model": "llama-3.3-70b-versatile", "messages": [{"role": "user", "content": prompt}], "temperature": 0.2}, timeout=15)
-        if not r.ok: raise RuntimeError(f"HTTP {r.status_code}")
-        text = r.json()['choices'][0]['message']['content']; ai_note("🧠 Groq · Llama", True, (time.time() - _t0) * 1000)
+        text = buy_ai(prompt, 25)
         m = re.search(r'DECISION:\s*\**\s*(BUY|SKIP)', text.upper())
         reason = text.split("REASON:")[-1].strip() if "REASON:" in text.upper() else "No reason"
         return (m.group(1) if m else "SKIP"), reason
     except Exception as e:
-        log(f"AI momentum ERR: {e}"); ai_note("🧠 Groq · Llama", False, err=e); return "SKIP", "AI unavailable"
+        log(f"AI momentum ERR: {e}"); return "SKIP", "AI unavailable"
 
 # ---------------- ORDERS ----------------
 def cancel_orders(sym):
@@ -1424,14 +1439,16 @@ ACTION_COOLDOWN = 600
 def ai_note(name, ok, ms=0, err=None):
     d = STATE.setdefault("ai", {}).setdefault(name, {"ok": 0, "fail": 0, "streak": 0, "last_ok": 0, "last_err": "", "last_err_t": 0, "ms": 0})
     if ok: d["ok"] += 1; d["streak"] = 0; d["last_ok"] = time.time(); d["ms"] = int(ms)
-    else: d["fail"] += 1; d["streak"] += 1; d["last_err"] = str(err)[:70]; d["last_err_t"] = time.time()
+    else: d["fail"] += 1; d["streak"] += 1; d["last_err"] = str(err)[:140]; d["last_err_t"] = time.time()
+
+AI_NAMES = ("🧠 Groq · Qwen", "✨ Gemini", "⚡ Groq · GPT-OSS")     # the chat / doctor AIs; buy advice uses BUY_AI_NAME on its own
 
 def ai_state(name):
     if not (GEMINI_KEY if "Gemini" in name else GROQ_KEY): return "⚪", "no key set"
     d = (STATE.get("ai") or {}).get(name)
     if not d: return "🟡", "not tested yet"
-    if d["streak"] >= 3: return "🔴", f"DOWN x{d['streak']} ({d['last_err']})"
-    if d["streak"] > 0: return "🟡", f"failing x{d['streak']} ({d['last_err']})"
+    if d["streak"] >= 3: return "🔴", f"DOWN x{d['streak']}"
+    if d["streak"] > 0: return "🟡", f"failing x{d['streak']}"
     return "🟢", f"ok {d['ms']}ms · {d['ok']} ok/{d['fail']} fail"
 
 def ai_probe():
@@ -1445,6 +1462,9 @@ def ai_probe():
     voices = chat_voices()
     if voices:
         with CtxPool(max_workers=len(voices)) as ex: list(ex.map(one, voices))
+    if GROQ_KEY:
+        try: buy_ai("Reply with the single word OK", 15)      # buy_ai records its own result
+        except Exception: pass
 
 def recent_errors(n=5, minutes=30):
     cut = time.time() - minutes * 60
@@ -1490,7 +1510,8 @@ def system_snapshot():
     L.append(f"HEALTH engine beat {int(now - STATE['hb_engine'])}s ago, telegram {int(now - STATE['hb_tg'])}s ago, errors {len(STATE['errors'])}/{BREAKER_ERRORS} in 10min, rate-limit hits {len(STATE['rl'])}/h")
     re_ = recent_errors()
     if re_: L.append("RECENT ERRORS " + " | ".join(re_))
-    L.append("AI HEALTH " + "; ".join(f"{n} {ai_state(n)[0]} {ai_state(n)[1]}" for n in ("🧠 Groq · Llama", "✨ Gemini", "⚡ Groq · GPT-OSS")))
+    L.append(f"BUY-ADVICE AI (the ONLY AI buy advice needs) {BUY_AI_NAME} {ai_state(BUY_AI_NAME)[0]} {ai_state(BUY_AI_NAME)[1]}")
+    L.append("OTHER AIs (chat and doctor only, never needed for buy advice) " + "; ".join(f"{n} {ai_state(n)[0]} {ai_state(n)[1]}" + (f" [{(STATE.get('ai') or {}).get(n, {}).get('last_err', '')[:60]}]" if ai_state(n)[0] != "🟢" and (STATE.get("ai") or {}).get(n) else "") for n in AI_NAMES))
     dc = STATE.get("doctor")
     if dc: L.append(f"LAST DOCTOR {_ago(dc['t'])}: {dc['status']} - {dc['summary'][:120]}")
     L.append(f"CONFIG pullback {'ON' if STRATEGY_PULLBACK else 'OFF'}, momentum {'ON' if STRATEGY_MOMENTUM else 'OFF'} (auto-buy {'ON' if MOMENTUM_AUTO_BUY else 'off'}), stop {STOP_LOSS_PCT}%, risk {RISK_PER_TRADE_PCT}%/trade, min trade ${MIN_TRADE_USDT}")
@@ -1538,7 +1559,8 @@ DOCTOR_SYSTEM = ("You are the system doctor of a Bitget spot trading bot (Python
     "Judge the health of: the bot loop, scans, account, stops/audit, all three AIs, and the general system. "
     "Reply ONLY with JSON: {\"status\":\"OK|WARN|CRIT\",\"summary\":\"max 2 sentences\",\"problems\":[\"...\"],\"actions\":[],\"advice\":\"max 2 sentences for the owner\"}. "
     "actions may only contain these names: " + ", ".join(SAFE_ACTIONS) + " - include one only if it would really fix a problem you see; otherwise []. "
-    "You cannot trade, change code or settings; anything else goes in advice. A BTC filter blocking buys, or no buy-advice coins, is normal, not a fault.")
+    "You cannot trade, change code or settings; anything else goes in advice. A BTC filter blocking buys, or no buy-advice coins, is normal, not a fault. "
+    "Buy advice needs only ONE working AI (the BUY-ADVICE AI line). The OTHER AIs serve chat and the doctor only: if they are down, mention it in one short problem line but it is NOT a reason for WARN and it never blocks buy advice. Only a down BUY-ADVICE AI is a real fault.")
 
 def _parse_doctor(text):
     m = re.search(r"\{.*\}", text or "", re.S)
@@ -1554,7 +1576,7 @@ def abnormal():
     now = time.time(); au = STATE.get("audit") or {}
     return bool(STATE["breaker"] or any(now - x < BREAKER_WINDOW for x in STATE["errors"]) or len(STATE["rl"]) >= 3 or au.get("open")
                 or now - STATE["hb_engine"] > 120 or now - STATE["hb_tg"] > 120 or recent_errors(1, 15)
-                or any(ai_state(n)[0] == "🔴" for n in ("🧠 Groq · Llama", "✨ Gemini", "⚡ Groq · GPT-OSS") if (GEMINI_KEY if "Gemini" in n else GROQ_KEY)))
+                or (GROQ_KEY and ai_state(BUY_AI_NAME)[0] == "🔴"))      # only the buy-advice AI counts; the other two are chat/doctor helpers
 
 def ai_doctor(manual=False):
     voices = chat_voices()
@@ -1609,9 +1631,11 @@ def health_text():
     except Exception as e: L.append(f"Database 🔴 {str(e)[:50]}")
     L.append(f"Trading {'PAUSED' if BOT_PAUSED else 'active'} · breaker {'🛑 TRIPPED' if STATE['breaker'] else 'ok'} · errors {len(STATE['errors'])}/{BREAKER_ERRORS} · rate-limit {len(STATE['rl'])}/h")
     L.append("")
-    L.append("AI HEALTH")
-    for n in ("🧠 Groq · Llama", "✨ Gemini", "⚡ Groq · GPT-OSS"):
+    L.append("AI HEALTH (one AI is enough for buy advice)")
+    for n in (BUY_AI_NAME,) + AI_NAMES:
         i, t = ai_state(n); L.append(f"{i} {n}: {t}")
+        d = (STATE.get("ai") or {}).get(n)
+        if d and d["streak"] > 0 and d["last_err"]: L.append(f"   ↳ {d['last_err']}")
     au = STATE.get("audit"); dc = STATE.get("doctor")
     L.append("")
     L.append("Audit: " + (f"{_ago(au['t'])} · {len(au['fixed'])} repaired · {len(au['open'])} open" if au else "not run yet"))
@@ -1634,27 +1658,29 @@ def groq_voice(model):
         r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
                           json={"model": model, "messages": msgs, "temperature": 0.4, "max_tokens": 900}, timeout=20)
         if r.status_code == 429: raise RuntimeError("rate limit")
-        if not r.ok: raise RuntimeError(f"HTTP {r.status_code}")
+        if not r.ok: raise RuntimeError(_api_error(r))
         return (r.json()["choices"][0]["message"]["content"] or "").strip()
     return f
+
+GEMINI_MODELS = [m.strip() for m in (os.getenv("GEMINI_MODEL", "") + ",gemini-3.8-flash,gemini-3.7-flash,gemini-3.6-flash").split(",") if m.strip()]   # gemini-2.5-flash and 2.0-flash are retired (404)
 
 def gemini_voice():
     def f(msgs):
         sysm = "\n".join(m["content"] for m in msgs if m["role"] == "system")
         con = [{"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["content"]}]} for m in msgs if m["role"] != "system"]
         r = None
-        for model in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        for model in GEMINI_MODELS:
             r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
                               json={"system_instruction": {"parts": [{"text": sysm}]}, "contents": con, "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900}}, timeout=20)
             if r.ok or r.status_code not in (429, 404, 400, 503): break
         if r.status_code == 429: raise RuntimeError("rate limit")
-        if not r.ok: raise RuntimeError(f"HTTP {r.status_code}")
+        if not r.ok: raise RuntimeError(_api_error(r))
         return "".join(x.get("text", "") for x in ((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or []).strip()
     return f
 
 def chat_voices():
     v = []
-    if GROQ_KEY: v.append(("🧠 Groq · Llama", groq_voice("llama-3.3-70b-versatile")))
+    if GROQ_KEY: v.append(("🧠 Groq · Qwen", groq_voice(os.getenv("QWEN_MODEL", "qwen/qwen3.8-27b"))))    # replaces Llama 3.3 70B (shut down 16 Aug 2026)
     if GEMINI_KEY: v.append(("✨ Gemini", gemini_voice()))
     if GROQ_KEY: v.append(("⚡ Groq · GPT-OSS", groq_voice("openai/gpt-oss-20b")))
     return v
