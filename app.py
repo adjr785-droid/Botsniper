@@ -223,14 +223,29 @@ def _repost_display():
         kv_set("disp_mid", r["result"]["message_id"])
         tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
 
+def _alert_text(ring):
+    text = "🔔 ALERTS (latest last)\n" + "\n──────\n".join(ring)
+    while len(text) > 3900 and len(ring) > 1: ring = ring[1:]; text = "🔔 ALERTS (latest last)\n" + "\n──────\n".join(ring)
+    return text
+
+def _resend_alerts():
+    """Re-send the alert layer as it is (no new line), e.g. below a re-created keyboard carrier."""
+    try: ring = json.loads(kv_get("alert_ring", "[]") or "[]")
+    except Exception: ring = []
+    old = kv_get("alert_mid")
+    if not ring and not str(old or "").isdigit(): return
+    mid = raw_send(_alert_text(ring or ["(no alerts)"]), alert_kb())
+    if mid:
+        kv_set("alert_mid", mid)
+        if str(old or "").isdigit(): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
+
 def alert_layer(msg, kb=None):
   with _LAYER_LOCK:
     try: ring = json.loads(kv_get("alert_ring", "[]") or "[]")
     except Exception: ring = []
     ring = (ring + [f"{time.strftime('%H:%M', time.gmtime(time.time() + 3600))} {str(msg).strip()[:450]}"])[-ALERT_KEEP:]
     kv_set("alert_ring", json.dumps(ring, ensure_ascii=False))
-    text = "🔔 ALERTS (latest last)\n" + "\n──────\n".join(ring)
-    while len(text) > 3900 and len(ring) > 1: ring = ring[1:]; text = "🔔 ALERTS (latest last)\n" + "\n──────\n".join(ring)
+    text = _alert_text(ring)
     old = kv_get("alert_mid")
     mid = raw_send(text, kb if kb and "keyboard" in kb else alert_kb())
     if mid:
@@ -249,27 +264,40 @@ def send_alert(msg, kb=None, mode=None, layer=None):
 
 def reset_display_layers():
     """Recreate the three persistent Telegram layers in the correct top-to-bottom order after a process restart."""
-    for key in ("disp_mid", "alert_mid", "kb_mid"):
+    for key in ("disp_mid", "alert_mid"):      # the keyboard carrier is permanent: deleting it would remove the bottom keyboard
         mid = kv_get(key)
         if str(mid or "").isdigit():
             tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, quiet=True)
         kv_set(key, "")
     STATE["disp_last"] = None
 
-KEYBOARD_MSG_KEEP = os.getenv("KEYBOARD_MSG_KEEP", "0") == "1"   # 1 = keep a visible "Menu" line as a third message
+KB_TEXT = "⌨️ Menu"
+def keyboard_alive():
+    """Telegram removes the bottom keyboard when the message that carries it is deleted, so that message must stay.
+    True when the carrier still exists (or when Telegram could not be reached, to avoid needless re-creation)."""
+    mid = kv_get("kb_mid")
+    if not str(mid or "").isdigit(): return False
+    r = tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": KB_TEXT}, quiet=True)
+    if not r: return True
+    return bool(r.get("ok")) or "not modified" in str(r.get("description", "")).lower()
+
 def ensure_keyboard(force=False):
-    """Install the bottom keyboard (Menu + 2 shortcuts). The carrier message is removed again so only two layers remain: Alerts above, Output below."""
-    ver = "k2:" + ",".join(get_shortcuts())
-    if kv_get("kb_ver") == ver and not force: return
-    old = kv_get("kb_mid"); mid = raw_send("⌨️ Menu ready", keyboard())
+    """Install the bottom keyboard (Menu + 2 shortcuts) on a permanent carrier message at the top of the chat.
+    Clean-ups and Clear chat never delete it, and it is re-created whenever it is missing."""
+    ver = "k3:" + ",".join(get_shortcuts())
+    if not force and kv_get("kb_ver") == ver and keyboard_alive(): return
+    old = kv_get("kb_mid"); mid = raw_send(KB_TEXT, keyboard())
     if not mid: return
-    kv_set("kb_ver", ver)
-    if old and str(old).isdigit(): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
-    if KEYBOARD_MSG_KEEP: kv_set("kb_mid", mid)
-    else:
-        kv_set("kb_mid", "")
-        def _drop(m=mid): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(m)}, quiet=True)
-        t = threading.Timer(2.0, _drop); t.daemon = True; t.start()
+    kv_set("kb_ver", ver); kv_set("kb_mid", mid)
+    if str(old or "").isdigit(): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
+
+def restore_layers():
+    """Keep the order Menu (keyboard) on top, Alerts, then Output. If the keyboard carrier is missing, re-create it
+    and re-send alerts and output below it. Returns True when it had to repair something."""
+    with _LAYER_LOCK:
+        if keyboard_alive(): return False
+        ensure_keyboard(True); _resend_alerts(); _repost_display()
+        return True
 
 def note_error(kind, e=None):
     now = time.time(); msg = str(e or "")
@@ -335,7 +363,7 @@ def clear_chat():
     with _IDLOCK:
         ids = _ids_get("chat_ids"); kv_set("chat_ids", "[]")
     keep = _layer_ids(); ids = [i for i in ids if i not in keep]
-    _del_many(ids); sweep_chat()
+    _del_many(ids); sweep_chat(); restore_layers()
     show(f"🧹 Chat cleared — {len(ids)} chat messages deleted, AI memory reset ({n_mem}).\n(Telegram only lets bots delete messages from the last 48h.)",
          inline([[("⚙️ System", "sys:panel"), ("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0")]]))
 
@@ -3234,7 +3262,7 @@ def run_bot():
         try: sweep_chat()
         except Exception as e: log(f"startup sweep err {e}")
     reset_display_layers()
-    send_alert("🚀 Bot started. Continuous scanner enabled; top 15 market-cap coins excluded.", layer="alert"); ensure_keyboard(); last_scan = 0
+    ensure_keyboard(); send_alert("🚀 Bot started. Continuous scanner enabled; top 15 market-cap coins excluded.", layer="alert"); last_scan = 0
     STATE["scan_continuous"] = True
     last_audit = time.time() - AUDIT_SECONDS + min(60, AUDIT_SECONDS); last_doc = time.time() - DOCTOR_SECONDS + min(120, DOCTOR_SECONDS)   # first self-audit one minute after start
     while True:
@@ -3267,6 +3295,10 @@ def supervisor():
             if not th[name].is_alive():
                 send_alert(f"🩺 {name} thread died; restarted."); log(f"restarting {name}")
                 th[name] = threading.Thread(target=fn[name], daemon=True); th[name].start()
+        if time.time() - STATE.get("kb_chk", 0) >= 600:      # keyboard carrier deleted by hand or by Telegram? bring it back
+            STATE["kb_chk"] = time.time()
+            try: restore_layers()
+            except Exception as e: log(f"keyboard check err: {e}")
         if HANG_RESTART and time.time() - STATE["hb_engine"] > 600:
             send_alert("🩺 Trading loop hung 10 min; restarting service.")
             time.sleep(2); os._exit(1)
