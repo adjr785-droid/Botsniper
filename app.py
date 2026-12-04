@@ -12,7 +12,19 @@ TG_TOKEN = os.getenv("TG_TOKEN")
 TG_CHAT_ID = str(os.getenv("TG_CHAT_ID", "")).strip()
 GROQ_KEY = os.getenv("GROQ_API_KEY")
 GEMINI_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-DB_PATH = os.getenv("DB_PATH", "sniper.db")
+_RENDER_DISK = os.getenv("RENDER_DISK_PATH")
+if os.getenv("DB_PATH"):
+    DB_PATH = os.path.abspath(os.getenv("DB_PATH"))
+elif _RENDER_DISK:
+    DB_PATH = os.path.abspath(os.path.join(_RENDER_DISK, "sniper.db"))
+elif os.path.isdir("/var/data") and os.access("/var/data", os.W_OK):
+    DB_PATH = "/var/data/sniper.db"
+else:
+    DB_PATH = os.path.abspath("sniper.db")
+_DISK_ROOT = os.path.abspath(_RENDER_DISK) if _RENDER_DISK else None
+DB_PERSISTENT = bool(DB_PATH == "/var/data" or DB_PATH.startswith("/var/data/") or
+                      (_DISK_ROOT and os.path.commonpath([DB_PATH, _DISK_ROOT]) == _DISK_ROOT) or
+                      os.getenv("DB_PERSISTENT") == "1")
 SELL_LEFTOVERS = os.getenv("SELL_LEFTOVERS", "0") == "1"
 ADOPT_UNTRACKED = os.getenv("ADOPT_UNTRACKED", "1") == "1"
 EXCLUDE_COINS = {c.strip().upper() for c in os.getenv("EXCLUDE_COINS", "BGB").split(",") if c.strip()}
@@ -48,7 +60,7 @@ LEARN = os.getenv("AI_LEARN", "1") == "1"            # the buy AI writes a lesso
 BUY_MIN_CONF = int(os.getenv("BUY_MIN_CONF", "60"))      # buy advice needs at least this confidence (0-100)
 SCAN_WORKERS = min(16, max(1, int(os.getenv("SCAN_WORKERS", "8"))))      # parallel scan workers (8 default, 16 max)
 SCAN_RPS = max(2.0, float(os.getenv("SCAN_RPS", "14")))                 # all workers together stay under this many Bitget requests/second
-PULLBACK_MAX_CANDIDATES = int(os.getenv("PULLBACK_MAX_CANDIDATES", "400"))
+PULLBACK_MAX_CANDIDATES = max(50, int(os.getenv("PULLBACK_MAX_CANDIDATES", "400")))
 STABLES = {'USDT', 'USDC', 'DAI', 'FDUSD', 'TUSD', 'USDD', 'USDE'}
 
 # ---------------- STRATEGY SWITCHES ----------------
@@ -56,13 +68,13 @@ STRATEGY_PULLBACK = True
 STRATEGY_MOMENTUM = True
 
 # ---------------- MOMENTUM STRATEGY ----------------
-MOMENTUM_SCAN_SECONDS   = 900
+MOMENTUM_SCAN_SECONDS   = max(60, int(os.getenv("MOMENTUM_SCAN_SECONDS", "300")))
 MOMENTUM_TOP_N          = 5
-MOMENTUM_AI_POOL        = 8
+MOMENTUM_AI_POOL        = max(1, int(os.getenv("MOMENTUM_AI_POOL", "12")))
 MOMENTUM_MIN_VOLUME     = 20_000_000
 MOMENTUM_MIN_SCORE      = 60
 MOMENTUM_MAX_FAKE_RISK  = 40
-MOMENTUM_MAX_CANDIDATES = 200
+MOMENTUM_MAX_CANDIDATES = max(30, int(os.getenv("MOMENTUM_MAX_CANDIDATES", "200")))
 MOMENTUM_MAX_RSI_1H     = 63.0
 MOMENTUM_MAX_RSI_4H     = 65.0
 MOMENTUM_MAX_24H        = 25.0
@@ -118,13 +130,16 @@ class _Gated:
                 raise
         return call
 _SCAN_GATED = _Gated(_SCAN_EX)
+_MARKET_SYNC_LOCK = threading.Lock()
 
 def _sync_markets(ex):
     if not ex.markets:
-        try:
-            if _ENGINE_EX.markets: ex.set_markets(list(_ENGINE_EX.markets.values()))
-            else: ex.load_markets()
-        except Exception as e: log(f"markets sync err {e}")
+        with _MARKET_SYNC_LOCK:
+            if ex.markets: return
+            try:
+                if _ENGINE_EX.markets: ex.set_markets(list(_ENGINE_EX.markets.values()))
+                else: ex.load_markets()
+            except Exception as e: log(f"markets sync err {e}")
 
 class _ExRouter:
     def __getattr__(self, name):
@@ -137,10 +152,11 @@ app = Flask(__name__)
 BOT_PAUSED = False
 PENDING = {"action": None, "t": 0}
 STATE = {"gates": [], "audit_open": {}, "hb_engine": time.time(), "hb_tg": time.time(),
-         "chat": [], "btc_blocked": None, "errors": [], "rl": [], "breaker": False,
+         "chat": [], "btc_blocked": None, "errors": [], "rl": [], "breaker": False, "daily_equity_alert": False, "scan_running": False, "scan_started": 0, "scan_finished": 0,
          "best": None, "last_stop_check": 0, "chat_mode": False,
          "momentum": [], "momentum_last_scan": 0}
 LOCK = threading.RLock()
+EXEC_LOCK = threading.RLock()  # serialises all exchange orders and matching position-state updates
 STARTED = time.time()
 
 def log(*a):
@@ -261,6 +277,8 @@ def note_error(kind, e=None):
     STATE["errors"] = [x for x in STATE["errors"] if now - x < BREAKER_WINDOW] + [now]
     if len(STATE["errors"]) >= BREAKER_ERRORS and not STATE["breaker"]:
         STATE["breaker"] = True; global BOT_PAUSED; BOT_PAUSED = True
+        try: kv_set("circuit_breaker", "1"); kv_set("bot_paused", "1")
+        except Exception as e: log(f"could not persist circuit breaker: {e}")
         send_alert(f"🛑 CIRCUIT BREAKER: {BREAKER_ERRORS} errors in 10 min (last: {kind}). Buying paused.", layer="alert")
 
 def tg_api(method, body, quiet=False):
@@ -370,35 +388,64 @@ def inline(rows): return {"inline_keyboard": [[{"text": t, "callback_data": d} f
 
 # ---------------- DATABASE ----------------
 def conn():
-    c = sqlite3.connect(DB_PATH, timeout=10); c.row_factory = sqlite3.Row; return c
+    folder = os.path.dirname(os.path.abspath(DB_PATH))
+    if folder: os.makedirs(folder, exist_ok=True)
+    c = sqlite3.connect(DB_PATH, timeout=30)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA busy_timeout=30000")
+    c.execute("PRAGMA synchronous=NORMAL")
+    return c
 
 def init_db():
     c = conn()
     c.execute('''CREATE TABLE IF NOT EXISTS positions (symbol TEXT PRIMARY KEY, entry_price REAL, quantity REAL, stop_loss REAL, peak_price REAL, opened_at INTEGER, tp1_done INTEGER DEFAULT 0)''')
-    for col, typ in [("tp1_done", "INTEGER DEFAULT 0"), ("tp1_price", "REAL"), ("trail_pct", "REAL"), ("kind", "TEXT DEFAULT 'pullback'"), ("entry_fee_usdt", "REAL DEFAULT 0")]:
+    for col, typ in [("tp1_done", "INTEGER DEFAULT 0"), ("tp1_price", "REAL"), ("trail_pct", "REAL"), ("kind", "TEXT DEFAULT 'pullback'"), ("entry_fee_usdt", "REAL DEFAULT 0"), ("entry_fee_estimated", "INTEGER DEFAULT 0")]:
         try: c.execute(f"ALTER TABLE positions ADD COLUMN {col} {typ}")
         except Exception: pass
     c.execute('''CREATE TABLE IF NOT EXISTS daily (day TEXT PRIMARY KEY, start_equity REAL, pnl REAL)''')
     c.execute('''CREATE TABLE IF NOT EXISTS trades (ts INTEGER, symbol TEXT, entry REAL, exit REAL, qty REAL, pnl REAL, reason TEXT)''')
+    for col, typ in [("gross_pnl", "REAL DEFAULT 0"), ("entry_fee_usdt", "REAL DEFAULT 0"), ("exit_fee_usdt", "REAL DEFAULT 0"), ("fill_verified", "INTEGER DEFAULT 1"), ("fee_estimated", "INTEGER DEFAULT 0")]:
+        try: c.execute(f"ALTER TABLE trades ADD COLUMN {col} {typ}")
+        except Exception: pass
     c.execute('''CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)''')
+    c.execute("PRAGMA journal_mode=WAL")
     c.commit(); c.close()
+    global BOT_PAUSED
+    BOT_PAUSED = (kv_get("bot_paused", "0") == "1") or (kv_get("circuit_breaker", "0") == "1")
+    STATE["breaker"] = kv_get("circuit_breaker", "0") == "1"
 
 def kv_get(k, d=None):
     c = conn(); r = c.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone(); c.close(); return r['v'] if r else d
 def kv_set(k, v):
     c = conn(); c.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (k, str(v))); c.commit(); c.close()
-def log_trade(sym, entry, px, qty, pnl, reason):
-    c = conn(); c.execute("INSERT INTO trades VALUES (?,?,?,?,?,?,?)", (int(time.time()), sym, entry, px, qty, pnl, reason)); c.commit(); c.close()
+def log_trade(sym, entry, px, qty, pnl, reason, gross_pnl=None, entry_fee_usdt=0.0, exit_fee_usdt=0.0, fill_verified=True, fee_estimated=False):
+    c = conn()
+    c.execute("INSERT INTO trades (ts,symbol,entry,exit,qty,pnl,reason,gross_pnl,entry_fee_usdt,exit_fee_usdt,fill_verified,fee_estimated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+              (int(time.time()), sym, entry, px, qty, pnl, reason,
+               pnl + entry_fee_usdt + exit_fee_usdt if gross_pnl is None else gross_pnl,
+               entry_fee_usdt, exit_fee_usdt, int(bool(fill_verified)), int(bool(fee_estimated))))
+    c.commit(); c.close()
     if pnl < 0 and LEARN and GROQ_KEY:
         try: threading.Thread(target=_lesson_bg, args=(sym, entry, px, pnl, reason), daemon=True).start()
         except Exception: pass
 def get_positions():
     c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM positions")]; c.close(); return rows
 
-def add_position(sym, entry, qty, sl, tp1_price=None, trail_pct=None, kind="pullback", entry_fee_usdt=0.0):
+def add_position(sym, entry, qty, sl, tp1_price=None, trail_pct=None, kind="pullback", entry_fee_usdt=0.0, entry_fee_estimated=False):
+    """Safely consolidate an additional fill instead of replacing an existing tracked position."""
     c = conn()
-    c.execute("INSERT OR REPLACE INTO positions (symbol,entry_price,quantity,stop_loss,peak_price,opened_at,tp1_done,tp1_price,trail_pct,kind,entry_fee_usdt) VALUES (?,?,?,?,?,?,0,?,?,?,?)",
-              (sym, entry, qty, sl, entry, int(time.time()), tp1_price, trail_pct, kind, entry_fee_usdt))
+    c.execute("""INSERT INTO positions (symbol,entry_price,quantity,stop_loss,peak_price,opened_at,tp1_done,tp1_price,trail_pct,kind,entry_fee_usdt,entry_fee_estimated)
+                 VALUES (?,?,?,?,?,?,0,?,?,?,?,?)
+                 ON CONFLICT(symbol) DO UPDATE SET
+                 entry_price=((positions.entry_price*positions.quantity)+(excluded.entry_price*excluded.quantity))/MAX(positions.quantity+excluded.quantity,1e-18),
+                 quantity=positions.quantity+excluded.quantity,
+                 stop_loss=MAX(positions.stop_loss,excluded.stop_loss),
+                 peak_price=MAX(positions.peak_price,excluded.peak_price),
+                 tp1_price=COALESCE(positions.tp1_price,excluded.tp1_price),
+                 trail_pct=COALESCE(positions.trail_pct,excluded.trail_pct),
+                 entry_fee_usdt=COALESCE(positions.entry_fee_usdt,0)+COALESCE(excluded.entry_fee_usdt,0),
+                 entry_fee_estimated=MAX(COALESCE(positions.entry_fee_estimated,0),COALESCE(excluded.entry_fee_estimated,0))""",
+              (sym, entry, qty, sl, entry, int(time.time()), tp1_price, trail_pct, kind, entry_fee_usdt, int(bool(entry_fee_estimated))))
     c.commit(); c.close()
 
 def update_position(sym, **kw):
@@ -408,30 +455,92 @@ def remove_position(sym, reason=""):
     c = conn(); c.execute("DELETE FROM positions WHERE symbol=?", (sym,)); c.commit(); c.close()
 def today(): return time.strftime("%Y-%m-%d", time.gmtime())
 
-def equity():
+def _ticker_mark(sym):
+    first = None
+    try: t = exchange.fetch_ticker(sym) or {}
+    except Exception as e: first = e; t = {}
+    def extract(row):
+        for key in ("last", "close"):
+            try:
+                v = float(row.get(key) or 0)
+                if v > 0: return v
+            except (TypeError, ValueError): pass
+        try:
+            bid, ask = float(row.get("bid") or 0), float(row.get("ask") or 0)
+            if bid > 0 and ask >= bid: return (bid + ask) / 2
+        except (TypeError, ValueError): pass
+        return None
+    price = extract(t)
+    if price: return price
     try:
-        bal = exchange.fetch_balance()
-        totals = bal.get('total') or {}
-        eq = float(totals.get('USDT', 0) or 0)
-        for coin, amount in totals.items():
-            amount = float(amount or 0); coin = str(coin).upper()
-            if amount <= 0 or coin == 'USDT': continue
-            if coin in STABLES: eq += amount; continue
-            sym = f"{coin}/USDT"
-            if sym not in exchange.markets: raise ValueError(f"Cannot value {coin}")
-            price = exchange.fetch_ticker(sym).get('last')
-            if not price or float(price) <= 0: raise ValueError(f"Cannot value {coin}")
-            eq += amount * float(price)
+        bulk = (exchange.fetch_tickers() or {}).get(sym) or {}
+        price = extract(bulk)
+        if price: return price
+    except Exception:
+        if first: raise first
+        raise
+    raise ValueError(f"No usable market price for {sym}" + (f": {first}" if first else ""))
+
+def _asset_usdt_price(coin):
+    coin = str(coin).upper()
+    if coin in STABLES: return 1.0
+    last_error = None
+    for sym in (f"{coin}/USDT", f"{coin}/USDC"):
+        if sym not in (exchange.markets or {}): continue
+        try:
+            px = _ticker_mark(sym)
+            if sym.endswith("/USDC"):
+                try: px *= _ticker_mark("USDC/USDT")
+                except Exception: pass  # conservative peg approximation for USDC
+            return px
+        except Exception as e: last_error = e
+    cross = f"{coin}/BTC"
+    if cross in (exchange.markets or {}):
+        try: return _ticker_mark(cross) * _ticker_mark("BTC/USDT")
+        except Exception as e: last_error = e
+    raise ValueError(f"Cannot value {coin}" + (f": {last_error}" if last_error else " (no USDT/USDC/BTC market)"))
+
+def equity():
+    """Total spot equity in USDT; never silently excludes an unpriceable nonzero asset."""
+    try:
+        totals = (exchange.fetch_balance().get("total") or {})
+        eq = float(totals.get("USDT", 0) or 0)
+        if not math.isfinite(eq) or eq < 0: raise ValueError("invalid USDT balance")
+        failures = []
+        for coin, raw in totals.items():
+            coin = str(coin).upper()
+            try: amount = float(raw or 0)
+            except (TypeError, ValueError): failures.append(coin); continue
+            if amount <= 0 or coin == "USDT": continue
+            try: eq += amount * _asset_usdt_price(coin)
+            except Exception as e: failures.append(f"{coin}: {str(e)[:65]}")
+        if failures: raise ValueError("unpriced wallet assets: " + "; ".join(failures[:8]))
+        if not math.isfinite(eq) or eq <= 0: raise ValueError("total equity is zero or invalid")
+        STATE.pop("equity_error", None)
         return eq
     except Exception as e:
-        log(f"equity err {e}"); return 0.0
+        log(f"equity err {e}"); STATE["equity_error"] = str(e)[:180]; return 0.0
 
 def daily_row():
     c = conn(); r = c.execute("SELECT * FROM daily WHERE day=?", (today(),)).fetchone()
     if not r:
-        c.execute("INSERT INTO daily VALUES (?,?,0)", (today(), equity())); c.commit()
+        c.execute("INSERT INTO daily (day,start_equity,pnl) VALUES (?,?,0)", (today(), None)); c.commit()
         r = c.execute("SELECT * FROM daily WHERE day=?", (today(),)).fetchone()
-    r = dict(r); c.close(); return r
+    needs_baseline = not r or r["start_equity"] is None or float(r["start_equity"] or 0) <= 0
+    c.close()
+    if needs_baseline:
+        start = equity()
+        if start > 0:
+            c = conn(); c.execute("UPDATE daily SET start_equity=? WHERE day=? AND (start_equity IS NULL OR start_equity<=0)", (start, today())); c.commit(); c.close()
+            if STATE.get("daily_equity_alert") or kv_get("daily_equity_alert", "0") == "1":
+                send_alert(f"✅ Daily equity baseline recovered at ${start:.2f}; protection starts from this valuation. If the database was reset, earlier intraday PnL cannot be reconstructed.", layer="alert")
+            STATE["daily_equity_alert"] = False
+            try: kv_set("daily_equity_alert", "0")
+            except Exception: pass
+    c = conn(); r = c.execute("SELECT * FROM daily WHERE day=?", (today(),)).fetchone()
+    out = dict(r) if r else {"day": today(), "start_equity": None, "pnl": 0.0}
+    c.close(); return out
+
 def record_pnl(pnl):
     daily_row(); c = conn(); c.execute("UPDATE daily SET pnl=pnl+? WHERE day=?", (pnl, today())); c.commit(); c.close()
 def _fee_rate(sym):
@@ -447,8 +556,8 @@ def unrealised_net_pnl():
     """Today's mark-to-market change, with entry fees only for positions opened today."""
     total = 0.0; day_start = int(time.time() // 86400 * 86400)
     for p in get_positions():
-        ticker = exchange.fetch_ticker(p['symbol']); price = ticker.get('last')
-        if not price or float(price) <= 0: raise ValueError(f"Live price unavailable for {p['symbol']}")
+        ticker = exchange.fetch_ticker(p['symbol']); price = ticker.get('bid') or ticker.get('last')
+        if not price or float(price) <= 0: raise ValueError(f"Live liquidation price unavailable for {p['symbol']}")
         price = float(price); qty = float(p['quantity'] or 0)
         opened = int(p.get('opened_at') or 0)
         if opened >= day_start:
@@ -480,7 +589,10 @@ def daily_loss_allowed():
     if start <= 0:
         if not STATE.get('daily_equity_alert'):
             STATE['daily_equity_alert'] = True
-            send_alert("⚠️ Daily loss protection: starting equity is unavailable; new buys are blocked.", layer="alert")
+            try: kv_set("daily_equity_alert", "1")
+            except Exception: pass
+            cause = STATE.get("equity_error") or "account balance or market price unavailable"
+            send_alert(f"⚠️ Daily loss protection: starting equity is unavailable; new buys are blocked. Cause: {str(cause)[:160]}", layer="alert")
         return False
     lock_key = "daily_loss_lock:" + today()
     if kv_get(lock_key): return False
@@ -501,7 +613,7 @@ def daily_loss_allowed():
     return True
 
 def trading_allowed():
-    return False if BOT_PAUSED else daily_loss_allowed()
+    return False if (BOT_PAUSED or STATE.get("breaker")) else daily_loss_allowed()
 
 # ---------------- INDICATORS ----------------
 def rsi_wilder(closes, n=14):
@@ -753,7 +865,7 @@ def fill_info(o, sym, fallback_qty=0.0):
         if f and f.get('currency') == coin: fee += float(f.get('cost') or 0)
     return float(px), float(filled), fee
 
-def order_fee_usdt(order, sym, price, filled):
+def order_fee_usdt(order, sym, price, filled, with_meta=False):
     """Return actual reported order fees in USDT, or a conservative taker-fee estimate if absent."""
     try:
         if order.get('id'):
@@ -779,21 +891,23 @@ def order_fee_usdt(order, sym, price, filled):
             try: value = cost * float(exchange.fetch_ticker(fsym)['last']) if fsym in exchange.markets else 0.0
             except Exception: value = 0.0
         if value > 0: total += value; found = True
-    if found: return total
+    if found: return (total, False) if with_meta else total
     estimate = _estimated_fee(sym, float(price) * float(filled))
     log(f"fee not returned by exchange for {sym}; using estimated taker fee ${estimate:.6f}")
-    return estimate
+    return (estimate, True) if with_meta else estimate
 
-def market_sell(sym, qty, with_fee=False):
-    cancel_orders(sym); time.sleep(0.7)
-    coin = sym.split('/')[0]
-    free = float(exchange.fetch_balance()['free'].get(coin, 0) or 0)
-    q = float(exchange.amount_to_precision(sym, min(qty, free)))
-    if q <= 0: return (None, 0.0, 0.0) if with_fee else (None, 0.0)
-    o = exchange.create_market_sell_order(sym, q)
-    px, filled, _ = fill_info(o, sym, q)
-    fee = order_fee_usdt(o, sym, px, filled) if with_fee else 0.0
-    return (px, filled, fee) if with_fee else (px, filled)
+def market_sell(sym, qty, with_fee=False, with_meta=False):
+    with EXEC_LOCK:
+        cancel_orders(sym); time.sleep(0.7)
+        coin = sym.split('/')[0]
+        free = float(exchange.fetch_balance()['free'].get(coin, 0) or 0)
+        q = float(exchange.amount_to_precision(sym, min(qty, free)))
+        if q <= 0:
+            return (None, 0.0, 0.0, True) if (with_fee and with_meta) else ((None, 0.0, 0.0) if with_fee else (None, 0.0))
+        o = exchange.create_market_sell_order(sym, q)
+        px, filled, _ = fill_info(o, sym, q)
+        fee, estimated = order_fee_usdt(o, sym, px, filled, with_meta=True) if with_fee else (0.0, False)
+        return (px, filled, fee, estimated) if (with_fee and with_meta) else ((px, filled, fee) if with_fee else (px, filled))
 
 def position_size():
     eq = equity()
@@ -820,18 +934,24 @@ def position_size_momentum(sl_pct, btc_down=False):
     return round(budget, 2)
 
 def open_trade(sym, chg, rsi, reason):
-    spend = position_size()
-    if spend < MIN_ORDER_USDT: log(f"Not enough USDT"); return False
-    o = exchange.create_market_buy_order(sym, spend)
-    px, filled, fee = fill_info(o, sym, spend / exchange.fetch_ticker(sym)['last'])
-    qty = max(0.0, filled - fee)
-    entry_fee_usdt = order_fee_usdt(o, sym, px, filled)
-    sl = px * (1 - STOP_LOSS_PCT / 100)
-    add_position(sym, px, qty, sl, kind="pullback", entry_fee_usdt=entry_fee_usdt)
-    sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym, qty, sl)
-    send_alert(f"🟢 PULLBACK BUY: {sym}\nSpent ${spend:.2f} @ {px:.6g}\n24H {chg:+.1f}% | RSI {rsi:.0f}\nStop {sl:.6g} ({'✅' if sid else '⚠️'}) | Target +{TP1_PCT}%\n🧠 {reason}", layer="alert")
-    return True
+    with EXEC_LOCK:
+        if any(p["symbol"] == sym for p in get_positions()):
+            log(f"duplicate buy blocked for already tracked position {sym}"); return False
+        if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: return False
+        spend = position_size()
+        if spend < MIN_ORDER_USDT: log("Not enough USDT"); return False
+        o = exchange.create_market_buy_order(sym, spend)
+        px, filled, fee = fill_info(o, sym, spend / exchange.fetch_ticker(sym)['last'])
+        qty = max(0.0, filled - fee)
+        if qty <= 0: raise RuntimeError(f"Buy fill for {sym} returned no net base quantity")
+        entry_fee_usdt, fee_estimated = order_fee_usdt(o, sym, px, filled, with_meta=True)
+        sl = px * (1 - STOP_LOSS_PCT / 100)
+        add_position(sym, px, qty, sl, kind="pullback", entry_fee_usdt=entry_fee_usdt, entry_fee_estimated=fee_estimated)
+        sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym, qty, sl)
+        send_alert(f"🟢 PULLBACK BUY: {sym}\nSpent ${spend:.2f} @ {px:.6g}\n24H {chg:+.1f}% | RSI {rsi:.0f}\nStop {sl:.6g} ({'✅' if sid else '⚠️'}) | Target +{TP1_PCT}%\n🧠 {reason}", layer="alert")
+        return True
 
+# ---------------- VERIFIED EXCHANGE STOP
 # ---------------- VERIFIED EXCHANGE STOP ----------------
 def _stop_price(o):
     info = o.get('info') or {}
@@ -872,44 +992,52 @@ def stop_open(sym, qty, price):
     except Exception as e: note_error("stop check", e); return None
 
 def ensure_stop(p):
-    sym, qty, price = p['symbol'], float(p['quantity']), float(p['stop_loss'])
-    if qty * price < 1.05: return None
-    st = stop_open(sym, qty, price)
-    if st is None or st: return st
-    # Remove stale, wrong-sized, wrong-price or duplicate trigger sells before replacing them.
-    try:
-        for o in exchange.fetch_open_orders(sym, params={'trigger': True}):
-            if str(o.get('side') or '').lower() == 'sell':
-                try: exchange.cancel_order(o['id'], sym, {'trigger': True})
-                except Exception as e: log(f"cancel stale stop err {sym}: {e}")
-    except Exception as e: log(f"read stale stops err {sym}: {e}")
-    for _ in range(3):
-        place_stop(sym, qty, price); time.sleep(1)
-        if stop_open(sym, qty, price): send_alert(f"🛡 Stop re-placed and verified: {sym} @ {price:.6g} | qty {qty:.8g}", layer="alert"); return True
-    send_alert(f"⚠️ NO EXACT EXCHANGE STOP on {sym}! Expected {qty:.8g} @ {price:.8g}; bot-side monitoring remains active.", layer="alert"); return False
+    with EXEC_LOCK:
+        sym, qty, price = p['symbol'], float(p['quantity']), float(p['stop_loss'])
+        if qty * price < 1.05: return None
+        st = stop_open(sym, qty, price)
+        if st is None or st: return st
+        # Remove stale, wrong-sized, wrong-price or duplicate trigger sells before replacing them.
+        try:
+            for o in exchange.fetch_open_orders(sym, params={'trigger': True}):
+                if str(o.get('side') or '').lower() == 'sell':
+                    try: exchange.cancel_order(o['id'], sym, {'trigger': True})
+                    except Exception as e: log(f"cancel stale stop err {sym}: {e}")
+        except Exception as e: log(f"read stale stops err {sym}: {e}")
+        for _ in range(3):
+            place_stop(sym, qty, price); time.sleep(1)
+            if stop_open(sym, qty, price): send_alert(f"🛡 Stop re-placed and verified: {sym} @ {price:.6g} | qty {qty:.8g}", layer="alert"); return True
+        send_alert(f"⚠️ NO EXACT EXCHANGE STOP on {sym}! Expected {qty:.8g} @ {price:.8g}; bot-side monitoring remains active.", layer="alert"); return False
 
 def verify_stops():
+    with EXEC_LOCK:
+        return _verify_stops_locked()
+
+def _verify_stops_locked():
     if time.time() - STATE["last_stop_check"] < 60: return
     STATE["last_stop_check"] = time.time()
     for p in get_positions(): ensure_stop(p)
 
 # ---------------- MANAGE OPEN POSITIONS ----------------
 def exit_position(p, price, why, qty=None):
-    sym = p['symbol']; q = qty if qty else p['quantity']
-    px, filled, exit_fee = market_sell(sym, q, with_fee=True)
-    if px is None or filled <= 0:
-        send_alert(f"⚠️ SELL NOT CONFIRMED for {sym}; position remains tracked.", layer="alert"); return
-    old_qty = float(p['quantity'] or 0)
-    entry_fee_total = float(p.get('entry_fee_usdt') or 0)
-    entry_fee_alloc = entry_fee_total * min(1.0, filled / old_qty) if old_qty > 0 else 0.0
-    pnl = (px - p['entry_price']) * filled - entry_fee_alloc - exit_fee
-    record_pnl(daily_realised_net(p, px, filled, entry_fee_alloc, exit_fee)); log_trade(sym, p['entry_price'], px, filled, pnl, why)
-    if pnl < 0 and why.startswith("STOP"): kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
-    remaining = max(0.0, old_qty - filled)
-    if remaining > max(1e-12, old_qty * 1e-8):
-        update_position(sym, quantity=remaining, entry_fee_usdt=max(0.0, entry_fee_total - entry_fee_alloc))
-    else: remove_position(sym, why)
-    send_alert(f"{'🟢' if pnl >= 0 else '🔴'} *EXIT:* {why} {sym}\nSold @ {px:.6g} | Net PnL ${pnl:.2f} (entry fee ${entry_fee_alloc:.4f}, exit fee ${exit_fee:.4f})", layer="alert")
+    with EXEC_LOCK:
+        sym = p['symbol']; q = qty if qty else p['quantity']
+        px, filled, exit_fee, fee_estimated = market_sell(sym, q, with_fee=True, with_meta=True)
+        if px is None or filled <= 0:
+            send_alert(f"⚠️ SELL NOT CONFIRMED for {sym}; position remains tracked.", layer="alert"); return
+        old_qty = float(p['quantity'] or 0)
+        entry_fee_total = float(p.get('entry_fee_usdt') or 0)
+        entry_fee_alloc = entry_fee_total * min(1.0, filled / old_qty) if old_qty > 0 else 0.0
+        gross_pnl = (px - p['entry_price']) * filled
+        pnl = gross_pnl - entry_fee_alloc - exit_fee
+        record_pnl(daily_realised_net(p, px, filled, entry_fee_alloc, exit_fee))
+        log_trade(sym, p['entry_price'], px, filled, pnl, why, gross_pnl, entry_fee_alloc, exit_fee, True, fee_estimated or bool(p.get('entry_fee_estimated')))
+        if pnl < 0 and why.startswith("STOP"): kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
+        remaining = max(0.0, old_qty - filled)
+        if remaining > max(1e-12, old_qty * 1e-8):
+            update_position(sym, quantity=remaining, entry_fee_usdt=max(0.0, entry_fee_total - entry_fee_alloc))
+        else: remove_position(sym, why)
+        send_alert(f"{'🟢' if pnl >= 0 else '🔴'} *EXIT:* {why} {sym}\nSold @ {px:.6g} | Net PnL ${pnl:.2f} (entry fee ${entry_fee_alloc:.4f}, exit fee ${exit_fee:.4f})", layer="alert")
 
 def closed_stop_fill(p):
     """Retrieve actual Bitget trigger-sell fill and fees; use a disclosed stop-price estimate only if history is unavailable."""
@@ -930,13 +1058,17 @@ def closed_stop_fill(p):
         qty = float(o.get('filled') or o.get('amount') or 0)
         px = float(o.get('average') or o.get('price') or 0)
         if qty <= 0 or px <= 0: continue
-        fee = order_fee_usdt(o, sym, px, qty)
-        return px, min(qty, float(p['quantity'])), fee, True
+        fee, fee_estimated = order_fee_usdt(o, sym, px, qty, with_meta=True)
+        return px, min(qty, float(p['quantity'])), fee, True, fee_estimated
     px = float(p['stop_loss']); qty = float(p['quantity'])
     fee = _estimated_fee(sym, px * qty)
-    return px, qty, fee, False
+    return px, qty, fee, False, True
 
 def manage_positions():
+    with EXEC_LOCK:
+        return _manage_positions_locked()
+
+def _manage_positions_locked():
     pos = get_positions()
     if not pos: return
     try: totals = exchange.fetch_balance().get('total', {})
@@ -951,11 +1083,11 @@ def manage_positions():
             sell_frac = MOMENTUM_TP1_SELL_FRACTION if is_mom else TP1_SELL_FRACTION
 
             if totals is not None and float(totals.get(coin, 0) or 0) * price < 1.0:
-                fill_px, fill_qty, exit_fee, exact = closed_stop_fill(p)
+                fill_px, fill_qty, exit_fee, exact, fee_estimated = closed_stop_fill(p)
                 entry_fee = float(p.get('entry_fee_usdt') or 0)
                 entry_fee_alloc = entry_fee
                 pnl = (fill_px - p['entry_price']) * fill_qty - entry_fee_alloc - exit_fee
-                record_pnl(daily_realised_net(p, fill_px, fill_qty, entry_fee_alloc, exit_fee)); log_trade(sym, p['entry_price'], fill_px, fill_qty, pnl, "exchange stop")
+                record_pnl(daily_realised_net(p, fill_px, fill_qty, entry_fee_alloc, exit_fee)); log_trade(sym, p['entry_price'], fill_px, fill_qty, pnl, "exchange stop", (fill_px-p['entry_price'])*fill_qty, entry_fee_alloc, exit_fee, exact, fee_estimated or bool(p.get('entry_fee_estimated')))
                 if pnl < 0: kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
                 remove_position(sym, "exchange stop")
                 tag = "actual exchange fill" if exact else "ESTIMATE: Bitget fill history unavailable; slippage may differ"
@@ -974,7 +1106,9 @@ def manage_positions():
                     left = [x for x in get_positions() if x['symbol'] == sym]
                     if left:
                         be = p['entry_price'] * 1.002
-                        update_position(sym, tp1_done=1, stop_loss=be); place_stop(sym, left[0]['quantity'], be)
+                        update_position(sym, tp1_done=1, stop_loss=be)
+                        refreshed = next((x for x in get_positions() if x['symbol'] == sym), None)
+                        if refreshed: ensure_stop(refreshed)
             else:
                 trail = max(p['stop_loss'], peak * (1 - trail_pct / 100))
                 if price <= trail: exit_position(p, price, "TRAILING EXIT")
@@ -1040,7 +1174,7 @@ def scan_and_buy():
     res = scan_map(lambda c: (c[0], c[1], *gate_check(c[0], c[1])), cands)      # all workers in parallel, volume order kept
     STATE["gates"] = [(sym, ok, fails) for sym, t, ok, fails, rsi in res]
     STATE["gate_rows"] = [(sym, t.get('percentage'), rsi, ok, fails) for sym, t, ok, fails, rsi in res]
-    STATE.setdefault("scanstat", {})["pb"] = {"universe": universe, "n": len(cands), "secs": time.time() - t0, "workers": min(SCAN_WORKERS, max(1, len(cands)))}
+    STATE.setdefault("scanstat", {})["pb"] = {"universe": universe, "n": len(cands), "secs": time.time() - t0, "workers": min(SCAN_WORKERS, max(1, len(cands))), "rps_cap": SCAN_RPS, "candidate_cap": PULLBACK_MAX_CANDIDATES}
     for sym, t, ok, fails, rsi in res:
         if not ok: continue
         chg, vol = t['percentage'], t['quoteVolume']
@@ -1049,6 +1183,7 @@ def scan_and_buy():
         decision, reason = ask_ai(sym, chg, vol, rsi, t)
         if decision == "BUY":
             try:
+                if any(p["symbol"] == sym for p in get_positions()): continue
                 if open_trade(sym, chg, rsi, reason): _scan_note("pb", f"bought {sym}"); return True
             except Exception as e: log(f"Buy error {sym}: {e}"); note_error("buy", e)
     g = STATE["gates"]; npass = sum(1 for x in g if x[1])
@@ -1171,7 +1306,7 @@ def momentum_screener():
                         "atr": atr, "rs": rs, "ai_approved": None, "ai_reason": ""})
         except Exception as e: log(f"momentum score {sym}: {e}")
     scan_map(_work, cheap[:MOMENTUM_MAX_CANDIDATES])                       # every candidate scored in parallel
-    STATE.setdefault("scanstat", {})["mo"] = {"universe": universe, "n": len(cheap[:MOMENTUM_MAX_CANDIDATES]), "secs": time.time() - t0, "workers": min(SCAN_WORKERS, max(1, len(cheap)))}
+    STATE.setdefault("scanstat", {})["mo"] = {"universe": universe, "n": len(cheap[:MOMENTUM_MAX_CANDIDATES]), "secs": time.time() - t0, "workers": min(SCAN_WORKERS, max(1, len(cheap))), "rps_cap": SCAN_RPS, "candidate_cap": MOMENTUM_MAX_CANDIDATES}
     out.sort(key=lambda x: x["score"], reverse=True)
     to_check = out[:min(MOMENTUM_AI_POOL, len(out))]
 
@@ -1267,16 +1402,18 @@ def scan_and_buy_momentum():
             tp_pct = (tp1 - price) / price * 100
             if sl_pct <= 0 or sl_pct > MOMENTUM_MAX_STOP_PCT: continue
             if tp_pct / sl_pct < MOMENTUM_MIN_RR: continue
-            spend = position_size_momentum(sl_pct, btc_down=btc_down)
-            if spend < MIN_ORDER_USDT: return False
-            o = exchange.create_market_buy_order(sym, spend)
-            px, filled, fee = fill_info(o, sym, spend / price)
-            qty = max(0.0, filled - fee)
-            if qty <= 0: return False
-            entry_fee_usdt = order_fee_usdt(o, sym, px, filled)
-            add_position(sym, px, qty, sl, tp1_price=tp1, trail_pct=MOMENTUM_TRAIL_PCT, kind="momentum", entry_fee_usdt=entry_fee_usdt)
-            sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym, qty, sl)
-            kv_set(key, count + 1)
+            with EXEC_LOCK:
+                if not trading_allowed() or any(p["symbol"] == sym for p in get_positions()) or len(get_positions()) >= MAX_OPEN_POSITIONS: continue
+                spend = position_size_momentum(sl_pct, btc_down=btc_down)
+                if spend < MIN_ORDER_USDT: return False
+                o = exchange.create_market_buy_order(sym, spend)
+                px, filled, fee = fill_info(o, sym, spend / price)
+                qty = max(0.0, filled - fee)
+                if qty <= 0: return False
+                entry_fee_usdt, fee_estimated = order_fee_usdt(o, sym, px, filled, with_meta=True)
+                add_position(sym, px, qty, sl, tp1_price=tp1, trail_pct=MOMENTUM_TRAIL_PCT, kind="momentum", entry_fee_usdt=entry_fee_usdt, entry_fee_estimated=fee_estimated)
+                sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym, qty, sl)
+                kv_set(key, count + 1)
             kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
             btc_note = "⚠️ BTC DOWN (reduced size)" if btc_down else "✅ BTC ok"
             rs_note = f"RS +{r['rs']:.1f}% vs BTC" if r.get("rs") is not None else "RS off"
@@ -1321,6 +1458,10 @@ def held_coins(bal=None):
     return out
 
 def sell_existing_coins():
+    with EXEC_LOCK:
+        return _sell_existing_coins_locked()
+
+def _sell_existing_coins_locked():
     try:
         sold, failed = [], []
         for sym, coin, amount, price in held_coins():
@@ -1334,6 +1475,10 @@ def sell_existing_coins():
     except Exception as e: send_alert(f"⚠️ Sell error: {str(e)[:100]}")
 
 def adopt_untracked():
+    with EXEC_LOCK:
+        return _adopt_untracked_locked()
+
+def _adopt_untracked_locked():
     try:
         tracked = {p['symbol'] for p in get_positions()}; adopted = []
         for sym, coin, amount, price in held_coins():
@@ -1361,8 +1506,9 @@ def sell_all_positions():
 
 def do_break():
     global BOT_PAUSED
-    BOT_PAUSED = True; sell_all_positions(); sell_existing_coins()
-    send_alert("🛑 BREAK on: everything sold, buying paused.", layer="alert")
+    with EXEC_LOCK:
+        BOT_PAUSED = True; kv_set("bot_paused", "1"); sell_all_positions(); sell_existing_coins()
+        send_alert("🛑 BREAK on: everything sold, buying paused.", layer="alert")
 
 # ---------------- SCREENS ----------------
 _VC = {}
@@ -1633,6 +1779,10 @@ def stop_orders(sym):
 
 
 def merge_duplicate_positions(fixed):
+    with EXEC_LOCK:
+        return _merge_duplicate_positions_locked(fixed)
+
+def _merge_duplicate_positions_locked(fixed):
     """The same coin tracked twice (symbol variants): merge into one row with the summed quantity and the weighted entry."""
     groups = {}
     for p in get_positions(): groups.setdefault(p['symbol'].split('/')[0].split(':')[0].upper(), []).append(p)
@@ -1649,6 +1799,10 @@ def merge_duplicate_positions(fixed):
         fixed.append(f"{coin}: {len(ps)} duplicate rows merged into one ({q:.6g})")
 
 def reconcile_balances(fixed, problems):
+    with EXEC_LOCK:
+        return _reconcile_balances_locked(fixed, problems)
+
+def _reconcile_balances_locked(fixed, problems):
     """Make the database match the account: drop positions that are gone, fix drifted quantities, adopt untracked coins."""
     try: bal = exchange.fetch_balance(); totals = bal.get('total', {})
     except Exception as e: problems.append(f"account unreadable: {str(e)[:60]}"); return
@@ -1672,6 +1826,10 @@ def reconcile_balances(fixed, problems):
         else: problems.append(f"untracked coins not managed: {names}")
 
 def repair_stops(fixed, problems):
+    with EXEC_LOCK:
+        return _repair_stops_locked(fixed, problems)
+
+def _repair_stops_locked(fixed, problems):
     """Exactly one exchange stop per position, right size and price. Spot stops lock the coins, so a wrong/duplicate stop is cancelled first, then a new one is placed and VERIFIED."""
     for p in get_positions():
         sym = p['symbol']; coin = sym.split('/')[0]; q = p['quantity']
@@ -1740,8 +1898,8 @@ ARCH_KNOWLEDGE = (
  "- GitHub: the code repo (app.py = trading bot + Flask web server; requirements.txt; optional dashboard.py = Streamlit view of sniper.db). Render auto-deploys from GitHub on every push/commit and restarts the bot.\n"
  "- Render: runs `python app.py` as a web service. Flask serves '/' so Render sees an open PORT and UptimeRobot can ping it. All secrets (Bitget keys, Telegram token, Groq/Gemini keys) are Render environment variables, never in GitHub.\n"
  "- UptimeRobot: pings the Render URL every ~5 min. Without pings the free Render web service sleeps after ~15 min idle, and a sleeping bot stops scanning, trading, polling Telegram and managing positions.\n"
- "- Inside app.py: Flask thread; supervisor thread (restarts dead engine/Telegram threads, exits the process if the engine hangs >10 min so Render restarts it); engine thread (every 20s manages positions and exchange stops, every 60s verified-stop check + pullback scan with parallel workers, momentum scan every 15 min, self-audit/heal every 15 min, AI probe + doctor + AI self-repair every 15 min); Telegram thread (long-polls getUpdates; buttons, two display layers, chat).\n"
- "- Data: SQLite at DB_PATH (positions, trades, daily, kv for message ids/counters/chosen AI models). Without a Render persistent disk it resets on every deploy/restart; the bot then re-adopts coins from the exchange and rebuilds layers.\n"
+ "- Inside app.py: Flask thread; supervisor thread (restarts dead engine/Telegram threads, exits the process if the engine hangs >10 min so Render restarts it); engine heartbeat manages positions/stops every 20s; a separate rate-limited background scan cycle runs pullback + momentum discovery without blocking position management; self-audit/heal and AI doctor run periodically; Telegram thread long-polls getUpdates.\n"
+ "- Data: SQLite at DB_PATH (positions, fee-aware trades, daily equity/PnL and kv safety state). Configure a Render persistent disk and RENDER_DISK_PATH=/var/data (or DB_PATH=/var/data/sniper.db); ephemeral storage loses position and safety history on restart. Pause and circuit-breaker states are restored from SQLite.\n"
  "- Exchange: Bitget spot via ccxt, three clients (engine, Telegram UI, scan workers behind a shared rate limiter). Real stop-losses are exchange-side trigger orders that survive a bot crash.\n"
  "- AIs: buy advice uses ONE AI (Groq GPT-OSS). Chat and doctor use Groq Qwen, Gemini and Groq GPT-OSS. Providers retire models; the AI self-repair lists the provider's live models, tests them and switches a failing AI to a working one.\n"
  "- Typical faults: Telegram 409 = a second process polls the same token (old GitHub Actions bot, overlapping deploy); no UptimeRobot pings = Render sleeping; DB reset = no persistent disk; 429 = rate limit (self-throttles); 404 model gone = AI self-repair switches model; 401/403 from an AI = bad key (owner must replace it in Render); breaker tripped = 5 errors in 10 min; messages older than 48h cannot be deleted by the bot.")
@@ -1751,11 +1909,11 @@ def runtime_facts():
     on_render = bool(e.get("RENDER") or e.get("RENDER_SERVICE_NAME"))
     parts = [f"host {'Render' if on_render else 'unknown (not Render env)'}" + (f" service {e.get('RENDER_SERVICE_NAME')}" if e.get("RENDER_SERVICE_NAME") else ""),
              f"branch {e.get('RENDER_GIT_BRANCH', '?')} commit {str(e.get('RENDER_GIT_COMMIT', '?'))[:7]}", f"uptime {up//60}h{up%60:02d}m (since last deploy/restart)",
-             f"DB {DB_PATH} ({'persistent disk' if DB_PATH.startswith('/var/data') or e.get('RENDER_DISK_PATH') else 'EPHEMERAL: resets each deploy/restart'})"]
+             f"DB {DB_PATH} ({'persistent disk' if DB_PERSISTENT else 'EPHEMERAL: resets each deploy/restart'})"]
     lp = STATE.get("last_ping")
     parts.append(f"UptimeRobot/web pings: {STATE.get('pings', 0)} since start, last " + (f"{int(time.time() - lp)}s ago ({STATE.get('ping_src', '?')})" if lp else "NEVER"))
     parts.append("keys present: " + ", ".join(f"{n}={'yes' if v else 'NO'}" for n, v in (("Bitget", API_KEY and API_SECRET and API_PASSPHRASE), ("Telegram", TG_TOKEN and TG_CHAT_ID), ("Groq buy approval", GROQ_KEY), ("Gemini", GEMINI_KEY))))
-    parts.append(f"switches SELL_LEFTOVERS={int(SELL_LEFTOVERS)} ADOPT_UNTRACKED={int(ADOPT_UNTRACKED)} STARTUP_CLEAN={int(STARTUP_CLEAN)} workers={SCAN_WORKERS}@{SCAN_RPS:g}rps")
+    parts.append(f"switches SELL_LEFTOVERS={int(SELL_LEFTOVERS)} ADOPT_UNTRACKED={int(ADOPT_UNTRACKED)} STARTUP_CLEAN={int(STARTUP_CLEAN)} workers={SCAN_WORKERS}@{SCAN_RPS:g}rps caps=pullback:{PULLBACK_MAX_CANDIDATES}/momentum:{MOMENTUM_MAX_CANDIDATES}")
     return "; ".join(parts)
 
 def ping_problem():
@@ -2116,10 +2274,12 @@ def health_text():
     except Exception as e: L.append(f"Bitget API 🔴 {str(e)[:60]}")
     pp = ping_problem(); lp = STATE.get("last_ping")
     L.append("UptimeRobot " + ("🔴 " + pp if pp else (f"🟢 last ping {int(now - lp)}s ago · {STATE.get('pings', 0)} pings" if lp else "⚪ not on Render / no ping yet")))
-    L.append(f"Uptime {int((now - STARTED)/3600)}h{int((now - STARTED)/60)%60:02d}m · DB {'persistent' if DB_PATH.startswith('/var/data') else 'ephemeral (resets on deploy)'}")
+    L.append(f"Uptime {int((now - STARTED)/3600)}h{int((now - STARTED)/60)%60:02d}m · DB {'persistent' if DB_PERSISTENT else 'ephemeral (resets on deploy)'}")
     try: kv_get("x"); L.append("Database 🟢 ok")
     except Exception as e: L.append(f"Database 🔴 {str(e)[:50]}")
     L.append(f"Trading {'PAUSED' if BOT_PAUSED else 'active'} · breaker {'🛑 TRIPPED' if STATE['breaker'] else 'ok'} · errors {len(STATE['errors'])}/{BREAKER_ERRORS} · rate-limit {len(STATE['rl'])}/h")
+    scan_age = int(now - STATE.get("scan_started", now)) if STATE.get("scan_running") else None
+    L.append("Scanner " + (f"🟡 running {scan_age}s" if scan_age is not None else (f"🟢 last finished {int(now - STATE['scan_finished'])}s ago" if STATE.get("scan_finished") else "⚪ waiting for first cycle")))
     L.append("")
     L.append("AI HEALTH (one AI is enough for buy advice)")
     for n in (BUY_AI_NAME,) + AI_NAMES:
@@ -2236,8 +2396,15 @@ def handle_command(txt):
     elif cmd == "/balance":
         try: send_alert(f"💰 Free USDT: ${exchange.fetch_balance()['free'].get('USDT', 0):.2f}")
         except Exception as e: send_alert(f"❌ {str(e)[:150]}")
-    elif cmd == "/pause": BOT_PAUSED = True; send_alert("⏸ Paused.")
-    elif cmd == "/resume": BOT_PAUSED = False; STATE["breaker"] = False; STATE["errors"] = []; send_alert("▶️ Resumed.")
+    elif cmd == "/pause":
+        with EXEC_LOCK:
+            BOT_PAUSED = True; kv_set("bot_paused", "1")
+        send_alert("⏸ Paused. This state survives a restart.")
+    elif cmd == "/resume":
+        with EXEC_LOCK:
+            BOT_PAUSED = False; STATE["breaker"] = False; STATE["errors"] = []
+            kv_set("bot_paused", "0"); kv_set("circuit_breaker", "0")
+        send_alert("▶️ Resumed. Pause and breaker states cleared by explicit command.")
     elif cmd == "/break":
         PENDING.update(action="/break", t=time.time())
         send_alert("⚠️ Send /confirm within 2 min to sell everything and pause.")
@@ -2248,11 +2415,13 @@ def handle_command(txt):
             else: send_alert("Unknown pending action.")
         else: send_alert("Nothing to confirm.")
     elif cmd == "/buy":
-        if not daily_loss_allowed(): send_alert("🛑 Buy blocked by daily loss protection (realised + unrealised PnL).", layer="out"); return
+        if not trading_allowed(): send_alert("🛑 Buy blocked: pause, circuit breaker or daily loss protection is active.", layer="out"); return
         parts = arg.upper().split()
         if len(parts) < 1: send_alert("Usage: /buy COIN"); return
         sym = f"{parts[0]}/USDT"
         if sym not in exchange.markets: send_alert(f"No {sym} market."); return
+        if any(p["symbol"] == sym for p in get_positions()): send_alert(f"⚠️ {sym} is already tracked; additional buys are blocked to protect position accounting."); return
+        if len(get_positions()) >= MAX_OPEN_POSITIONS: send_alert(f"⚠️ Maximum open positions reached ({MAX_OPEN_POSITIONS})."); return
         try:
             t = exchange.fetch_ticker(sym)
             ok, fails, rsi = gate_check(sym, t)
@@ -2398,9 +2567,27 @@ def analyze_coin(sym):
             f"🏆 Verdict: {joint}\n━━━━━━━━━━━━━━━━━\n"
             f"Price ${t.get('last', 0):.6g} | 24h {t.get('percentage', 0):+.1f}% | RSI {rsi if rsi is not None else 'N/A'}")
 
+# ---------------- BACKGROUND SCAN CYCLE ----------------
+def _scan_cycle_bg():
+    """Keep slow market-universe scans off the position-management heartbeat."""
+    _L.ctx = "scan"  # route every scanner request through the shared rate-limited scan client
+    try:
+        scan_and_buy()
+        momentum_scan()
+        scan_and_buy_momentum()
+    except Exception as e:
+        log(f"scan cycle error: {e}"); note_error("scan_cycle", e)
+    finally:
+        STATE["scan_running"] = False
+        STATE["scan_finished"] = time.time()
+        _L.ctx = None
+
 # ---------------- MAIN ENGINE ----------------
 def run_bot():
     init_db(); exchange.load_markets()
+    daily_row()  # capture the UTC-day baseline before adoption or automated trading
+    if not DB_PERSISTENT:
+        send_alert("⚠️ DATABASE STORAGE WARNING: configure a Render persistent disk and set RENDER_DISK_PATH=/var/data (or DB_PATH=/var/data/sniper.db); otherwise deploy/restart can erase positions, PnL and safety state.", layer="alert")
     if SELL_LEFTOVERS: sell_existing_coins()
     elif ADOPT_UNTRACKED: adopt_untracked()
     if STARTUP_CLEAN and not kv_get("disp_mid") and not kv_get("alert_mid"):
@@ -2416,14 +2603,17 @@ def run_bot():
                 manage_positions(); verify_stops()
                 if STATE.pop("force_scan", False): last_scan = 0; STATE["momentum_last_scan"] = 0
                 if DOCTOR_SECONDS and time.time() - last_doc >= DOCTOR_SECONDS:
-                    last_doc = time.time(); threading.Thread(target=_doctor_bg, daemon=True).start()   # AI health + doctor, off the trading thread
+                    last_doc = time.time(); threading.Thread(target=_doctor_bg, daemon=True).start()
                 if AUDIT_SECONDS and time.time() - last_audit >= AUDIT_SECONDS:
-                    last_audit = time.time(); audit_and_heal()   # self-audit and repair on a timer
-                if time.time() - last_scan >= SCAN_SECONDS:
-                    last_scan = time.time()
-                    scan_and_buy()               # pullback (BTC gated)
-                    momentum_scan()              # refresh momentum cache
-                    scan_and_buy_momentum()      # momentum (RS gated, BTC optional)
+                    last_audit = time.time(); audit_and_heal()
+            # Never let a slow scanner delay the next 20-second position/stop-management cycle.
+            if time.time() - last_scan >= SCAN_SECONDS:
+                last_scan = time.time()
+                if not STATE.get("scan_running"):
+                    STATE["scan_running"] = True; STATE["scan_started"] = time.time()
+                    threading.Thread(target=_scan_cycle_bg, daemon=True).start()
+                else:
+                    _scan_note("engine", "previous scan cycle still running; overlapping scan prevented")
         except Exception as e: log(f"Loop Error: {e}")
         time.sleep(LOOP_SECONDS)
 
