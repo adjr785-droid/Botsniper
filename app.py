@@ -1405,7 +1405,7 @@ def exit_position(p, price, why, qty=None):
         if remaining > max(1e-12, old_qty * 1e-8) and remaining * px >= 1.0:      # a leftover under $1 is dust: close the position instead of tracking it (it would later be logged as a phantom "exchange stop")
             update_position(sym, quantity=remaining, entry_fee_usdt=max(0.0, entry_fee_total - entry_fee_alloc))
         else: remove_position(sym, why)
-        send_alert(f"{'🟢' if pnl >= 0 else '🔴'} *EXIT:* {why} {sym}\nSold @ {px:.6g} | Net PnL ${pnl:.2f} (entry fee ${entry_fee_alloc:.4f}, exit fee ${exit_fee:.4f})", layer="alert")
+        send_alert(f"{'🟢' if pnl >= 0 else '🔴'} *EXIT:* {why} {sym}\nSold @ {px:.6g} | Net PnL {pnl:+.2f} USDT (entry fee ${entry_fee_alloc:.4f}, exit fee ${exit_fee:.4f})", layer="alert")
 
 def closed_stop_fill(p):
     """Retrieve actual Bitget trigger-sell fill and fees; use a disclosed stop-price estimate only if history is unavailable."""
@@ -1459,7 +1459,7 @@ def _manage_positions_locked():
                 if pnl < 0: kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
                 remove_position(sym, "exchange stop")
                 tag = "actual exchange fill" if exact else "ESTIMATE: Bitget fill history unavailable; slippage may differ"
-                send_alert(f"🔴 *EXCHANGE STOP* {sym}\nExit {fill_px:.8g} | Net PnL ${pnl:+.2f} (entry fee ${entry_fee_alloc:.4f}, exit fee ${exit_fee:.4f})\n{tag}", layer="alert"); continue
+                send_alert(f"🔴 *EXCHANGE STOP* {sym}\nExit {fill_px:.8g} | Net PnL {pnl:+.2f} USDT (entry fee ${entry_fee_alloc:.4f}, exit fee ${exit_fee:.4f})\n{tag}", layer="alert"); continue
 
             peak = max(p['peak_price'] or p['entry_price'], price)
             if peak != p['peak_price']: update_position(sym, peak_price=peak)
@@ -1945,13 +1945,13 @@ def holdings_text():
         if p:
             pnl = (price - p['entry_price']) * amount
             tag = " 🚀" if p.get('kind') == 'momentum' else ""
-            l2 = f"{tag}{(price/p['entry_price']-1)*100:+.2f}% (${pnl:+.2f}) | Entry {p['entry_price']:.6g} | Stop {p['stop_loss']:.6g}"
+            l2 = f"{tag}{(price/p['entry_price']-1)*100:+.2f}% ({pnl:+.2f} USDT) | Entry {p['entry_price']:.6g} | Stop {p['stop_loss']:.6g}"
         else: l2 = "Not tracked by the bot"
         lines += [f"{'🟢' if p and price >= p['entry_price'] else '⚪'} {coin} ${val:.2f}", l2, f"RSI {rsi:.0f} | ➜ {v}" if rsi is not None else f"➜ {v}", ""]
     d = daily_row(); r = ngn_rate()
     head = lines[:2 + (1 if PAPER["on"] else 0)]
     summary = [f"Total: ${free + coins_val:,.2f}{_ngn(free + coins_val, r)}", f"Cash: ${free:,.2f}", f"Coins: ${coins_val:,.2f}",
-               f"Today's PnL: {'+' if d['pnl'] >= 0 else '-'}${abs(d['pnl']):,.2f}"] + ([f"Rate: $1 = ₦{r:,.0f}"] if r else []) + ["━━━━━━━━━━"]
+               f"Today's PnL: {d['pnl']:+,.2f} USDT"] + ([f"Rate: $1 = ₦{r:,.0f}"] if r else []) + ["━━━━━━━━━━"]
     return "\n".join(head + summary + lines[len(head):])
 
 def _px(p): return f"{p:,.2f}" if p >= 100 else (f"{p:.4f}" if p >= 0.1 else f"{p:.6f}")
@@ -2202,7 +2202,7 @@ def stats_text():
     c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM trades")]; c.close()
     if not rows: return "📊 No closed trades yet."
     wins = [r for r in rows if r['pnl'] > 0]; tot = sum(r['pnl'] for r in rows)
-    return f"📊 STATS\nTrades {len(rows)} | Win rate {len(wins)/len(rows)*100:.0f}%\nTotal PnL ${tot:+.2f}"
+    return f"📊 STATS\nTrades {len(rows)} | Win rate {len(wins)/len(rows)*100:.0f}%\nTotal PnL {tot:+.2f} USDT"
 
 def system_text():
     d = daily_row()
@@ -2215,7 +2215,7 @@ def system_text():
             f"Pullback: {pb_state}\n"
             f"Momentum: {mo_state}\n"
             f"BTC filter: {'BLOCKING' if STATE['btc_blocked'] else 'ok'}\n"
-            f"Open {len(get_positions())}/{MAX_OPEN_POSITIONS} | Today PnL ${d['pnl']:+.2f}\n"
+            f"Open {len(get_positions())}/{MAX_OPEN_POSITIONS} | Today PnL {d['pnl']:+.2f} USDT\n"
             f"Momentum buys: {momo_today}/{MOMENTUM_MAX_PER_DAY}\n"
             f"Chat: {'ON' if STATE.get('chat_mode') else 'off'} · {chat_len} messages")
 
@@ -2591,7 +2591,7 @@ def system_snapshot():
     except Exception as e: L.append(f"ACCOUNT unreadable: {str(e)[:70]}")
     try:
         d = daily_row()
-        L.append(f"TODAY pnl ${d['pnl']:+.2f} (start equity ${d['start_equity']:.2f}, loss limit {DAILY_LOSS_LIMIT_PCT}%) | trading {'PAUSED' if BOT_PAUSED else 'active'} | breaker {'TRIPPED' if STATE['breaker'] else 'ok'}")
+        L.append(f"TODAY PnL {d['pnl']:+.2f} USDT (start equity ${d['start_equity']:.2f}, loss limit {DAILY_LOSS_LIMIT_PCT}%) | trading {'PAUSED' if BOT_PAUSED else 'active'} | breaker {'TRIPPED' if STATE['breaker'] else 'ok'}")
     except Exception as e: L.append(f"TODAY unreadable: {str(e)[:50]}")
     pl = []
     for p in get_positions():
@@ -2882,9 +2882,10 @@ def execute_manual_buy(sym, amount_usdt=None):
     with EXEC_LOCK:
         if sym not in exchange.markets or not exchange.markets[sym].get("active", True):
             raise ValueError(f"{sym} is not an active exchange market")
-        if any(p["symbol"] == sym for p in get_positions()):
-            raise ValueError(f"{sym} is already tracked; duplicate manual buys are blocked")
-        if len(get_positions()) >= MAX_OPEN_POSITIONS:
+        cur = next((p for p in get_positions() if p["symbol"] == sym), None)
+        if cur and cur.get("kind") != "manual":
+            raise ValueError(f"{sym} is already tracked by the bot's own strategy; DCA is only for coins you bought with /buy")
+        if not cur and len(get_positions()) >= MAX_OPEN_POSITIONS:
             raise ValueError(f"Maximum open positions reached ({MAX_OPEN_POSITIONS})")
         t = exchange.fetch_ticker(sym); price = float(t.get("last") or 0)
         if price <= 0: raise ValueError("Live price unavailable")
@@ -2913,13 +2914,23 @@ def execute_manual_buy(sym, amount_usdt=None):
         entry_fee, fee_estimated = order_fee_usdt(order, sym, px, filled, with_meta=True)
         sl = px * (1 - STOP_LOSS_PCT / 100)
         add_position(sym, px, qty, sl, kind="manual", entry_fee_usdt=entry_fee, entry_fee_estimated=fee_estimated)
+        old_qty, old_entry = (float(cur["quantity"]), float(cur["entry_price"])) if cur else (0.0, 0.0)
+        if cur:        # DCA: one position, average entry, one stop sized for the whole amount
+            now_p = next(p for p in get_positions() if p["symbol"] == sym)
+            qty = float(now_p["quantity"]); avg = float(now_p["entry_price"])
+            sl = float(now_p["stop_loss"]) if cur.get("tp1_done") else avg * (1 - STOP_LOSS_PCT / 100)
+            update_position(sym, stop_loss=sl)
+            try: cancel_orders(sym); time.sleep(1)
+            except Exception as e: log(f"DCA cancel old stop {sym}: {e}")
         stop_ok = False
         try:
             place_stop(sym, qty, sl); time.sleep(1); stop_ok = bool(stop_open(sym, qty, sl))
         except Exception as e: log(f"manual stop placement {sym}: {e}")
     # The order and portfolio sync complete before AI is contacted; AI cannot delay or veto execution.
     advice, advice_reason = manual_ai_comment(sym, t)
-    send_alert(f"🟢 MANUAL BUY SYNCED: {sym}\nSpent ${spend:.2f} @ {px:.8g}\nPortfolio position created and included in automatic monitoring.\nExchange stop {'✅ verified' if stop_ok else '⚠️ verification pending'} @ {sl:.8g}\n🧠 AI view: {advice} — {advice_reason}\nAI advice is informational; it did not block this manual order.", layer="alert")
+    head = (f"🟢 MANUAL DCA ADDED: {sym}\nAdded ${spend:.2f} @ {px:.8g}\nPosition now {qty:.6g} coins, average entry {avg:.8g} (was {old_entry:.8g})\n" if cur
+            else f"🟢 MANUAL BUY SYNCED: {sym}\nSpent ${spend:.2f} @ {px:.8g}\nPortfolio position created and included in automatic monitoring.\n")
+    send_alert(head + f"Exchange stop {'✅ verified' if stop_ok else '⚠️ verification pending'} @ {sl:.8g}\n🧠 AI view: {advice} — {advice_reason}\nAI advice is informational; it did not block this manual order.", layer="alert")
     return True
 
 def review_manual_positions():
@@ -3056,7 +3067,7 @@ def shortcut_screen(slot=None, mid=None):
     show(f"⌨️ Pick shortcut for slot {slot}", inline(rows), None, mid)
 
 # ---- screens ----
-def _fmt_money(v): return f"${v:+,.2f}"
+def _fmt_money(v): return f"{v:+,.2f} USDT"
 
 def positions_text():
     pos = get_positions()
@@ -3078,7 +3089,7 @@ def positions_text():
 def history_text(n=10):
     c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM trades ORDER BY ts DESC LIMIT ?", (n,))]; c.close()
     if not rows: return "🧾 TRADE HISTORY\nNo closed trades yet."
-    head = f"{'When':<11} {'Coin':<6} {'PnL$':>7}  Reason"
+    head = f"{'When':<11} {'Coin':<6} {'PnL USDT':>8}  Reason"
     body = "\n".join(f"{time.strftime('%d%b %H:%M', time.gmtime(r['ts'] + 3600)):<11} {r['symbol'].split('/')[0][:6]:<6} {r['pnl']:>+7.2f}  {str(r['reason'])[:14]}" for r in rows)
     return "🧾 <b>TRADE HISTORY</b> (last " + str(len(rows)) + ", UTC+1)\n<pre>" + html.escape(head + "\n" + body) + "</pre>"
 
