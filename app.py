@@ -220,7 +220,7 @@ def raw_send(msg, kb=None, mode=None):
     r = tg_api("sendMessage", body)
     return (r.get("result") or {}).get("message_id") if r.get("ok") else None
 
-def nav_kb(): return inline([[("📋 Menu", "m:main"), ("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0"), ("⚙️ System", "sys:panel")]])
+def nav_kb(): return inline([[("📋 Menu", "m:main"), ("💼 Portfolio", "pf:r"), ("🛒 Buy advice", "mk:0"), ("⚙️ System", "sys:panel")]])
 def alert_kb(page=0, n=1):
     """One slim row: older / page / newer / clear. Navigation to Menu etc. lives on the Output layer, so the two layers stay short."""
     row = []
@@ -323,7 +323,7 @@ def keyboard_alive():
 def ensure_keyboard(force=False):
     """Install the bottom keyboard (Menu + 2 shortcuts) on a permanent carrier message at the top of the chat.
     Clean-ups and Clear chat never delete it, and it is re-created whenever it is missing."""
-    ver = "k4:" + ",".join(get_shortcuts())
+    ver = "k5:" + ",".join(get_shortcuts())
     if not force and kv_get("kb_ver") == ver and keyboard_alive(): return
     old = kv_get("kb_mid"); mid = raw_send(KB_TEXT, keyboard())
     if not mid: return
@@ -438,7 +438,7 @@ def clear_chat():
     keep = _layer_ids(); ids = [i for i in ids if i not in keep]
     _del_many(ids); sweep_chat(); restore_layers()
     show(f"🧹 Chat cleared — {len(ids)} chat messages deleted, AI memory reset ({n_mem}).\n(Telegram only lets bots delete messages from the last 48h.)",
-         inline([[("⚙️ System", "sys:panel"), ("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0")]]))
+         inline([[("⚙️ System", "sys:panel"), ("💼 Portfolio", "pf:r"), ("🛒 Buy advice", "mk:0")]]))
 
 def split_pages(text, size=None, lines=None, html_mode=False):
     """Split into screens of at most `size` chars / `lines` lines. In HTML mode an open <pre> block is closed and re-opened across pages."""
@@ -516,7 +516,7 @@ def _cb_label(data):
             for lab, cb in items:
                 if cb == data: return lab.split(" ", 1)[-1]
     except NameError: pass
-    if data.startswith(("mk:", "mkr:")): return ["Gainers", "Losers", "Market gates", "BTC filter", "Buy list", "Entry timing"][int(data.split(":")[1]) % 6] if data.split(":")[1].isdigit() else "Markets"
+    if data.startswith(("mk:", "mkr:")): return "Buy advice"
     if data.startswith("analyze:"): return "Analysis of " + data.split(":", 1)[1].upper()
     if data.startswith("sy:"): return "Selling " + data[3:].upper()
     if data.startswith("by:"): return "Buying " + data.split(":")[1].upper()
@@ -1015,6 +1015,7 @@ def _buy_primary(prompt, timeout=20):
         try:
             r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
                               json={"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.2}, timeout=timeout)
+            note_limits(BUY_AI_NAME, r)
             if not r.ok: raise RuntimeError(_api_error(r))
             text = (r.json()["choices"][0]["message"]["content"] or "").strip()
             if not text: raise RuntimeError("empty reply")
@@ -1032,7 +1033,7 @@ def _buy_fallback(prompt):
     now = time.time(); rank = {"🟢": 0, "🟡": 1, "🔴": 2, "⚪": 3}
     def dead(n):
         d = (STATE.get("ai") or {}).get(n) or {}
-        return d.get("streak", 0) >= 3 and now - d.get("last_err_t", 0) < 300
+        return throttled(n) or (d.get("streak", 0) >= 3 and now - d.get("last_err_t", 0) < 300)
     voices = sorted(chat_voices(), key=lambda v: rank.get(ai_state(v[0])[0], 2))
     for name, fn in ([v for v in voices if not dead(v[0])] or voices):
         t0 = time.time()
@@ -1046,6 +1047,9 @@ def _buy_fallback(prompt):
 def buy_ai(prompt, timeout=20):
     """ONE AI is active at a time. Primary = Groq GPT-OSS; if it is down, Qwen / Gemini / GPT-OSS(chat) take over automatically.
     Only when EVERY AI is down does buy advice fail (and the bot then safely skips the buy)."""
+    if throttled(BUY_AI_NAME):                                    # primary is resting near its limit: a backup serves first
+        text = _buy_fallback(prompt)
+        if text: return text
     try:
         text = _buy_primary(prompt, timeout); _note_served(BUY_AI_NAME); return text
     except Exception as primary_err:
@@ -1945,9 +1949,10 @@ def holdings_text():
         if p:
             pnl = (price - p['entry_price']) * amount
             tag = " 🚀" if p.get('kind') == 'momentum' else ""
-            l2 = f"{tag}{(price/p['entry_price']-1)*100:+.2f}% ({pnl:+.2f} USDT) | Entry {p['entry_price']:.6g} | Stop {p['stop_loss']:.6g}"
-        else: l2 = "Not tracked by the bot"
-        lines += [f"{'🟢' if p and price >= p['entry_price'] else '⚪'} {coin} ${val:.2f}", l2, f"RSI {rsi:.0f} | ➜ {v}" if rsi is not None else f"➜ {v}", ""]
+            top = f"{'🟢' if price >= p['entry_price'] else '🔴'} {coin}{tag} · Live total ${val:,.2f} ({(price/p['entry_price']-1)*100:+.2f}%, {pnl:+.2f} USDT)"
+            ent, stp = f"{p['entry_price']:.6g}", f"{p['stop_loss']:.6g}"
+        else: top, ent, stp = f"⚪ {coin} · Live total ${val:,.2f} (not tracked by the bot)", "—", "—"
+        lines += [top, f"Entry: {ent}", f"Stop: {stp}", f"Qty: {amount:.8g}", f"RSI {rsi:.0f} | ➜ {v}" if rsi is not None else f"➜ {v}", ""]
     d = daily_row(); r = ngn_rate()
     head = lines[:2 + (1 if PAPER["on"] else 0)]
     summary = [f"Total: ${free + coins_val:,.2f}{_ngn(free + coins_val, r)}", f"Cash: ${free:,.2f}", f"Coins: ${coins_val:,.2f}",
@@ -2006,7 +2011,7 @@ def entry_timing(sym, ticker=None, force=False):
             label = "NEUTRAL"
             reason = "trend or confirmation incomplete"
         result = {"label": label, "reason": reason, "rsi": rsi, "extension": extension,
-                  "impulse": impulse, "change24": change24, "price": price}
+                  "impulse": impulse, "change24": change24, "price": price, "ma5": ma5, "ma10": ma10, "ma20": ma20}
         _ENTRY_TIMING_CACHE[sym] = (time.time(), result)
         return result
     except Exception as e:
@@ -2048,7 +2053,7 @@ def entry_timing_page(force=False):
             + f"\nManual buy protection: blocks confirmed 1h RSI ≥ {MANUAL_OVERBOUGHT_RSI:.0f}.")
 
 def markets_page(n, force=False):
-    n %= len(MK_PAGES); hdr = f"🔎 <b>MARKETS</b> · {n+1}/{len(MK_PAGES)}"
+    n = 4; hdr = "🛒 <b>BUY ADVICE</b>"          # the Market screen shows buy advice only (no gainers / losers / gates / BTC / timing tables)
     try:
         if n == 0: return hdr + "\n" + _table("📈 Gainers", sorted([r for r in market_rows(force) if r[1] > 0], key=lambda r: r[1], reverse=True)[:8])
         if n == 1: return hdr + "\n" + _table("📉 Losers", sorted([r for r in market_rows(force) if r[1] < 0], key=lambda r: r[1])[:8])
@@ -2125,8 +2130,7 @@ def monitor_text():
     return f"🛰 <b>COIN MONITOR</b> · {ago}m ago · {m['scored']}/{m['n']} scored\n<pre>{html.escape(head + chr(10) + body)}</pre>"
 
 def mk_kb(n):
-    n %= len(MK_PAGES); p, q = (n - 1) % len(MK_PAGES), (n + 1) % len(MK_PAGES)
-    rows = [[("◀ " + MK_PAGES[p], f"mk:{p}"), (f"{n+1}/{len(MK_PAGES)}", f"mk:{n}"), (MK_PAGES[q] + " ▶", f"mk:{q}")]]
+    n = 4; rows = []
     if n == 4:
         held = {p['symbol'] for p in get_positions()}
         buys = [r for r in (STATE.get("momentum") or []) if _is_buy_advice(r) and r["sym"] not in held]
@@ -2159,7 +2163,7 @@ def gates_text():
     bt = STATE.get("btc")
     return f"{line}\n{head}\n{body}" + (f"\n₿ RSI {bt[0]:.0f} {'BLOCKING' if STATE['btc_blocked'] else 'ok'}" if bt else "")
 
-def show_markets(n=0, mid=None, force=False): show(markets_page(n, force), mk_kb(n), "HTML", mid)
+def show_markets(n=0, mid=None, force=False): show(markets_page(4, force), mk_kb(4), "HTML", mid)
 def show_portfolio(mid=None): show(holdings_text(), inline([[("🔄 Refresh", "pf:r"), ("⚙️ System", "sys:panel")]]), None, mid)
 
 def momentum_text():
@@ -2227,7 +2231,7 @@ def system_panel(mid=None):
         [("🛠 Fix AIs", "sys:fixai")],
         [("💬 Chat", "sys:chat"), ("🧹 Clear chat", "chat:new")],
         [("🛑 Break", "sys:break")],
-        [("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0")],
+        [("💼 Portfolio", "pf:r"), ("🛒 Buy advice", "mk:0")],
     ]), None, mid)
 
 def audit_system():
@@ -2499,6 +2503,12 @@ def repair_ai(slot, force=False):
 
 def repair_all(manual=False):
     out = []
+    for slot, (name, _, _) in AI_SLOTS.items():                          # limit guard: an AI near its quota gets a fresh model
+        d = (STATE.get("ai_limits") or {}).get(name) or {}
+        if d.get("rpd") is not None and d["rpd"] <= LIMIT_WARN_PCT and time.time() - d.get("t", 0) < 3600 or (manual and throttled(name)):
+            st, msg = limit_fix(slot, f"{d.get('pct', 0):.0f}% quota left" if d else "rate limit"); out.append((st, msg))
+            if st in ("fixed", "failed"):
+                rp = STATE.setdefault("repairs", []); rp.append((time.time(), msg)); del rp[:-8]
     for slot, (name, _, _) in AI_SLOTS.items():
         d = (STATE.get("ai") or {}).get(name) or {}
         if manual or d.get("streak", 0) >= 2 or (slot == "buy" and d.get("streak", 0) >= 1):
@@ -2523,6 +2533,96 @@ def repair_async(name):
                 rp = STATE.setdefault("repairs", []); rp.append((time.time(), msg)); del rp[:-8]; _report_repairs([(st, msg)])
         except Exception as e: log(f"repair err {e}")
     threading.Thread(target=run, daemon=True).start()
+
+# ---------------- AI LIMIT GUARD (built into AI repair) ----------------
+# Watches every AI call. Groq tells us how much of its quota is left (response headers); Gemini only says "429", so its calls are counted per minute.
+# An AI near its limit is rested (other AIs serve meanwhile) and, if its daily quota is nearly gone or it keeps hitting 429, repair switches it to another live model (quotas are per model).
+LIMIT_WARN_PCT = float(os.getenv("AI_LIMIT_WARN_PCT", "15"))      # act when this % (or less) of a quota is left
+GEMINI_RPM = int(os.getenv("GEMINI_RPM", "10"))                     # Gemini free-tier requests per minute; warns at 80% of it
+LIMIT_SWITCH_COOLDOWN = 900
+_LIM_RE = re.compile(r"429|rate.?limit|quota|too many|resource.?exhausted", re.I)
+
+def _slot_of(name): return next((k for k, v in AI_SLOTS.items() if v[0] == name), None)
+
+def _dur_s(v):
+    """'2m59.56s' / '7.66s' / '1h2m' -> seconds."""
+    try:
+        t = 0.0
+        for n, u in re.findall(r"([\d.]+)(ms|h|m|s)", str(v)): t += float(n) * {"h": 3600, "m": 60, "s": 1, "ms": 0.001}[u]
+        return t
+    except Exception: return 0.0
+
+def throttled(name):
+    return (STATE.get("ai_throttle") or {}).get(name, 0) > time.time()
+
+def note_limits(name, r):
+    """Called after every Groq reply: store how much quota is left and react when it is low."""
+    try:
+        h = r.headers
+        def num(k):
+            try: return float(h.get(k))
+            except Exception: return None
+        rq, rl, tq, tl = num("x-ratelimit-remaining-requests"), num("x-ratelimit-limit-requests"), num("x-ratelimit-remaining-tokens"), num("x-ratelimit-limit-tokens")
+        if rl is None and tl is None: return
+        rpd = (rq / rl * 100) if rq is not None and rl else None
+        tpm = (tq / tl * 100) if tq is not None and tl else None
+        pct = min(x for x in (rpd, tpm) if x is not None)
+        reset = max(_dur_s(h.get("x-ratelimit-reset-requests")) if rpd is not None and rpd <= LIMIT_WARN_PCT else 0, _dur_s(h.get("x-ratelimit-reset-tokens")) if tpm is not None and tpm <= LIMIT_WARN_PCT else 0)
+        STATE.setdefault("ai_limits", {})[name] = {"t": time.time(), "pct": pct, "rpd": rpd, "tpm": tpm, "reset": reset or 60, "model": model_for(_slot_of(name) or "", "")}
+        if pct <= LIMIT_WARN_PCT: check_limit(name, f"only {pct:.0f}% of its {'daily requests' if rpd is not None and rpd <= LIMIT_WARN_PCT else 'per-minute tokens'} left")
+    except Exception as e: log(f"limit note err {e}")
+
+def note_call_rate(name):
+    """Gemini gives no quota headers: count its calls in the last minute."""
+    now = time.time(); c = STATE.setdefault("call_t", {}).setdefault(name, []); c.append(now); c[:] = [x for x in c if now - x < 60]
+    if GEMINI_RPM and len(c) >= max(1, int(GEMINI_RPM * 0.8)): check_limit(name, f"{len(c)} calls in the last minute (limit ~{GEMINI_RPM})", reset=60)
+
+def check_limit(name, why, reset=None):
+    """An AI is near / at its limit: rest it so the others serve, and ask repair for a fresh model when the quota is nearly gone."""
+    now = time.time(); d = (STATE.get("ai_limits") or {}).get(name) or {}
+    hits = STATE.setdefault("lim_hits", {}).setdefault(name, []); hits.append(now); hits[:] = [x for x in hits if now - x < 600]
+    wait = min(max(float(reset or d.get("reset") or 60), 30), 1800)
+    if not throttled(name): STATE.setdefault("ai_throttle", {})[name] = now + wait
+    daily_low = d.get("rpd") is not None and d["rpd"] <= LIMIT_WARN_PCT
+    slot = _slot_of(name)
+    if slot and (daily_low or len(hits) >= 3): limit_fix_async(slot, why)
+    elif now - STATE.setdefault("lim_alert", {}).get(name, 0) > 1800:
+        STATE["lim_alert"][name] = now
+        send_alert(f"🟠 AI LIMIT: {name} is near its limit ({why}). It rests for {int(wait)}s; the other AIs serve meanwhile.", layer="alert")
+
+def limit_fix(slot, why):
+    """Switch the slot to another live model (separate quota). Returns (status, message)."""
+    name, provider, _ = AI_SLOTS[slot]
+    if not (GEMINI_KEY if provider == "gemini" else GROQ_KEY): return "skip", f"{name}: no key set"
+    last = STATE.setdefault("lim_switch_t", {})
+    if time.time() - last.get(slot, 0) < LIMIT_SWITCH_COOLDOWN: return "skip", f"{name}: switched recently"
+    last[slot] = time.time()
+    cur = (_current_models(slot) or [""])[0]
+    try: ids = list_models(provider)
+    except Exception as e: return "failed", f"{name}: near limit ({why}) but cannot list models ({str(e)[:60]})"
+    for m in [x for x in rank_models(slot, ids) if x != cur][:6]:
+        if _probe_model(provider, m):
+            set_model(slot, m); (STATE.get("ai_limits") or {}).pop(name, None); (STATE.get("ai_throttle") or {}).pop(name, None); STATE.get("lim_hits", {}).pop(name, None)
+            return "fixed", f"{name}: near its limit ({why}) -> switched model {cur or '?'} -> {m} (fresh quota)"
+    return "failed", f"{name}: near its limit ({why}); no other working model, resting it until the quota resets"
+
+def limit_fix_async(slot, why):
+    def run():
+        try:
+            st, msg = limit_fix(slot, why)
+            if st in ("fixed", "failed"):
+                rp = STATE.setdefault("repairs", []); rp.append((time.time(), msg)); del rp[:-8]; send_alert("🛠 AI LIMIT FIX\n" + ("✅ " if st == "fixed" else "⚠️ ") + msg, layer="alert")
+        except Exception as e: log(f"limit fix err {e}")
+    threading.Thread(target=run, daemon=True).start()
+
+def limit_lines():
+    out = []
+    for n in (BUY_AI_NAME,) + AI_NAMES:
+        d = (STATE.get("ai_limits") or {}).get(n); g = (STATE.get("call_t") or {}).get(n)
+        if throttled(n): out.append(f"🟠 {n}: resting {int((STATE['ai_throttle'][n] - time.time()))}s (near limit)")
+        elif d and time.time() - d["t"] < 3600: out.append(f"{'🟡' if d['pct'] <= 2 * LIMIT_WARN_PCT else '🟢'} {n}: {d['pct']:.0f}% quota left")
+        elif g and "Gemini" in n: out.append(f"🟢 {n}: {len([x for x in g if time.time() - x < 60])}/{GEMINI_RPM} calls this minute")
+    return out
 
 # ---------------- AI AWARENESS · HEALTH · DOCTOR ----------------
 DOCTOR_SECONDS = int(os.getenv("DOCTOR_SECONDS", "900"))      # AI health probe + doctor round (0 = off)
@@ -2549,7 +2649,8 @@ def ai_note(name, ok, ms=0, err=None):
     if ok: d["ok"] += 1; d["streak"] = 0; d["last_ok"] = time.time(); d["ms"] = int(ms)
     else:
         d["fail"] += 1; d["streak"] += 1; d["last_err"] = _friendly_err(err); d["last_err_t"] = time.time()
-        if _model_gone(err): repair_async(name)                  # model retired / not found -> self-repair starts at once
+        if _LIM_RE.search(str(err or "")): check_limit(name, "rate limit hit")
+        elif _model_gone(err): repair_async(name)                  # model retired / not found -> self-repair starts at once
 
 AI_NAMES = ("🧠 Groq · Qwen", "✨ Gemini", "⚡ Groq · GPT-OSS")     # the chat / doctor AIs; buy advice uses BUY_AI_NAME on its own
 
@@ -2773,6 +2874,8 @@ def health_text():
         i, t = ai_state(n); L.append(f"{i} {n}: {t}")
         d = (STATE.get("ai") or {}).get(n)
         if d and d["streak"] > 0 and d["last_err"]: L.append(f"   ↳ {d['last_err']}")
+    ll = limit_lines()
+    if ll: L += ["AI LIMITS (auto-fix switches model near the limit)"] + ["  " + x for x in ll]
     au = STATE.get("audit"); dc = STATE.get("doctor")
     L.append("")
     L.append("Audit: " + (f"{_ago(au['t'])} · {len(au['fixed'])} repaired · {len(au['open'])} open" if au else "not run yet"))
@@ -2790,11 +2893,12 @@ def chat_context():
     bt = STATE.get("btc"); d = daily_row()
     return (f"Open positions: {'; '.join(lines) or 'none'}. Today PnL ${d['pnl']:+.2f}. BTC: " + (f"RSI {bt[0]:.0f}, 1h {bt[1]:+.1f}%, filter {'BLOCKING' if STATE['btc_blocked'] else 'ok'}" if bt else "n/a"))
 
-def groq_voice(model):
+def groq_voice(model, vname=None):
     def f(msgs):
         m = model() if callable(model) else model
         r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
                           json={"model": m, "messages": msgs, "temperature": 0.4, "max_tokens": 900}, timeout=20)
+        note_limits(vname, r)
         if r.status_code == 429: raise RuntimeError("rate limit")
         if not r.ok: raise RuntimeError(_api_error(r))
         return (r.json()["choices"][0]["message"]["content"] or "").strip()
@@ -2806,7 +2910,7 @@ def gemini_voice():
     def f(msgs):
         sysm = "\n".join(m["content"] for m in msgs if m["role"] == "system")
         con = [{"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["content"]}]} for m in msgs if m["role"] != "system"]
-        r = None
+        r = None; note_call_rate("✨ Gemini")
         for model in _current_models("gem"):
             r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
                               json={"system_instruction": {"parts": [{"text": sysm}]}, "contents": con, "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900}}, timeout=(10, 45))      # Gemini 3 thinks before it answers: 20 s was too short
@@ -2818,9 +2922,9 @@ def gemini_voice():
 
 def chat_voices():
     v = []
-    if GROQ_KEY: v.append(("🧠 Groq · Qwen", groq_voice(lambda: model_for("qwen", os.getenv("QWEN_MODEL", "qwen/qwen3.8-27b")))))    # replaces Llama 3.3 70B (shut down 16 Aug 2026)
+    if GROQ_KEY: v.append(("🧠 Groq · Qwen", groq_voice(lambda: model_for("qwen", os.getenv("QWEN_MODEL", "qwen/qwen3.8-27b")), "🧠 Groq · Qwen")))    # replaces Llama 3.3 70B (shut down 16 Aug 2026)
     if GEMINI_KEY: v.append(("✨ Gemini", gemini_voice()))
-    if GROQ_KEY: v.append(("⚡ Groq · GPT-OSS", groq_voice(lambda: model_for("gpt", "openai/gpt-oss-20b"))))
+    if GROQ_KEY: v.append(("⚡ Groq · GPT-OSS", groq_voice(lambda: model_for("gpt", "openai/gpt-oss-20b"), "⚡ Groq · GPT-OSS")))
     return v
 
 def chat_room(text):
@@ -2953,7 +3057,7 @@ def review_manual_positions():
 # ---------------- MENUS (MENU / TOOL / SYSTEM / MARKET / SETTING) ----------------
 SHORTCUT_CATALOG = {   # key: (button label, command)
     "portfolio": ("💼 Portfolio", "/portfolio"), "positions": ("📈 Positions", "/positions"), "pnl": ("💰 PnL", "/pnl"),
-    "buy": ("🛒 Buy", "/buy"), "sell": ("💸 Sell", "/sell"), "markets": ("🔎 Markets", "/markets"), "gates": ("🚦 Gates", "/gates"),
+    "buy": ("🛒 Buy", "/buy"), "sell": ("💸 Sell", "/sell"), "markets": ("🛒 Buy advice", "/markets"), "gates": ("🚦 Gates", "/gates"),
     "audit": ("🩺 Audit", "/audit"), "health": ("❤️ Health", "/health"), "history": ("🧾 History", "/history"),
     "chat": ("💬 Ask AI", "/chat"), "system": ("⚙️ System", "/system"),
 }
@@ -2970,7 +3074,7 @@ def get_shortcuts():
     return ks[:2]
 
 def keyboard():
-    return {"keyboard": [[MENU_BUTTON] + [SHORTCUT_CATALOG[k][0] for k in get_shortcuts()]], "resize_keyboard": True, "is_persistent": True, "input_field_placeholder": "Type any coin (SOL, PEPE…) for price, RSI, 24H %"}
+    return {"keyboard": [[MENU_BUTTON] + [SHORTCUT_CATALOG[k][0] for k in get_shortcuts()]], "resize_keyboard": True, "is_persistent": True, "input_field_placeholder": "Coin (SOL) or: gainers, losers, early entry, looking good"}
 
 # ---- editable settings (saved in the database, applied live, always inside safe limits) ----
 CFG = {   # key: (label, global name, step, min, max, type)
@@ -3226,8 +3330,8 @@ MENUS = {
     "menu": ("📋 MENU", [("📊 Dashboard", "a:dash"), ("💼 Holdings", "pf:r"), ("📈 Open Positions", "a:pos"), ("🧾 Trade History", "a:hist"), ("💰 Profit & Loss", "a:pnl"), ("🤖 Ask AI", "a:ask")]),
     "tool": ("🛠 TOOL", [("🛒 Buy", "m:buy"), ("💸 Sell", "m:sell"), ("🩺 Audit", "sys:audit"), ("📡 Scan History", "a:scanh"), ("🧹 Cancel Orders", "a:cancel"), ("🔬 Coin Analysis", "a:coin")]),
     "system": ("🖥 SYSTEM", [("📟 Bot Status", "sys:panel"), ("📡 Scanner Status", "a:scanh"), ("🧠 AI Status", "sys:health"), ("🔌 Exchange", "a:exch"), ("🚨 Emergency", "a:emerg"),
-                           ("📋 Activity", "a:act"), ("🧯 Error Logs", "a:err"), ("⏸ Pause", "sys:pause"), ("▶️ Resume", "sys:resume"), ("🤖 AI Doctor", "sys:doctor"), ("🛠 Fix AIs", "sys:fixai"), ("🛑 Break", "sys:break")]),
-    "market": ("🌐 MARKET", [("📈 Gainers", "mk:0"), ("📉 Losers", "mk:1"), ("🚦 Market Gates", "mk:2"), ("₿ BTC Analysis", "mk:3"), ("🛒 Buy List", "mk:4"), ("⏱ Entry Timing", "mk:5"), ("🔬 Trade Funnel", "a:funnel"), ("🔍 Search Coin", "a:search")]),
+                           ("📋 Activity", "a:act"), ("🧯 Error Logs", "a:err"), ("⏸ Pause", "sys:pause"), ("▶️ Resume", "sys:resume"), ("🤖 AI Doctor", "sys:doctor"), ("🛠 Fix AIs", "sys:fixai"), ("🔬 Trade Funnel", "a:funnel"), ("🛑 Break", "sys:break")]),
+    "market": ("🌐 MARKET", [("🛒 Buy Advice", "mk:4"), ("🔍 Search Coin", "a:search"), ("🧭 Ask Market", "a:qhelp")]),
     "setting": ("⚙️ SETTING", [("🤖 Auto-Trading", "cg:auto"), ("🖐 Manual Trading", "cg:manual"), ("🛡 Risk Management", "cg:risk"), ("🛑 Stop-Loss", "cg:sl"), ("🎯 Take-Profit", "cg:tp"),
                               ("📏 Position Limits", "cg:limits"), ("📉 Daily Loss Limit", "cg:dll"), ("🎚 Trade Frequency", "cg:freq"), ("🧠 AI Configuration", "cg:ai"), ("🔭 Scanner Config", "a:scancfg"), ("🔔 Notifications", "cg:notif"), ("📝 Paper Mode", "m:paper"), ("⌨️ Shortcuts", "m:shortcuts")]),
 }
@@ -3316,6 +3420,143 @@ def _find_base(q):
     near = sorted({m.split("/")[0] for m in exchange.markets if m.endswith("/USDT") and ":" not in m and q in m.split("/")[0]}, key=lambda b: (not b.startswith(q), len(b)))[:6]
     return None, near
 
+# ---------------- TYPE-A-QUESTION MARKET QUERIES ----------------
+# Type "gainers", "losers", "looking good", "early entry", "late entry", "overbought", "oversold", "neutral", "volume" (add a number for more rows, e.g. "gainers 12").
+QUERY_HELP = ("🧭 ASK THE MARKET (type in the message box)\n"
+              "• gainers\n• losers\n• early entry\n• late entry\n• looking good\n"
+              "• rsi 40 1,000,000  → coins with RSI under 40 and 24H volume over 1,000,000 USDT\n"
+              "• safe rsi 45 2m  (k = thousand, m = million) · add 'above' for RSI over\n"
+              "• price > ma5 > ma10  (trend filter; combine: price > ma5 > ma10 rsi 50 1m)\n"
+              "• or a coin name: SOL, PEPE…\nAdd a number for more rows, e.g. gainers 12.")
+_Q_LABEL = {"gainers": "Gainers", "losers": "Losers", "good": "Tokens looking good", "early": "Early entries", "late": "Late entries", "neutral": "Neutral tokens",
+            "overbought": "Overbought tokens", "oversold": "Oversold tokens", "volume": "Most traded", "help": "Market help", "filter": "RSI and volume filter"}
+
+def parse_filter(text):
+    """'rsi 40 + 1,000,000 cap' / 'safe rsi 45 2m' / 'price > ma5 > ma10 rsi 50 1m' -> {'rsi', 'up', 'vol', 'chain'}; None if it is not such a filter."""
+    t = re.sub(r"(?<=\d),(?=\d{3})", "", str(text).lower())
+    t = re.sub(r"\b(above|over|greater than|higher than)\b(?=\s*ma\d)", ">", t); t = re.sub(r"\b(below|under|lower than)\b(?=\s*ma\d)", "<", t)
+    t = re.sub(r"\bprice\s+(>|<)", r"price \1", t)
+    chain = []; m = re.search(r"(?:price|ma\d+)(?:\s*[<>]\s*(?:price|ma\d+))+", t)
+    if m:
+        items = re.findall(r"price|ma\d+|[<>]", m.group(0))
+        chain = [(items[k], items[k + 2], items[k + 1]) for k in range(0, len(items) - 2, 2)]
+        t = t[:m.start()] + " " + t[m.end():]
+    if not chain and not re.search(r"\brsi\b|\bsafe\b", t): return None
+    toks = re.findall(r"\d+(?:\.\d+)?[km]?|[a-z]+|[<>]", t)
+    def val(x):
+        m_ = re.fullmatch(r"(\d+(?:\.\d+)?)([km]?)", x)
+        return float(m_.group(1)) * {"": 1, "k": 1e3, "m": 1e6}[m_.group(2)] if m_ else None
+    nums = [(k, val(x)) for k, x in enumerate(toks) if val(x) is not None]
+    rsi = vol = None
+    for k, v in nums:
+        after_rsi = k > 0 and toks[k - 1] in ("rsi", "<", ">", "under", "below", "above", "over", "at") and "rsi" in toks[:k]
+        if rsi is None and v <= 100 and (after_rsi or (vol is None and "rsi" in toks[:k])): rsi = v
+        elif vol is None and v >= 1000: vol = v
+    if not chain and rsi is None and vol is None and "safe" not in toks: return None
+    if not chain and rsi is None and vol is None: rsi, vol = 45.0, 1_000_000.0                      # plain "safe": sensible defaults
+    up = bool(set(toks) & {"above", "over", "more", "greater", ">", "higher"})
+    return {"rsi": rsi, "up": up, "vol": vol, "chain": chain}
+
+def market_intent(text):
+    f = parse_filter(text)
+    if f: return "filter", f
+    """Map a typed phrase to (kind, rows) or None. A single word that is a real Bitget coin is a coin search, not a question."""
+    t = re.sub(r"[^a-z0-9 ]", " ", str(text).lower()).strip(); w = t.split()
+    if not w or len(w) > 6: return None
+    if len(w) == 1 and f"{w[0].upper()}/USDT" in exchange.markets: return None
+    ws = set(w); nums = [int(x) for x in w if x.isdigit()]; n = max(3, min(15, nums[0])) if nums else 8
+    if ws & {"help", "queries", "commands"} and len(w) <= 3: return "help", n
+    if "overbought" in ws or "overheated" in ws or "stretched" in ws: return "overbought", n
+    if "oversold" in ws: return "oversold", n
+    if "early" in ws: return "early", n
+    if "late" in ws: return "late", n
+    if "neutral" in ws: return "neutral", n
+    if ws & {"gainers", "gainer", "pumping", "pumps", "movers"}: return "gainers", n
+    if ws & {"losers", "loser", "dumping", "dropping", "dips"}: return "losers", n
+    if "looking good" in t or ("good" in ws and ws & {"tokens", "coins", "token", "coin", "setups", "buys"}) or ws & {"best", "promising", "picks", "strongest"}: return "good", n
+    if ws & {"volume", "liquid"} or "most traded" in t: return "volume", n
+    return None
+
+def _query_rows(rows_t):
+    return "\n".join(f"{b[:7]:<7} {_px(p):>9} {c:>+6.1f}% {('%.0f' % r) if r is not None else '—':>3} {('%+.1f%%' % e) if e is not None else '—':>6} {lab[0]}" for b, p, c, r, e, lab in rows_t)
+
+_MA_LAST = {}
+def _chain_ok(base, chain):
+    x = _MA_LAST.get(base) or {}
+    val = lambda k: x.get("price") if k == "price" else x.get(k)
+    for a, b, op in chain:
+        va, vb = val(a), val(b)
+        if va is None or vb is None or not (va > vb if op == ">" else va < vb): return False
+    return True
+
+def _timed(rows, limit=28):
+    """Entry timing (1h structure + RSI) for up to `limit` coins, fetched in parallel."""
+    sel = rows[:limit]
+    def one(r):
+        try: x = entry_timing(f"{r[0]}/USDT", {"last": r[3], "percentage": r[1]})
+        except Exception: x = {"label": "NEUTRAL", "rsi": None, "extension": None}
+        _MA_LAST[r[0]] = x
+        return (r[0], r[3], r[1], x.get("rsi"), x.get("extension"), x.get("label", "NEUTRAL"), r[2])
+    if not sel: return []
+    with CtxPool(max_workers=min(8, len(sel))) as ex: return list(ex.map(one, sel))
+
+def market_filter(f, mid=None):
+    back = inline([[("🧭 Help", "a:qhelp"), ("🌐 Market", "m:market"), ("💼 Portfolio", "pf:r")]])
+    try:
+        vmin = f.get("vol") or MIN_VOLUME_USDT; rmax, up = f.get("rsi"), f.get("up")
+        rows = [r for r in market_rows(True) if r[0] not in STABLES and r[2] >= vmin]
+        chain = f.get("chain") or []
+        pool = sorted(rows, key=lambda r: r[2], reverse=True)[:40]
+        tm = _timed(pool, 40)
+        out = [x for x in tm if x[3] is not None and (rmax is None or (x[3] >= rmax if up else x[3] <= rmax)) and _chain_ok(x[0], chain)]
+        out = sorted(out, key=lambda x: x[3], reverse=up)[:12] if rmax is not None else sorted(out, key=lambda x: -x[6])[:12]
+        nm = lambda k: "Price" if k == "price" else k.upper()
+        cond = (" ".join([nm(chain[0][0])] + [f"{o} {nm(b)}" for a, b, o in chain]) + " · ") if chain else ""
+        cond += (f"RSI {'above' if up else 'under'} {rmax:g}" if rmax is not None else "any RSI") + f" · 24H volume over {vmin:,.0f} USDT"
+        if not out: show(f"🧭 FILTER\n{cond}\nNothing matches right now ({len(tm)} coins checked of {len(rows)} with that volume).", back, None, mid); return
+        held = {p["symbol"].split("/")[0] for p in get_positions()}; icon = {"EARLY": "🟢", "NEUTRAL": "🟡", "LATE": "🔴"}
+        body = "\n".join(f"{('★' if b in held else ' ')}{b[:7]:<7} {_px(p):>9} {c:>+6.1f}% {r:>3.0f} {v/1e6:>6.1f}M {icon.get(lab, '')}" for b, p, c, r, e, lab, v in out)
+        head = f"{' Coin':<8} {'Price':>9} {'24H':>7} {'RSI':>3} {'Volume':>7}"
+        show(f"🧭 <b>FILTER</b> · {len(out)} found\n{cond}\n<pre>{html.escape(head + chr(10) + body)}</pre>\n🟢 early  🟡 neutral  🔴 late  ★ you hold it\nChecked {len(tm)} of {len(rows)} coins with that volume. Type a coin for its full check.", back, "HTML", mid)
+    except Exception as e: show(f"🧭 filter: ❌ {str(e)[:120]}", back, None, mid)
+
+def market_query(kind, n=8, mid=None):
+    back = inline([[("🧭 Help", "a:qhelp"), ("🌐 Market", "m:market"), ("💼 Portfolio", "pf:r")]])
+    if kind == "help": show(QUERY_HELP, back, None, mid); return
+    if kind == "filter": market_filter(n, mid); return
+    try:
+        base_rows = [r for r in market_rows(True) if r[0] not in STABLES]
+        held = {p["symbol"].split("/")[0] for p in get_positions()}
+        title = _Q_LABEL[kind]; note = ""
+        if kind in ("gainers", "losers"):
+            rr = sorted([r for r in base_rows if (r[1] > 0 if kind == "gainers" else r[1] < 0)], key=lambda r: r[1], reverse=(kind == "gainers"))[:n]
+            out = _timed(rr, n)
+        elif kind == "volume":
+            out = _timed(sorted(base_rows, key=lambda r: r[2], reverse=True)[:n], n)
+        else:
+            if kind in ("early", "good"): pool = sorted([r for r in base_rows if -3 <= r[1] < 15], key=lambda r: r[2], reverse=True)
+            elif kind in ("late", "overbought"): pool = sorted([r for r in base_rows if r[1] >= 5], key=lambda r: r[1], reverse=True)
+            elif kind == "oversold": pool = sorted([r for r in base_rows if r[1] <= 0], key=lambda r: r[1])
+            else: pool = sorted(base_rows, key=lambda r: r[2], reverse=True)
+            tm = _timed(pool, 30)
+            if kind == "early": out = [x for x in tm if x[5] == "EARLY"]
+            elif kind == "late": out = [x for x in tm if x[5] == "LATE"]
+            elif kind == "neutral": out = [x for x in tm if x[5] == "NEUTRAL"]
+            elif kind == "overbought": out = sorted([x for x in tm if x[3] is not None and x[3] >= 70], key=lambda x: -x[3])
+            elif kind == "oversold": out = sorted([x for x in tm if x[3] is not None and x[3] <= 32], key=lambda x: x[3])
+            else:
+                out = [x for x in tm if x[5] == "EARLY"]
+                if len(out) < 3: out += [x for x in tm if x[5] == "NEUTRAL" and x[3] is not None and 45 <= x[3] <= 65 and x[4] is not None and 0 <= x[4] <= 3][:5]
+                note = "Good = early uptrend, RSI not stretched, real volume."
+            out = out[:n]
+            note = (note + " " if note else "") + f"Checked the {len(tm)} most relevant of {len(base_rows)} Bitget USDT markets."
+        if not out: show(f"🧭 {title.upper()}\nNothing matches right now.\n{note}".strip(), back, None, mid); return
+        icon = {"EARLY": "🟢", "NEUTRAL": "🟡", "LATE": "🔴"}
+        body = "\n".join(f"{('★' if b in held else ' ')}{b[:7]:<7} {_px(p):>9} {c:>+6.1f}% {('%.0f' % r) if r is not None else '—':>3} {('%+.1f%%' % e) if e is not None else '—':>6} {icon.get(lab, '')}" for b, p, c, r, e, lab, v in out)
+        head = f"{' Coin':<8} {'Price':>9} {'24H':>7} {'RSI':>3} {'vsMA20':>6}"
+        show(f"🧭 <b>{title.upper()}</b> · {len(out)} found\n<pre>{html.escape(head + chr(10) + body)}</pre>\n🟢 early  🟡 neutral  🔴 late  ★ you hold it" + (f"\n{note}" if note else "") + "\nType a coin name for its full check.", back, "HTML", mid)
+    except Exception as e: show(f"🧭 {kind}: ❌ {str(e)[:120]}", back, None, mid)
+
 def search_coin(query, mid=None):
     base, near = _find_base(query)
     back = [("🔍 Search again", "a:search"), ("🌐 Market", "m:market")]
@@ -3370,13 +3611,14 @@ def menu_callback(data, use):
         a = data[2:]
         screens = {"dash": (dashboard_text, "menu", None), "pos": (positions_text, "menu", None), "hist": (history_text, "menu", "HTML"), "pnl": (pnl_text, "menu", None),
                    "scanh": (scan_history_text, "system", "HTML"), "exch": (exchange_text, "system", None), "emerg": (emergency_text, "system", None),
-                   "act": (activity_text, "system", None), "funnel": (funnel_text, "market", None), "err": (errors_text, "system", None), "scancfg": (scancfg_text, "setting", None)}
+                   "act": (activity_text, "system", None), "funnel": (funnel_text, "system", None), "err": (errors_text, "system", None), "scancfg": (scancfg_text, "setting", None)}
         if a in screens:
             fn, back, mode = screens[a]; show(fn(), _BACK(back), mode, use)
+        elif a == "qhelp": show(QUERY_HELP, inline([[("🌐 Market", "m:market"), ("💼 Portfolio", "pf:r")]]), None, use)
         elif a == "ask": handle_command("/chat")
         elif a == "search":
             STATE["await_search"] = time.time()
-            show("🔍 SEARCH COIN\nType any coin from the Bitget spot market in the message box below (e.g. SOL, PEPE, FUEL).\nYou get price, RSI, 24H % and the verdict: EARLY ENTRY, LATE ENTRY, NEUTRAL or OVERBOUGHT.", inline([[("🌐 Market", "m:market")]]), None, use)
+            show("🔍 SEARCH COIN\nType any coin from the Bitget spot market in the message box below (e.g. SOL, PEPE, FUEL). You can also type: gainers, losers, looking good, early entry, late entry, overbought, oversold.\nYou get price, RSI, 24H % and the verdict: EARLY ENTRY, LATE ENTRY, NEUTRAL or OVERBOUGHT.", inline([[("🌐 Market", "m:market")]]), None, use)
         elif a == "cancel": cancel_orders_screen(use)
         elif a == "coin": coin_picker(use)
         else: return False
@@ -3496,6 +3738,8 @@ def handle_command(txt):
         else:
             waiting = time.time() - STATE.get("await_search", 0) < 180
             if waiting: STATE.pop("await_search", None)
+            q = None if waiting else market_intent(raw)
+            if q: market_query(*q); return
             base = raw.strip().upper()
             if waiting or (2 <= len(base) <= 10 and base.isalnum() and base not in STABLES and f"{base}/USDT" in exchange.markets): search_coin(raw)
             else: send_alert("Not in chat room. Type a coin name (e.g. SOL), use 🌐 Market ▸ 🔍 Search Coin, or press 💬 Ask AI.")
@@ -3577,7 +3821,10 @@ def _run_cmd_bg(text, mid=None):
             else: _bg(tg_api, "deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, True)   # the typed command vanishes at once (in parallel)
         full = BUTTONS.get(low, low); cmd = full.partition(" ")[0]
         bare_coin = (not is_cmd) and (not STATE.get("chat_mode")) and 2 <= len(low) <= 10 and low.isalnum()
-        if (is_cmd and cmd not in FAST_CMDS) or bare_coin:
+        qi = None if (is_cmd or STATE.get("chat_mode")) else market_intent(low)
+        if qi and qi[0] != "help": w = work_begin("Scanning Bitget: " + _Q_LABEL[qi[0]].lower())
+        elif qi: pass
+        elif (is_cmd and cmd not in FAST_CMDS) or bare_coin:
             w = work_begin(WORK_LABELS.get(cmd) or (f"Looking up {low.upper()}" if bare_coin else cmd[1:].capitalize()))
         handle_command(text)
     except Exception as e: log(f"bg cmd err: {e}")
