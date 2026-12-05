@@ -1288,6 +1288,24 @@ def untradable_map():
     except Exception: m = {}
     now = time.time(); return {k: v for k, v in m.items() if now - float(v) < UNTRADABLE_DAYS * 86400}
 
+# ---------------- TOP-500 TOKEN UNIVERSE (no tokenized stocks / ETFs / metals) ----------------
+# Bitget lists tokenized US stocks and ETFs on spot (Ondo "...ON", xStocks "...X", e.g. TSLAON, NVDAX). They are not crypto tokens: they follow stock hours and
+# are skipped everywhere (queries, buy advice, scanners). Add more with the STOCK_TOKENS env var (comma separated, e.g. XYZON,ABCX).
+_US_TICKERS = set("AAPL ABBV ABNB ABT ADBE AFRM AGG AMAT AMC AMD AMGN AMZN ARKK ARM ASML AVGO AXP BA BABA BAC BB BIDU BITO BLK BMY BND BRK BRKB C CAT CMCSA COF COIN COP COST CRCL CRM CRWD CSCO CVNA CVS CVX DASH DBC DDOG DE DIA DIS DKNG DOCU EEM EFA ETHE F FBTC FDX GBTC GDX GDXJ GE GILD GLD GM GME GOOG GOOGL GS HD HON HOOD HYG IAU IBIT IBM IEF INTC INTU ISRG ITOT IVV IWM JD JNJ JPM KLAC KO LCID LI LLY LMT LOW LQD LRCX LYFT MA MCD MDB META MMM MRK MRNA MS MSFT MSTR MSTU MU NET NFLX NIO NKE NOW NVDA ORCL OXY PANW PDD PEP PFE PG PINS PLTR PNC PTON PYPL QCOM QQQ RBLX REGN RIVN ROKU RTX SAP SBUX SCHW SHOP SLB SLV SMCI SMH SNAP SNOW SOFI SOXL SOXX SPOT SPXL SPXS SPY SQ SQQQ T TEAM TGT TLT TM TMO TMUS TQQQ TSLA TSM TWLO TXN U UBER UNG UNH UPS UPST USB USO UVXY V VEA VOO VRTX VTI VTV VUG VWO VXX VZ WDAY WFC WMT XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY XOM XPEV ZM".split())
+_TWO_LETTER_OK = {"KO", "GE", "GM", "HD", "PG", "BA", "MA", "MU"}
+STOCK_EXTRA = {c.strip().upper() for c in os.getenv("STOCK_TOKENS", "").split(",") if c.strip()}
+TOP_TOKENS = int(os.getenv("TOP_TOKENS", "500"))
+TOKEN_MIN_VOL = float(os.getenv("TOKEN_MIN_VOL", "100000"))
+
+def is_stock_token(base):
+    b = str(base).upper()
+    if b in STOCK_EXTRA: return True
+    for suf in ("ON", "X"):
+        if b.endswith(suf):
+            p = b[:-len(suf)]
+            if p in _US_TICKERS and (len(p) >= 3 or (suf == "ON" and p in _TWO_LETTER_OK)): return True
+    return False
+
 def is_untradable(sym): return sym in untradable_map()
 
 def mark_untradable(sym):
@@ -1498,6 +1516,8 @@ def gain_15m(sym):
 def gate_check(sym, t):
     fails = []; rsi = None
     if is_untradable(sym): fails.append("API can't trade this coin (Bitget refused it)")
+    _ts = top_token_set()
+    if _ts is not None and sym.split('/')[0] not in _ts: fails.append(f"outside the top {TOP_TOKENS} tokens by volume")
     try:
         pct, vol = t.get('percentage'), t.get('quoteVolume')
         if pct is None: fails.append("no 24H Change")
@@ -1556,10 +1576,10 @@ def scan_and_buy():
     auto_allowed = trading_allowed() and npos < MAX_OPEN_POSITIONS
     btc_clear = btc_ok()   # BTC down only blocks BUYING: the scan below keeps running so Gates and the scanner monitor stay fresh
     tickers = exchange.fetch_tickers(); cands = []
-    held = {p['symbol'] for p in get_positions()}; top15 = top15_marketcap_symbols()
+    held = {p['symbol'] for p in get_positions()}; top15 = top15_marketcap_symbols(); topset = top_token_set()
     for sym, t in tickers.items():
         base = sym.split('/')[0]
-        if not sym.endswith('/USDT') or ':' in sym or base in STABLES or base in EXCLUDE_COINS or base in top15 or sym in held: continue
+        if not sym.endswith('/USDT') or ':' in sym or base in STABLES or base in EXCLUDE_COINS or base in top15 or sym in held or is_stock_token(base) or (topset is not None and base not in topset): continue
         if re.search(r'\d+[LS]$', base): continue
         if (t.get('percentage') or 0) > 0 and (t.get('quoteVolume') or 0) > MIN_VOLUME_USDT and t.get('last'): cands.append((sym, t))
     cands.sort(key=lambda x: x[1].get('quoteVolume') or 0, reverse=True)
@@ -1650,11 +1670,11 @@ def momentum_screener():
     if MOMENTUM_USE_RELATIVE_STRENGTH:
         try: btc_1h = exchange.fetch_ohlcv('BTC/USDT', '1h', limit=MOMENTUM_RS_LOOKBACK_H + 2)
         except Exception as e: log(f"momentum BTC RS fetch err: {e}")
-    cheap = []; top15 = top15_marketcap_symbols()
+    cheap = []; top15 = top15_marketcap_symbols(); topset = top_token_set()
     for sym, t in tickers.items():
         base = sym.split('/')[0]
         if not sym.endswith('/USDT') or ':' in sym: continue
-        if base in STABLES or base in EXCLUDE_COINS or base in top15: continue
+        if base in STABLES or base in EXCLUDE_COINS or base in top15 or is_stock_token(base) or (topset is not None and base not in topset): continue
         if re.search(r'\d+[LS]$', base): continue
         pct, vol = t.get('percentage'), t.get('quoteVolume') or 0
         if pct is None or pct < 3 or pct > MOMENTUM_MAX_24H or vol < MOMENTUM_MIN_VOLUME: continue
@@ -1974,7 +1994,7 @@ def market_rows(force=False):
     rows = []
     for sym, x in exchange.fetch_tickers().items():
         base = sym.split('/')[0]
-        if sym.endswith('/USDT') and ':' not in sym and base not in STABLES and (x.get('quoteVolume') or 0) > MIN_VOLUME_USDT and x.get('percentage') is not None and x.get('last'):
+        if sym.endswith('/USDT') and ':' not in sym and base not in STABLES and not is_stock_token(base) and (x.get('quoteVolume') or 0) > MIN_VOLUME_USDT and x.get('percentage') is not None and x.get('last'):
             rows.append((base, x['percentage'], x['quoteVolume'], x['last']))
     STATE["mk"] = (time.time(), rows); return rows
 
@@ -2984,6 +3004,7 @@ MANUAL_DEFAULT_USDT = 10.0
 def execute_manual_buy(sym, amount_usdt=None):
     """Manual buys bypass automated strategy/AI/daily-loss gates, but block objectively overbought entries."""
     with EXEC_LOCK:
+        if is_stock_token(sym.split("/")[0]): raise ValueError(f"{sym} is a tokenized stock/ETF, not a crypto token; the bot does not trade stocks")
         if sym not in exchange.markets or not exchange.markets[sym].get("active", True):
             raise ValueError(f"{sym} is not an active exchange market")
         cur = next((p for p in get_positions() if p["symbol"] == sym), None)
@@ -3299,13 +3320,50 @@ def sell_menu(mid=None):
 def sell_confirm(base, mid=None):
     p = next((x for x in get_positions() if x["symbol"] == f"{base}/USDT"), None)
     if not p: show("💸 SELL\nThat position is no longer open.", inline([[("🔙 Sell", "m:sell")]]), None, mid); return
-    show(f"💸 SELL {base}?\nQty {float(p['quantity']):.6g} at market now. This cannot be undone.", inline([[(f"✅ Yes, sell {base}", f"sy:{base}"), ("✖ Cancel", "m:sell")]]), None, mid)
+    try: val = float(p['quantity']) * float(exchange.fetch_ticker(p["symbol"])["last"])
+    except Exception: val = None
+    amts = sorted({round(val * f) for f in (0.25, 0.5, 0.75)}) if val else []                    # whole-dollar amounts: about a quarter, half and three quarters of the holding
+    amts = [a for a in amts if MIN_ORDER_USDT <= a <= val - 1.05]
+    rows = [[(f"${a:,.0f}", f"sy:{base}:u{a:g}") for a in amts]] if amts else []
+    rows.append([(f"✅ All {base}" + (f" (≈${val:,.2f})" if val else ""), f"sy:{base}:all"), ("✖ Cancel", "m:sell")])
+    show(f"💸 SELL {base}\nHolding {float(p['quantity']):.6g}" + (f" ≈ ${val:,.2f}" if val else "") + ". How many USDT to sell at market now?\n"
+         f"Any other amount: type /sell {base} 7.5", inline(rows), None, mid)
 
-def sell_do(base):
+def sell_do(base, pct=100.0, usdt=None):
+    """Sell all or part of a tracked position at market. The part that stays keeps its stop-loss (re-placed for the smaller size)."""
     p = next((x for x in get_positions() if x["symbol"] == f"{base}/USDT"), None)
     if not p: send_alert("Position is no longer open.", layer="alert"); return
-    try: exit_position(p, 0, "MANUAL SELL")
+    try:
+        sym = p["symbol"]; price = float(exchange.fetch_ticker(sym)["last"]); total = float(p["quantity"])
+        frac = (float(usdt) / (total * price)) if usdt else float(pct) / 100.0
+        if frac <= 0: send_alert(f"❌ MANUAL SELL {base}: nothing to sell (amount must be above 0).", layer="alert"); return
+        frac = min(frac, 1.0); q = total * frac; note = ""
+        if frac < 0.999 and (total - q) * price < 1.05:
+            q = total; frac = 1.0; note = " (what would remain is under $1, so all of it is sold)"
+        if q * price < MIN_ORDER_USDT:
+            send_alert(f"❌ MANUAL SELL {base}: ${q * price:.2f} is below Bitget's minimum order (about ${MIN_ORDER_USDT:.2f}). Sell a larger part.", layer="alert"); return
+        part = frac < 0.999
+        exit_position(p, price, "MANUAL SELL (partial)" if part else "MANUAL SELL", qty=None if not part else q)
+        if note: send_alert(f"ℹ️ {base}{note}", layer="alert")
+        if part:
+            left = next((x for x in get_positions() if x["symbol"] == sym), None)
+            if left:
+                ensure_stop(left)
+                send_alert(f"✂️ PARTIAL SELL {base}: sold {frac * 100:.0f}% · {float(left['quantity']):.6g} left, stop {float(left['stop_loss']):.6g} re-placed.", layer="alert")
     except Exception as e: send_alert(f"❌ MANUAL SELL FAILED {base}: {str(e)[:150]}", layer="alert")
+
+def sell_command(arg):
+    """/sell -> menu    /sell SOL -> pick a USDT amount    /sell SOL 7.5 -> sell 7.5 USDT worth    /sell SOL all -> everything"""
+    parts = arg.split()
+    if not parts: sell_menu(); return
+    base = parts[0].upper().replace("/USDT", "")
+    if len(parts) == 1: sell_confirm(base); return
+    a = parts[1].lower().replace("$", "").replace(",", "")
+    try:
+        if a.endswith("%"): sell_do(base, pct=float(a[:-1]))
+        elif a in ("all", "max"): sell_do(base, pct=100)
+        else: sell_do(base, usdt=float(a))
+    except ValueError: send_alert("Usage: /sell COIN 7.5 (USDT amount)  or  /sell COIN all", layer="alert")
 
 def buy_menu(mid=None):
     held = {p["symbol"] for p in get_positions()}
@@ -3348,7 +3406,7 @@ def show_menu(name, mid=None):
 
 def _fail_bucket(f):
     f = str(f)
-    for key, name in (("API can't trade", "API can't trade (Bitget refused)"), ("24H Change", "24h change out of range"), ("volume", "volume too low"), ("spread", "spread too wide"), ("bid/ask", "no bid/ask"), ("cooling", "cooling down"),
+    for key, name in (("outside the top", "outside top-500 tokens"), ("API can't trade", "API can't trade (Bitget refused)"), ("24H Change", "24h change out of range"), ("volume", "volume too low"), ("spread", "spread too wide"), ("bid/ask", "no bid/ask"), ("cooling", "cooling down"),
                       ("RSI", "RSI out of range"), ("stretched", "stretched above MA10"), ("trend", "trend (price>MA5>MA10)"), ("spike", "15m vertical spike"), ("candle", "no candle data"), ("15m data", "no candle data"), ("gate error", "gate error")):
         if key in f: return name
     return f[:24]
@@ -3416,8 +3474,9 @@ def search_label(x):
 def _find_base(q):
     q = re.sub(r"[^A-Z0-9]", "", str(q).upper().replace("/USDT", "").replace("USDT", "")) or ""
     if not q: return None, []
+    if is_stock_token(q): return None, []                       # tokenized stocks / ETFs are not handled at all
     if f"{q}/USDT" in exchange.markets and exchange.markets[f"{q}/USDT"].get("active", True): return q, []
-    near = sorted({m.split("/")[0] for m in exchange.markets if m.endswith("/USDT") and ":" not in m and q in m.split("/")[0]}, key=lambda b: (not b.startswith(q), len(b)))[:6]
+    near = sorted({m.split("/")[0] for m in exchange.markets if m.endswith("/USDT") and ":" not in m and q in m.split("/")[0] and not is_stock_token(m.split("/")[0])}, key=lambda b: (not b.startswith(q), len(b)))[:6]
     return None, near
 
 # ---------------- TYPE-A-QUESTION MARKET QUERIES ----------------
@@ -3463,7 +3522,7 @@ def market_intent(text):
     """Map a typed phrase to (kind, rows) or None. A single word that is a real Bitget coin is a coin search, not a question."""
     t = re.sub(r"[^a-z0-9 ]", " ", str(text).lower()).strip(); w = t.split()
     if not w or len(w) > 6: return None
-    if len(w) == 1 and f"{w[0].upper()}/USDT" in exchange.markets: return None
+    if len(w) == 1 and (is_stock_token(w[0]) or f"{w[0].upper()}/USDT" in exchange.markets): return None
     ws = set(w); nums = [int(x) for x in w if x.isdigit()]; n = max(3, min(15, nums[0])) if nums else 8
     if ws & {"help", "queries", "commands"} and len(w) <= 3: return "help", n
     if "overbought" in ws or "overheated" in ws or "stretched" in ws: return "overbought", n
@@ -3480,44 +3539,67 @@ def market_intent(text):
 def _query_rows(rows_t):
     return "\n".join(f"{b[:7]:<7} {_px(p):>9} {c:>+6.1f}% {('%.0f' % r) if r is not None else '—':>3} {('%+.1f%%' % e) if e is not None else '—':>6} {lab[0]}" for b, p, c, r, e, lab in rows_t)
 
+def top_token_set():
+    """Bases in the top-500 universe, or None when it cannot be read right now (then nothing is blocked on that ground)."""
+    try:
+        u = token_universe()
+        return {r[0] for r in u} if u else None
+    except Exception: return None
+
+def token_universe(force=False):
+    """Top TOP_TOKENS Bitget spot USDT tokens by 24H volume; stablecoins, leveraged tokens and tokenized stocks / ETFs removed. Rows: (base, 24H %, volume, price)."""
+    c = STATE.get("tok")
+    if c and not force and time.time() - c[0] < 60: return c[1]
+    rows = []
+    for sym, x in exchange.fetch_tickers().items():
+        base = sym.split('/')[0]
+        if (sym.endswith('/USDT') and ':' not in sym and base not in STABLES and not is_stock_token(base) and not re.search(r'\d+[LS]$', base)
+                and x.get('last') and x.get('percentage') is not None and (x.get('quoteVolume') or 0) >= TOKEN_MIN_VOL):
+            rows.append((base, x['percentage'], x['quoteVolume'], x['last']))
+    rows.sort(key=lambda r: -r[2]); rows = rows[:TOP_TOKENS]; STATE["tok"] = (time.time(), rows); return rows
+
 _MA_LAST = {}
 def _chain_ok(base, chain):
-    x = _MA_LAST.get(base) or {}
+    x = (_MA_LAST.get(base) or (0, {}))[1]
     val = lambda k: x.get("price") if k == "price" else x.get(k)
     for a, b, op in chain:
         va, vb = val(a), val(b)
         if va is None or vb is None or not (va > vb if op == ">" else va < vb): return False
     return True
 
-def _timed(rows, limit=28):
-    """Entry timing (1h structure + RSI) for up to `limit` coins, fetched in parallel."""
-    sel = rows[:limit]
+def _timed(rows, limit=28, budget=45):
+    """Entry timing (1h structure, RSI, MAs) for up to `limit` coins, fetched 8 at a time; stops after `budget` seconds. Results are reused for 5 minutes."""
+    sel = rows[:limit]; end = time.time() + budget
     def one(r):
-        try: x = entry_timing(f"{r[0]}/USDT", {"last": r[3], "percentage": r[1]})
-        except Exception: x = {"label": "NEUTRAL", "rsi": None, "extension": None}
-        _MA_LAST[r[0]] = x
+        c = _MA_LAST.get(r[0])
+        if c and time.time() - c[0] < 300: x = c[1]
+        elif time.time() > end: return None
+        else:
+            try: x = entry_timing(f"{r[0]}/USDT", {"last": r[3], "percentage": r[1]})
+            except Exception: x = {"label": "NEUTRAL", "rsi": None, "extension": None}
+            if x.get("rsi") is not None: _MA_LAST[r[0]] = (time.time(), x)
         return (r[0], r[3], r[1], x.get("rsi"), x.get("extension"), x.get("label", "NEUTRAL"), r[2])
     if not sel: return []
-    with CtxPool(max_workers=min(8, len(sel))) as ex: return list(ex.map(one, sel))
+    with CtxPool(max_workers=min(8, len(sel))) as ex: return [x for x in ex.map(one, sel) if x]
 
 def market_filter(f, mid=None):
     back = inline([[("🧭 Help", "a:qhelp"), ("🌐 Market", "m:market"), ("💼 Portfolio", "pf:r")]])
     try:
         vmin = f.get("vol") or MIN_VOLUME_USDT; rmax, up = f.get("rsi"), f.get("up")
-        rows = [r for r in market_rows(True) if r[0] not in STABLES and r[2] >= vmin]
+        uni = token_universe(True); rows = [r for r in uni if r[2] >= vmin]
         chain = f.get("chain") or []
-        pool = sorted(rows, key=lambda r: r[2], reverse=True)[:40]
-        tm = _timed(pool, 40)
+        pool = sorted(rows, key=lambda r: r[2], reverse=True)
+        tm = _timed(pool, TOP_TOKENS)
         out = [x for x in tm if x[3] is not None and (rmax is None or (x[3] >= rmax if up else x[3] <= rmax)) and _chain_ok(x[0], chain)]
         out = sorted(out, key=lambda x: x[3], reverse=up)[:12] if rmax is not None else sorted(out, key=lambda x: -x[6])[:12]
         nm = lambda k: "Price" if k == "price" else k.upper()
         cond = (" ".join([nm(chain[0][0])] + [f"{o} {nm(b)}" for a, b, o in chain]) + " · ") if chain else ""
         cond += (f"RSI {'above' if up else 'under'} {rmax:g}" if rmax is not None else "any RSI") + f" · 24H volume over {vmin:,.0f} USDT"
-        if not out: show(f"🧭 FILTER\n{cond}\nNothing matches right now ({len(tm)} coins checked of {len(rows)} with that volume).", back, None, mid); return
+        if not out: show(f"🧭 FILTER\n{cond}\nNothing matches right now ({len(tm)} of the top {len(uni)} tokens checked).", back, None, mid); return
         held = {p["symbol"].split("/")[0] for p in get_positions()}; icon = {"EARLY": "🟢", "NEUTRAL": "🟡", "LATE": "🔴"}
         body = "\n".join(f"{('★' if b in held else ' ')}{b[:7]:<7} {_px(p):>9} {c:>+6.1f}% {r:>3.0f} {v/1e6:>6.1f}M {icon.get(lab, '')}" for b, p, c, r, e, lab, v in out)
         head = f"{' Coin':<8} {'Price':>9} {'24H':>7} {'RSI':>3} {'Volume':>7}"
-        show(f"🧭 <b>FILTER</b> · {len(out)} found\n{cond}\n<pre>{html.escape(head + chr(10) + body)}</pre>\n🟢 early  🟡 neutral  🔴 late  ★ you hold it\nChecked {len(tm)} of {len(rows)} coins with that volume. Type a coin for its full check.", back, "HTML", mid)
+        show(f"🧭 <b>FILTER</b> · {len(out)} found\n{cond}\n<pre>{html.escape(head + chr(10) + body)}</pre>\n🟢 early  🟡 neutral  🔴 late  ★ you hold it\nChecked {len(tm)} of the top {len(uni)} Bitget tokens (stocks/ETFs excluded). Type a coin for its full check.", back, "HTML", mid)
     except Exception as e: show(f"🧭 filter: ❌ {str(e)[:120]}", back, None, mid)
 
 def market_query(kind, n=8, mid=None):
@@ -3525,7 +3607,7 @@ def market_query(kind, n=8, mid=None):
     if kind == "help": show(QUERY_HELP, back, None, mid); return
     if kind == "filter": market_filter(n, mid); return
     try:
-        base_rows = [r for r in market_rows(True) if r[0] not in STABLES]
+        base_rows = token_universe(True)
         held = {p["symbol"].split("/")[0] for p in get_positions()}
         title = _Q_LABEL[kind]; note = ""
         if kind in ("gainers", "losers"):
@@ -3538,7 +3620,7 @@ def market_query(kind, n=8, mid=None):
             elif kind in ("late", "overbought"): pool = sorted([r for r in base_rows if r[1] >= 5], key=lambda r: r[1], reverse=True)
             elif kind == "oversold": pool = sorted([r for r in base_rows if r[1] <= 0], key=lambda r: r[1])
             else: pool = sorted(base_rows, key=lambda r: r[2], reverse=True)
-            tm = _timed(pool, 30)
+            tm = _timed(pool, TOP_TOKENS)
             if kind == "early": out = [x for x in tm if x[5] == "EARLY"]
             elif kind == "late": out = [x for x in tm if x[5] == "LATE"]
             elif kind == "neutral": out = [x for x in tm if x[5] == "NEUTRAL"]
@@ -3549,7 +3631,7 @@ def market_query(kind, n=8, mid=None):
                 if len(out) < 3: out += [x for x in tm if x[5] == "NEUTRAL" and x[3] is not None and 45 <= x[3] <= 65 and x[4] is not None and 0 <= x[4] <= 3][:5]
                 note = "Good = early uptrend, RSI not stretched, real volume."
             out = out[:n]
-            note = (note + " " if note else "") + f"Checked the {len(tm)} most relevant of {len(base_rows)} Bitget USDT markets."
+            note = (note + " " if note else "") + f"Checked {len(tm)} of the top {len(base_rows)} Bitget tokens (stocks/ETFs excluded)."
         if not out: show(f"🧭 {title.upper()}\nNothing matches right now.\n{note}".strip(), back, None, mid); return
         icon = {"EARLY": "🟢", "NEUTRAL": "🟡", "LATE": "🔴"}
         body = "\n".join(f"{('★' if b in held else ' ')}{b[:7]:<7} {_px(p):>9} {c:>+6.1f}% {('%.0f' % r) if r is not None else '—':>3} {('%+.1f%%' % e) if e is not None else '—':>6} {icon.get(lab, '')}" for b, p, c, r, e, lab, v in out)
@@ -3562,6 +3644,8 @@ def search_coin(query, mid=None):
     back = [("🔍 Search again", "a:search"), ("🌐 Market", "m:market")]
     if not base:
         rows = ([[(b, f"sq:{b}") for b in near[:3]], [(b, f"sq:{b}") for b in near[3:6]]] if near else []) + [back]
+        stock = is_stock_token(re.sub(r"[^A-Z0-9]", "", str(query).upper().replace("/USDT", "")))
+        if stock: show(f"🔍 SEARCH\n{str(query)[:20].upper()} is a tokenized stock/ETF, not a crypto token. The bot does not handle stocks.", inline([back]), None, mid); return
         show(f"🔍 SEARCH\nNo Bitget spot USDT market for '{str(query)[:20]}'." + ("\nDid you mean:" if near else "") , inline([r for r in rows if r]), None, mid); return
     sym = f"{base}/USDT"
     try: t = exchange.fetch_ticker(sym)
@@ -3648,7 +3732,11 @@ def menu_callback(data, use):
         cfg_screen("freq", use)
     elif data.startswith("sl:"): sell_confirm(data[3:].upper(), use)
     elif data.startswith("sy:"):
-        show(f"💸 Selling {data[3:].upper()}…", _BACK("tool"), None, use); sell_do(data[3:].upper())
+        parts = data[3:].split(":"); b = parts[0].upper(); mode = parts[1] if len(parts) > 1 else "all"
+        if mode.startswith("u"):
+            amt = float(mode[1:]); show(f"💸 Selling ${amt:g} of {b}…", _BACK("tool"), None, use); sell_do(b, usdt=amt)
+        else:
+            show(f"💸 Selling all {b}…", _BACK("tool"), None, use); sell_do(b, pct=100.0)
     elif data.startswith("bz:"): buy_amount(data[3:].upper(), use)
     elif data.startswith("by:"):
         try: _, base, amt = data.split(":"); base = base.upper(); amt = float(amt)
@@ -3680,7 +3768,7 @@ def handle_command(txt):
     elif cmd == "/positions": show(positions_text(), nav_kb())
     elif cmd == "/pnl": show(pnl_text(), nav_kb())
     elif cmd == "/history": show(history_text(), nav_kb(), "HTML")
-    elif cmd == "/sell": sell_menu()
+    elif cmd == "/sell": sell_command(arg.strip())
     elif cmd == "/momentum": show(momentum_text(), momentum_kb())
     elif cmd == "/chat":
         if STATE.get("chat_mode"): STATE["chat_mode"] = False; send_alert("🚪 Left chat room.")
@@ -3729,6 +3817,7 @@ def handle_command(txt):
         coin = arg.strip().upper()
         if not coin: send_alert("Usage: /advice COIN"); return
         sym = coin if "/" in coin else f"{coin}/USDT"
+        if is_stock_token(sym.split("/")[0]): send_alert(f"{sym} is a tokenized stock/ETF, not a crypto token. The bot does not handle stocks."); return
         if sym not in exchange.markets: send_alert(f"No {sym} market."); return
         t = exchange.fetch_ticker(sym); decision, reason = manual_ai_comment(sym, t)
         send_alert(f"🧠 AI ADVICE: {sym} — {decision}\n{reason}\nAdvisory only; no trade was placed.")
@@ -3741,7 +3830,7 @@ def handle_command(txt):
             q = None if waiting else market_intent(raw)
             if q: market_query(*q); return
             base = raw.strip().upper()
-            if waiting or (2 <= len(base) <= 10 and base.isalnum() and base not in STABLES and f"{base}/USDT" in exchange.markets): search_coin(raw)
+            if waiting or (2 <= len(base) <= 10 and base.isalnum() and base not in STABLES and (is_stock_token(base) or f"{base}/USDT" in exchange.markets)): search_coin(raw)
             else: send_alert("Not in chat room. Type a coin name (e.g. SOL), use 🌐 Market ▸ 🔍 Search Coin, or press 💬 Ask AI.")
     else: send_alert("Unknown command.")
 
@@ -3824,7 +3913,7 @@ def _run_cmd_bg(text, mid=None):
         qi = None if (is_cmd or STATE.get("chat_mode")) else market_intent(low)
         if qi and qi[0] != "help": w = work_begin("Scanning Bitget: " + _Q_LABEL[qi[0]].lower())
         elif qi: pass
-        elif (is_cmd and cmd not in FAST_CMDS) or bare_coin:
+        elif (is_cmd and (cmd not in FAST_CMDS or (cmd == "/sell" and full.partition(" ")[2].strip()))) or bare_coin:
             w = work_begin(WORK_LABELS.get(cmd) or (f"Looking up {low.upper()}" if bare_coin else cmd[1:].capitalize()))
         handle_command(text)
     except Exception as e: log(f"bg cmd err: {e}")
