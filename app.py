@@ -35,6 +35,7 @@ STEP_USDT = 5.0
 MIN_ORDER_USDT = 1.02
 RISK_PER_TRADE_PCT = 0.5
 MAX_TRADE_PCT_OF_EQUITY = 20.0
+MAX_PORTFOLIO_EXPOSURE_PCT = max(20.0, min(90.0, float(os.getenv("MAX_PORTFOLIO_EXPOSURE_PCT", "50"))))
 MAX_OPEN_POSITIONS = 3
 STOP_LOSS_PCT = 1.5
 TP1_PCT = 2.5
@@ -46,7 +47,7 @@ MIN_VOLUME_USDT = 4_000_000
 RSI_MIN, RSI_MAX = 42.0, 68.0
 MAX_EXTENSION_PCT = 3.5
 LOOP_SECONDS = 20
-SCAN_SECONDS = 1
+SCAN_SECONDS = max(30, int(os.getenv("SCAN_SECONDS", "60")))
 HOURLY_BALANCE = os.getenv("HOURLY_BALANCE", "1") == "1"
 BTC_RSI_MIN = 45.0
 BTC_DROP_1H_PCT = 1.5
@@ -1252,13 +1253,35 @@ def market_sell(sym, qty, with_fee=False, with_meta=False):
         fee, estimated = order_fee_usdt(o, sym, px, filled, with_meta=True) if with_fee else (0.0, False)
         return (px, filled, fee, estimated) if (with_fee and with_meta) else ((px, filled, fee) if with_fee else (px, filled))
 
+def portfolio_exposure_usdt():
+    """Current marked value of tracked open positions; fail closed if any position cannot be valued."""
+    total = 0.0
+    for p in get_positions():
+        sym = p["symbol"]
+        try:
+            t = exchange.fetch_ticker(sym) or {}
+            px = float(t.get("bid") or t.get("last") or 0)
+            qty = float(p.get("quantity") or 0)
+            if px <= 0 or qty < 0: return None
+            total += px * qty
+        except Exception as e:
+            log(f"exposure valuation failed {sym}: {e}")
+            return None
+    return total
+
+def _available_new_exposure(eq):
+    exposure = portfolio_exposure_usdt()
+    if exposure is None or eq <= 0: return 0.0
+    cap = eq * MAX_PORTFOLIO_EXPOSURE_PCT / 100
+    return max(0.0, cap - exposure)
+
 def position_size():
     eq = equity()
     if eq <= 0: return 0.0
     free = math.floor(float(exchange.fetch_balance()['free'].get('USDT', 0) or 0) * 100) / 100
     if free < MIN_ORDER_USDT: return 0.0
     target = min((eq * RISK_PER_TRADE_PCT / 100) / (STOP_LOSS_PCT / 100), eq * MAX_TRADE_PCT_OF_EQUITY / 100)
-    budget = min(target, free)
+    budget = min(target, free, _available_new_exposure(eq))
     if budget < MIN_ORDER_USDT: return 0.0
     spend = math.floor(budget / STEP_USDT) * STEP_USDT if budget >= STEP_USDT else budget
     return round(spend, 2) if spend >= MIN_ORDER_USDT else 0.0
@@ -1272,7 +1295,7 @@ def position_size_momentum(sl_pct, btc_down=False):
     risk_amt = eq * risk_pct / 100
     target = risk_amt / (sl_pct / 100) if sl_pct > 0 else 0
     cap = eq * MAX_TRADE_PCT_OF_EQUITY / 100
-    budget = min(target, cap, free)
+    budget = min(target, cap, free, _available_new_exposure(eq))
     if budget < MIN_ORDER_USDT: return 0.0
     return round(budget, 2)
 
@@ -1327,6 +1350,10 @@ def open_trade(sym, chg, rsi, reason):
         if any(p["symbol"] == sym for p in get_positions()):
             log(f"duplicate buy blocked for already tracked position {sym}"); return False
         if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: return False
+        timing = entry_timing(sym, force=True)
+        if timing.get("label") == "LATE":
+            _scan_note("pb_entry", f"blocked {sym}: late entry ({timing.get('reason', 'overextended')})")
+            return False
         spend = position_size()
         if spend < MIN_ORDER_USDT: log("Not enough USDT"); return False
         try: o = place_market_buy(sym, spend)
@@ -1495,7 +1522,12 @@ def _manage_positions_locked():
                     exit_position(p, price, "TP1 (partial)", qty=qty)
                     left = [x for x in get_positions() if x['symbol'] == sym]
                     if left:
-                        be = p['entry_price'] * 1.002
+                        # Raise the stop above true fee-adjusted break-even, not a fixed price buffer.
+                        left_pos = left[0]
+                        entry_fee_per_unit = float(left_pos.get("entry_fee_usdt") or 0) / max(float(left_pos.get("quantity") or 0), 1e-18)
+                        taker = _fee_rate(sym)
+                        be = (float(left_pos["entry_price"]) + entry_fee_per_unit) / max(1.0 - taker, 1e-9)
+                        be = max(float(left_pos.get("stop_loss") or 0), be)
                         update_position(sym, tp1_done=1, stop_loss=be)
                         refreshed = next((x for x in get_positions() if x['symbol'] == sym), None)
                         if refreshed: ensure_stop(refreshed)
@@ -1807,6 +1839,8 @@ def scan_and_buy_momentum():
             if current_rsi_4h is None or current_rsi_4h > MOMENTUM_MAX_RSI_4H: continue
             ok, fails, _ = gate_check(sym, t)
             if not ok: continue
+            timing = entry_timing(sym, t, force=True)
+            if timing.get("label") == "LATE": continue
             atr = _atr(o1h, 14)
             if not atr or atr <= 0: continue
             stop_mult = MOMENTUM_ATR_STOP_MULT_BTC_DOWN if (btc_down and MOMENTUM_BTC_DOWN_SAFETY) else MOMENTUM_ATR_STOP_MULT
@@ -3028,10 +3062,14 @@ def execute_manual_buy(sym, amount_usdt=None):
                        "Wait for RSI to cool and reassess before buying.", layer="alert")
             return False
         free = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
-        spend = min(float(amount_usdt) if amount_usdt is not None else min(MANUAL_DEFAULT_USDT, max(MIN_TRADE_USDT, MIN_ORDER_USDT)), free)
-        spend = math.floor(spend * 100) / 100
-        if spend < MIN_ORDER_USDT: raise ValueError(f"Insufficient free USDT; available ${free:.2f}, minimum ${MIN_ORDER_USDT:.2f}")
-        if spend > free: raise ValueError("Requested amount exceeds free USDT")
+        requested = float(amount_usdt) if amount_usdt is not None else float(MANUAL_DEFAULT_USDT)
+        if not math.isfinite(requested) or requested <= 0:
+            raise ValueError("Requested USDT amount must be a positive finite number")
+        if requested > free:
+            raise ValueError(f"Requested amount ${requested:.2f} exceeds free USDT ${free:.2f}; reduce the amount or add funds")
+        spend = math.floor(requested * 100) / 100
+        if spend < MIN_ORDER_USDT:
+            raise ValueError(f"Requested amount is below the minimum order; available ${free:.2f}, minimum ${MIN_ORDER_USDT:.2f}")
         order = place_market_buy(sym, spend)
         px, filled, base_fee = fill_info(order, sym, spend / price)
         qty = max(0.0, float(filled) - float(base_fee or 0))
@@ -3229,9 +3267,22 @@ def pnl_text():
     if rows:
         wins = [r["pnl"] for r in rows if r["pnl"] > 0]; losses = [r["pnl"] for r in rows if r["pnl"] <= 0]
         fees = sum((r.get("entry_fee_usdt") or 0) + (r.get("exit_fee_usdt") or 0) for r in rows)
-        lines += [f"Trades {len(rows)} · win rate {len(wins) / len(rows) * 100:.0f}%",
+        gross_wins = sum(wins)
+        gross_losses = abs(sum(losses))
+        pf = (gross_wins / gross_losses) if gross_losses > 0 else (float("inf") if gross_wins > 0 else 0.0)
+        ordered = sorted(rows, key=lambda r: (r.get("ts") or 0))
+        curve = peak = 0.0
+        max_dd = 0.0
+        for trade in ordered:
+            curve += float(trade.get("pnl") or 0)
+            peak = max(peak, curve)
+            max_dd = max(max_dd, peak - curve)
+        pf_text = "∞" if math.isinf(pf) else f"{pf:.2f}"
+        lines += [f"Trades {len(rows)} · win rate {len(wins) / len(rows) * 100:.0f}% · profit factor {pf_text}",
                   f"Avg win {_fmt_money(sum(wins) / len(wins)) if wins else '—'} · avg loss {_fmt_money(sum(losses) / len(losses)) if losses else '—'}",
-                  f"Best {_fmt_money(max(r['pnl'] for r in rows))} · worst {_fmt_money(min(r['pnl'] for r in rows))}", f"Fees paid: ${fees:.2f}"]
+                  f"Best {_fmt_money(max(r['pnl'] for r in rows))} · worst {_fmt_money(min(r['pnl'] for r in rows))}",
+                  f"Closed-trade max drawdown: ${max_dd:.2f} (realised PnL sequence, not intratrade equity drawdown)",
+                  f"Fees paid: ${fees:.2f}"]
     else: lines.append("No closed trades yet.")
     return "\n".join(lines) + strategy_stats_text()
 
@@ -3676,8 +3727,9 @@ def paper_screen(mid=None, note=""):
     show((note + "\n\n" if note else "") + txt, inline(rows), None, mid)
 
 def scancfg_text():
-    return (f"🔭 SCANNER CONFIG\nWorkers: {SCAN_WORKERS} (max 16)\nRate cap: {SCAN_RPS:g} requests/s\nPullback candidates: {PULLBACK_MAX_CANDIDATES}\nMomentum candidates: {MOMENTUM_MAX_CANDIDATES}\nMomentum scan every {MOMENTUM_SCAN_SECONDS}s\n\n"
-            "These are set in Render environment variables (SCAN_WORKERS, SCAN_RPS, PULLBACK_MAX_CANDIDATES, MOMENTUM_MAX_CANDIDATES) because a wrong value can get the API key rate-limited.")
+    return (f"🔭 SCANNER CONFIG\nWorkers: {SCAN_WORKERS} (max 16)\nRate cap: {SCAN_RPS:g} requests/s\nPullback candidates: {PULLBACK_MAX_CANDIDATES}\nMomentum candidates: {MOMENTUM_MAX_CANDIDATES}\nPullback cycle every {SCAN_SECONDS}s\nMomentum scan every {MOMENTUM_SCAN_SECONDS}s\n\n"
+            f"Portfolio exposure cap: {MAX_PORTFOLIO_EXPOSURE_PCT:.0f}% of equity (MAX_PORTFOLIO_EXPOSURE_PCT)\n\n"
+            "These are set in Render environment variables (SCAN_WORKERS, SCAN_RPS, PULLBACK_MAX_CANDIDATES, MOMENTUM_MAX_CANDIDATES, MAX_PORTFOLIO_EXPOSURE_PCT) because a wrong value can get the API key rate-limited.")
 
 _BACK = lambda m: inline([[("🔙 Back", f"m:{m}"), ("🏠 Main menu", "m:main")]])
 
@@ -3998,10 +4050,10 @@ def _scan_cycle_bg():
         STATE["scan_running"] = False
         STATE["scan_finished"] = time.time()
         _L.ctx = None
-        # Continuous discovery: begin another cycle after a short yield; the engine's
+        # Continuous discovery uses its own configurable interval; the engine's
         # position/stop heartbeat remains independent and overlap is prevented.
         if STATE.get("scan_continuous", True):
-            time.sleep(1)
+            time.sleep(SCAN_SECONDS)
             if not STATE.get("scan_running"):
                 STATE["scan_running"] = True; STATE["scan_started"] = time.time()
                 threading.Thread(target=_scan_cycle_bg, daemon=True).start()
