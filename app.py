@@ -175,9 +175,9 @@ def log(*a):
     except Exception: pass
 _L = threading.local()
 ALERT_KEEP = 24                                          # alerts remembered (browse with ◀ Older / Newer ▶)
-PAGE_CHARS = int(os.getenv("PAGE_CHARS", "900"))          # one output screen: at most this many characters ...
-PAGE_LINES = int(os.getenv("PAGE_LINES", "14"))           # ... and this many lines; longer text is paged with ◀ ▶ buttons
-ALERT_PAGE_CHARS = int(os.getenv("ALERT_PAGE_CHARS", "650"))
+PAGE_CHARS = int(os.getenv("PAGE_CHARS", "600"))          # one output screen: at most this many characters ...
+PAGE_LINES = int(os.getenv("PAGE_LINES", "10"))           # ... and this many lines; longer text is paged with ◀ ▶ buttons
+ALERT_PAGE_CHARS = int(os.getenv("ALERT_PAGE_CHARS", "260"))
 SILENT_PREFIXES = ("🛡", "🔁", "✅", "🔧", "🧹", "ℹ️")      # routine alerts update the Alerts layer in place (no buzz, nothing moves)
 STARTUP_CLEAN = os.getenv("STARTUP_CLEAN", "1") == "1"
 SWEEP_SPAN = 400
@@ -222,11 +222,12 @@ def raw_send(msg, kb=None, mode=None):
 
 def nav_kb(): return inline([[("📋 Menu", "m:main"), ("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0"), ("⚙️ System", "sys:panel")]])
 def alert_kb(page=0, n=1):
-    rows = []
-    if n > 1: rows.append([{"text": "◀ Older" if page < n - 1 else "·", "callback_data": f"ap:{min(page + 1, n - 1)}"}, {"text": f"{page + 1}/{n}", "callback_data": f"ap:{page}"},
-                           {"text": "Newer ▶" if page > 0 else "·", "callback_data": f"ap:{max(page - 1, 0)}"}])
-    rows += inline([[("📋 Menu", "m:main"), ("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0")], [("🗑 Clear", "al:clear")]])["inline_keyboard"]
-    return {"inline_keyboard": rows}
+    """One slim row: older / page / newer / clear. Navigation to Menu etc. lives on the Output layer, so the two layers stay short."""
+    row = []
+    if n > 1: row += [{"text": "◀" if page < n - 1 else "·", "callback_data": f"ap:{min(page + 1, n - 1)}"}, {"text": f"{page + 1}/{n}", "callback_data": f"ap:{page}"},
+                      {"text": "▶" if page > 0 else "·", "callback_data": f"ap:{max(page - 1, 0)}"}]
+    row.append({"text": "🗑 Clear", "callback_data": "al:clear"})
+    return {"inline_keyboard": [row]}
 
 def _repost_display():
     """Rebuild lower Telegram layers after a fresh alert: Alerts first, then Menu, then command/dashboard output."""
@@ -244,7 +245,7 @@ def _repost_display():
 def _alert_pages(ring):
     pages, cur, n = [], [], 0                        # page 0 = newest
     for a_ in reversed(ring):
-        a_ = str(a_)[:450]
+        a_ = str(a_)[:230]
         if cur and n + len(a_) + 8 > ALERT_PAGE_CHARS: pages.append(cur); cur, n = [], 0
         cur.append(a_); n += len(a_) + 8
     if cur: pages.append(cur)
@@ -290,6 +291,7 @@ def alert_layer(msg, kb=None):
             try: tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)})
             except Exception: pass
         _repost_display()
+        janitor()
 
 def send_alert(msg, kb=None, mode=None, layer=None):
     ctx = getattr(_L, "ctx", None)
@@ -357,12 +359,17 @@ def _tg_http():
         _TGS.s = s_
     return s_
 
+def _note_mid(m):
+    try: STATE["max_mid"] = max(int(STATE.get("max_mid") or 0), int(m))
+    except Exception: pass
+
 def tg_api(method, body, quiet=False):
     if not TG_TOKEN: return {}
     try:
         r = _tg_http().post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=10)
         try: data = r.json()
         except Exception: data = {}
+        if method == "sendMessage" and data.get("ok"): _note_mid((data.get("result") or {}).get("message_id"))
         if not quiet and (not r.ok or not data.get("ok")): log(f"TG {method} FAILED HTTP {r.status_code}: {data.get('description', r.text[:250])}")
         return data
     except Exception as e:
@@ -404,6 +411,25 @@ def sweep_chat(span=SWEEP_SPAN):
     tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(top)}, quiet=True)
     keep = _layer_ids()
     return _del_many([i for i in range(max(1, int(top) - span), int(top)) if i not in keep])
+
+_JAN = {"t": 0, "run": False}
+def janitor(delay=1.5):
+    """Keep exactly three messages on screen (Menu carrier, Alerts, Output): anything else the bot or you left behind is deleted.
+    Runs a moment after every screen change, so outputs can never pile up. Chat-mode (Ask AI) messages are kept until Clear chat."""
+    if _JAN["run"]: return
+    _JAN["run"] = True
+    def go():
+        try:
+            time.sleep(delay)
+            with _LAYER_LOCK:
+                top = int(STATE.get("max_mid") or 0); kb = kv_get("kb_mid")
+                if not top or not str(kb or "").isdigit(): return
+                keep = _layer_ids() | set(_ids_get("chat_ids"))
+                ids = [i for i in range(max(int(kb) + 1, top - 80), top + 1) if i not in keep]
+                if ids: _del_many(ids)
+        except Exception as e: log(f"janitor err: {e}")
+        finally: _JAN["run"] = False
+    threading.Thread(target=go, daemon=True).start()
 
 def clear_chat():
     n_mem = len(STATE.get("chat") or []); STATE["chat"] = []
@@ -471,6 +497,7 @@ def show(text, kb=None, mode=None, mid=None, page=None):
     elif page is None: STATE["pg"] = None
     STATE["disp_last"] = {"text": text, "kb": kb, "mode": mode}
     _display_write(text, kb, mode, mid)
+    janitor()
 
 # ---- "working" text: never wait silently, never show old buttons while processing ----
 _WORK_N = [0]
@@ -556,7 +583,7 @@ def init_db():
     BOT_PAUSED = (kv_get("bot_paused", "0") == "1") or (kv_get("circuit_breaker", "0") == "1")
     STATE["breaker"] = kv_get("circuit_breaker", "0") == "1"
 
-_SHARED_KV = ("alert_", "disp_", "kb_", "cfg:", "shortcuts", "chat_ids", "lessons", "brief:", "bot_paused", "circuit_breaker", "paper_")   # same in live and paper mode
+_SHARED_KV = ("alert_", "disp_", "kb_", "cfg:", "shortcuts", "chat_ids", "lessons", "brief:", "bot_paused", "circuit_breaker", "paper_", "untradable")   # same in live and paper mode
 def _kvk(k): return k if (not PAPER["on"] or str(k).startswith(_SHARED_KV)) else "paper:" + str(k)   # cooldowns, daily lock, momentum counter... are separate in paper mode
 def kv_get(k, d=None):
     c = conn(True); r = c.execute("SELECT v FROM kv WHERE k=?", (_kvk(k),)).fetchone(); c.close(); return r['v'] if r else d
@@ -1245,6 +1272,34 @@ def position_size_momentum(sl_pct, btc_down=False):
     if budget < MIN_ORDER_USDT: return 0.0
     return round(budget, 2)
 
+# ---------------- COINS THE BOT'S API CANNOT BUY ----------------
+UNTRADABLE_DAYS = 7
+class UntradableError(RuntimeError): pass
+
+def _unified_only_error(e):
+    t = str(e); return "40084" in t or "Unified Account API" in t        # Bitget: Classic account, coin needs the Unified Account API
+
+def untradable_map():
+    try: m = json.loads(kv_get("untradable", "{}") or "{}")
+    except Exception: m = {}
+    now = time.time(); return {k: v for k, v in m.items() if now - float(v) < UNTRADABLE_DAYS * 86400}
+
+def is_untradable(sym): return sym in untradable_map()
+
+def mark_untradable(sym):
+    m = untradable_map(); m[sym] = time.time(); kv_set("untradable", json.dumps(m))
+
+def place_market_buy(sym, spend):
+    """The one place a market buy is sent. A coin Bitget refuses for Classic accounts (code 40084) is remembered and skipped everywhere."""
+    base = sym.split("/")[0]
+    if is_untradable(sym): raise UntradableError(f"{base} can't be bought through the bot's API (Bitget refused it earlier, code 40084). Buy it in the Bitget app. The bot skips it for {UNTRADABLE_DAYS} days.")
+    try: return exchange.create_market_buy_order(sym, spend, {'createMarketBuyOrderRequiresPrice': False})
+    except Exception as e:
+        if _unified_only_error(e):
+            mark_untradable(sym)
+            raise UntradableError(f"{base} can't be bought through the bot's API: Bitget says your Classic account can't use the Unified Account API this coin needs (code 40084). Buy it in the Bitget app. The bot will skip it for {UNTRADABLE_DAYS} days.") from e
+        raise
+
 def open_trade(sym, chg, rsi, reason):
     with EXEC_LOCK:
         if any(p["symbol"] == sym for p in get_positions()):
@@ -1252,7 +1307,8 @@ def open_trade(sym, chg, rsi, reason):
         if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: return False
         spend = position_size()
         if spend < MIN_ORDER_USDT: log("Not enough USDT"); return False
-        o = exchange.create_market_buy_order(sym, spend, {'createMarketBuyOrderRequiresPrice': False})
+        try: o = place_market_buy(sym, spend)
+        except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
         px, filled, fee = fill_info(o, sym, spend / exchange.fetch_ticker(sym)['last'])
         qty = max(0.0, filled - fee)
         if qty <= 0: raise RuntimeError(f"Buy fill for {sym} returned no net base quantity")
@@ -1437,6 +1493,7 @@ def gain_15m(sym):
 
 def gate_check(sym, t):
     fails = []; rsi = None
+    if is_untradable(sym): fails.append("API can't trade this coin (Bitget refused it)")
     try:
         pct, vol = t.get('percentage'), t.get('quoteVolume')
         if pct is None: fails.append("no 24H Change")
@@ -1739,7 +1796,8 @@ def scan_and_buy_momentum():
                 if not trading_allowed() or any(p["symbol"] == sym for p in get_positions()) or len(get_positions()) >= MAX_OPEN_POSITIONS: continue
                 spend = position_size_momentum(sl_pct, btc_down=btc_down)
                 if spend < MIN_ORDER_USDT: return False
-                o = exchange.create_market_buy_order(sym, spend, {'createMarketBuyOrderRequiresPrice': False})
+                try: o = place_market_buy(sym, spend)
+                except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
                 px, filled, fee = fill_info(o, sym, spend / price)
                 qty = max(0.0, filled - fee)
                 if qty <= 0: return False
@@ -1860,6 +1918,20 @@ def _verdict_raw(sym):
         return "HOLD", rsi
     except Exception: return "HOLD", None
 
+_NGN = {"t": 0, "r": None}
+def ngn_rate():
+    """USD->NGN (USDT ~ USD). Cached 10 min; keeps the last good rate if the lookup fails; None if never fetched."""
+    if _NGN["r"] and time.time() - _NGN["t"] < 600: return _NGN["r"]
+    for url, pick in (("https://open.er-api.com/v6/latest/USD", lambda j: j["rates"]["NGN"]), ("https://api.exchangerate-api.com/v4/latest/USD", lambda j: j["rates"]["NGN"])):
+        try:
+            r = float(pick(requests.get(url, timeout=6).json()))
+            if r > 0: _NGN["r"] = r; _NGN["t"] = time.time(); return r
+        except Exception: continue
+    return _NGN["r"]
+
+def _ngn(v, r, signed=False):
+    return "" if not r else f" (₦{v*r:+,.0f})" if signed else f" (₦{v*r:,.0f})"
+
 def holdings_text():
     try: bal = exchange.fetch_balance()
     except Exception as e: return f"❌ Could not read the account: {str(e)[:120]}"
@@ -1876,9 +1948,11 @@ def holdings_text():
             l2 = f"{tag}{(price/p['entry_price']-1)*100:+.2f}% (${pnl:+.2f}) | Entry {p['entry_price']:.6g} | Stop {p['stop_loss']:.6g}"
         else: l2 = "Not tracked by the bot"
         lines += [f"{'🟢' if p and price >= p['entry_price'] else '⚪'} {coin} ${val:.2f}", l2, f"RSI {rsi:.0f} | ➜ {v}" if rsi is not None else f"➜ {v}", ""]
-    d = daily_row()
-    lines += [f"💰 Total ${free + coins_val:.2f} | Cash ${free:.2f} | Coins ${coins_val:.2f}", f"Today PnL ${d['pnl']:+.2f}"]
-    return "\n".join(lines)
+    d = daily_row(); r = ngn_rate()
+    head = lines[:2 + (1 if PAPER["on"] else 0)]
+    summary = [f"Total: ${free + coins_val:,.2f}{_ngn(free + coins_val, r)}", f"Cash: ${free:,.2f}", f"Coins: ${coins_val:,.2f}",
+               f"Today's PnL: {'+' if d['pnl'] >= 0 else '-'}${abs(d['pnl']):,.2f}"] + ([f"Rate: $1 = ₦{r:,.0f}"] if r else []) + ["━━━━━━━━━━"]
+    return "\n".join(head + summary + lines[len(head):])
 
 def _px(p): return f"{p:,.2f}" if p >= 100 else (f"{p:.4f}" if p >= 0.1 else f"{p:.6f}")
 
@@ -2832,7 +2906,7 @@ def execute_manual_buy(sym, amount_usdt=None):
         spend = math.floor(spend * 100) / 100
         if spend < MIN_ORDER_USDT: raise ValueError(f"Insufficient free USDT; available ${free:.2f}, minimum ${MIN_ORDER_USDT:.2f}")
         if spend > free: raise ValueError("Requested amount exceeds free USDT")
-        order = exchange.create_market_buy_order(sym, spend, {'createMarketBuyOrderRequiresPrice': False})
+        order = place_market_buy(sym, spend)
         px, filled, base_fee = fill_info(order, sym, spend / price)
         qty = max(0.0, float(filled) - float(base_fee or 0))
         if qty <= 0: raise RuntimeError("Exchange returned no net filled quantity; position not recorded")
@@ -3159,7 +3233,7 @@ def show_menu(name, mid=None):
 
 def _fail_bucket(f):
     f = str(f)
-    for key, name in (("24H Change", "24h change out of range"), ("volume", "volume too low"), ("spread", "spread too wide"), ("bid/ask", "no bid/ask"), ("cooling", "cooling down"),
+    for key, name in (("API can't trade", "API can't trade (Bitget refused)"), ("24H Change", "24h change out of range"), ("volume", "volume too low"), ("spread", "spread too wide"), ("bid/ask", "no bid/ask"), ("cooling", "cooling down"),
                       ("RSI", "RSI out of range"), ("stretched", "stretched above MA10"), ("trend", "trend (price>MA5>MA10)"), ("spike", "15m vertical spike"), ("candle", "no candle data"), ("15m data", "no candle data"), ("gate error", "gate error")):
         if key in f: return name
     return f[:24]
@@ -3173,6 +3247,8 @@ def funnel_text():
     if len(get_positions()) >= MAX_OPEN_POSITIONS: block.append("max positions reached")
     if STATE.get("btc_blocked") and STRATEGY_PULLBACK: block.append("BTC filter (pullback only)")
     L.append("Blocking buys now: " + (", ".join(block) if block else "nothing ✅"))
+    ut = untradable_map()
+    if ut: L.append("API can't trade: " + ", ".join(k.split("/")[0] for k in sorted(ut)) + f" (retried after {UNTRADABLE_DAYS} days)")
     rows = STATE.get("gate_rows") or []
     if rows:
         cnt = {}
@@ -3247,6 +3323,7 @@ def search_coin(query, mid=None):
              f"Volume 24H: ${float(vol) / 1e6:.1f}M" if vol else "Volume 24H: —",
              "", f"{icon} {name}", why]
     if x.get("extension") is not None: lines.append(f"{x['extension']:+.1f}% vs MA20 · last 3h {x['impulse']:+.1f}%")
+    if is_untradable(sym): lines.append("⚠️ Bitget refused this coin through the bot's API; buy it in the Bitget app.")
     show("\n".join(lines), inline([[(f"🛒 Buy {base}", f"bz:{base}"), ("🔬 Full analysis", f"analyze:{base}")], back]), None, mid)
 
 def paper_screen(mid=None, note=""):
@@ -3528,6 +3605,7 @@ def listen_telegram():
             for upd in r.get("result", []):
                 last = upd["update_id"]
                 cb = upd.get("callback_query")
+                _note_mid(((cb or {}).get("message") or upd.get("message") or {}).get("message_id"))
                 if cb:
                     chat_id = str((cb.get("message") or {}).get("chat", {}).get("id", ""))
                     if chat_id == TG_CHAT_ID:
@@ -3592,7 +3670,7 @@ def run_bot():
         send_alert("⚠️ DATABASE STORAGE WARNING: configure a Render persistent disk and set RENDER_DISK_PATH=/var/data (or DB_PATH=/var/data/sniper.db); otherwise deploy/restart can erase positions, PnL and safety state.", layer="alert")
     if SELL_LEFTOVERS: sell_existing_coins()
     elif ADOPT_UNTRACKED: adopt_untracked()
-    if STARTUP_CLEAN and not kv_get("disp_mid") and not kv_get("alert_mid"):
+    if STARTUP_CLEAN:
         try: sweep_chat()
         except Exception as e: log(f"startup sweep err {e}")
     reset_display_layers()
