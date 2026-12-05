@@ -140,12 +140,22 @@ def _sync_markets(ex):
                 else: ex.load_markets()
             except Exception as e: log(f"markets sync err {e}")
 
-class _ExRouter:
+class _RealRouter:
     def __getattr__(self, name):
         ctx = getattr(_L, "ctx", None)
         if ctx == "scan": _sync_markets(_SCAN_EX); return getattr(_SCAN_GATED, name)
         if ctx not in ("out", "chat"): return getattr(_ENGINE_EX, name)
         _sync_markets(_UI_EX); return getattr(_UI_EX, name)
+REAL = _RealRouter()
+PAPER = {"on": False}
+PAPER_METHODS = {"fetch_balance", "create_market_buy_order", "create_market_sell_order", "create_order", "fetch_open_orders", "cancel_order", "fetch_order", "fetch_my_trades", "fetch_closed_orders", "fetch_orders"}
+class _ExRouter:
+    """Every exchange call goes through here. In paper mode, account and order calls go to the simulator; market data stays real, and any other order-changing call is blocked."""
+    def __getattr__(self, name):
+        if PAPER["on"]:
+            if name in PAPER_METHODS: return getattr(PAPER_EX, name)
+            if name.startswith(("create_", "cancel_", "edit_", "withdraw", "transfer", "private")): raise RuntimeError(f"paper mode: real exchange call '{name}' blocked")
+        return getattr(REAL, name)
 exchange = _ExRouter()
 app = Flask(__name__)
 BOT_PAUSED = False
@@ -164,8 +174,11 @@ def log(*a):
         lg = STATE.setdefault("logs", []); lg.append((time.time(), line[:200])); del lg[:-80]
     except Exception: pass
 _L = threading.local()
-ALERT_KEEP = 6
-PAGE_CHARS = 3300
+ALERT_KEEP = 24                                          # alerts remembered (browse with ◀ Older / Newer ▶)
+PAGE_CHARS = int(os.getenv("PAGE_CHARS", "900"))          # one output screen: at most this many characters ...
+PAGE_LINES = int(os.getenv("PAGE_LINES", "14"))           # ... and this many lines; longer text is paged with ◀ ▶ buttons
+ALERT_PAGE_CHARS = int(os.getenv("ALERT_PAGE_CHARS", "650"))
+SILENT_PREFIXES = ("🛡", "🔁", "✅", "🔧", "🧹", "ℹ️")      # routine alerts update the Alerts layer in place (no buzz, nothing moves)
 STARTUP_CLEAN = os.getenv("STARTUP_CLEAN", "1") == "1"
 SWEEP_SPAN = 400
 _IDLOCK = threading.Lock()
@@ -208,7 +221,12 @@ def raw_send(msg, kb=None, mode=None):
     return (r.get("result") or {}).get("message_id") if r.get("ok") else None
 
 def nav_kb(): return inline([[("📋 Menu", "m:main"), ("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0"), ("⚙️ System", "sys:panel")]])
-def alert_kb(): return inline([[("📋 Menu", "m:main"), ("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0")], [("🗑 Clear", "al:clear")]])
+def alert_kb(page=0, n=1):
+    rows = []
+    if n > 1: rows.append([{"text": "◀ Older" if page < n - 1 else "·", "callback_data": f"ap:{min(page + 1, n - 1)}"}, {"text": f"{page + 1}/{n}", "callback_data": f"ap:{page}"},
+                           {"text": "Newer ▶" if page > 0 else "·", "callback_data": f"ap:{max(page - 1, 0)}"}])
+    rows += inline([[("📋 Menu", "m:main"), ("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0")], [("🗑 Clear", "al:clear")]])["inline_keyboard"]
+    return {"inline_keyboard": rows}
 
 def _repost_display():
     """Rebuild lower Telegram layers after a fresh alert: Alerts first, then Menu, then command/dashboard output."""
@@ -223,31 +241,49 @@ def _repost_display():
         kv_set("disp_mid", r["result"]["message_id"])
         tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
 
-def _alert_text(ring):
-    text = "🔔 ALERTS (latest last)\n" + "\n──────\n".join(ring)
-    while len(text) > 3900 and len(ring) > 1: ring = ring[1:]; text = "🔔 ALERTS (latest last)\n" + "\n──────\n".join(ring)
-    return text
+def _alert_pages(ring):
+    pages, cur, n = [], [], 0                        # page 0 = newest
+    for a_ in reversed(ring):
+        a_ = str(a_)[:450]
+        if cur and n + len(a_) + 8 > ALERT_PAGE_CHARS: pages.append(cur); cur, n = [], 0
+        cur.append(a_); n += len(a_) + 8
+    if cur: pages.append(cur)
+    return pages or [["(no alerts)"]]
+
+def _alert_text(ring, page=0):
+    pages = _alert_pages(ring); page = min(max(int(page), 0), len(pages) - 1)
+    head = "🔔 ALERTS (latest last)" + (f" · page {page + 1}/{len(pages)}" if len(pages) > 1 else "")
+    return head + "\n" + "\n──────\n".join(reversed(pages[page])), page, len(pages)
+
+def _ring_get():
+    try: return json.loads(kv_get("alert_ring", "[]") or "[]")
+    except Exception: return []
 
 def _resend_alerts():
     """Re-send the alert layer as it is (no new line), e.g. below a re-created keyboard carrier."""
-    try: ring = json.loads(kv_get("alert_ring", "[]") or "[]")
-    except Exception: ring = []
-    old = kv_get("alert_mid")
+    ring = _ring_get(); old = kv_get("alert_mid")
     if not ring and not str(old or "").isdigit(): return
-    mid = raw_send(_alert_text(ring or ["(no alerts)"]), alert_kb())
+    text, page, n = _alert_text(ring or ["(no alerts)"])
+    mid = raw_send(text, alert_kb(page, n))
     if mid:
         kv_set("alert_mid", mid)
         if str(old or "").isdigit(): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
 
+def alert_page(page, mid):
+    text, page, n = _alert_text(_ring_get(), page)
+    tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": text, "reply_markup": alert_kb(page, n)}, quiet=True)
+
 def alert_layer(msg, kb=None):
   with _LAYER_LOCK:
-    try: ring = json.loads(kv_get("alert_ring", "[]") or "[]")
-    except Exception: ring = []
-    ring = (ring + [f"{time.strftime('%H:%M', time.gmtime(time.time() + 3600))} {str(msg).strip()[:450]}"])[-ALERT_KEEP:]
+    ring = (_ring_get() + [f"{time.strftime('%H:%M', time.gmtime(time.time() + 3600))} {str(msg).strip()[:450]}"])[-ALERT_KEEP:]
     kv_set("alert_ring", json.dumps(ring, ensure_ascii=False))
-    text = _alert_text(ring)
+    text, page, n = _alert_text(ring, 0)
+    kbd = kb if kb and "keyboard" in kb else alert_kb(page, n)
     old = kv_get("alert_mid")
-    mid = raw_send(text, kb if kb and "keyboard" in kb else alert_kb())
+    if str(msg).lstrip().startswith(SILENT_PREFIXES) and str(old or "").isdigit():
+        r = tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(old), "text": text, "reply_markup": kbd}, quiet=True)
+        if r.get("ok") or "not modified" in str(r.get("description", "")): return      # layer stayed exactly where it was
+    mid = raw_send(text, kbd)
     if mid:
         kv_set("alert_mid", mid)
         if old:
@@ -257,6 +293,7 @@ def alert_layer(msg, kb=None):
 
 def send_alert(msg, kb=None, mode=None, layer=None):
     ctx = getattr(_L, "ctx", None)
+    if PAPER["on"] and not str(msg).startswith("📝") and (layer or "alert") != "chat" and ctx != "chat": msg = "📝 PAPER · " + str(msg)
     layer = layer or ("chat" if ctx == "chat" else "out" if ctx == "out" else "alert")
     if layer == "chat": track_chat(raw_send(msg, kb, mode))
     elif layer == "out": show(msg, None if (kb and "keyboard" in kb) else (kb or nav_kb()), mode)
@@ -284,7 +321,7 @@ def keyboard_alive():
 def ensure_keyboard(force=False):
     """Install the bottom keyboard (Menu + 2 shortcuts) on a permanent carrier message at the top of the chat.
     Clean-ups and Clear chat never delete it, and it is re-created whenever it is missing."""
-    ver = "k3:" + ",".join(get_shortcuts())
+    ver = "k4:" + ",".join(get_shortcuts())
     if not force and kv_get("kb_ver") == ver and keyboard_alive(): return
     old = kv_get("kb_mid"); mid = raw_send(KB_TEXT, keyboard())
     if not mid: return
@@ -310,10 +347,20 @@ def note_error(kind, e=None):
         except Exception as e: log(f"could not persist circuit breaker: {e}")
         send_alert(f"🛑 CIRCUIT BREAKER: {BREAKER_ERRORS} errors in 10 min (last: {kind}). Buying paused.", layer="alert")
 
+_TGS = threading.local()
+def _tg_http():
+    """One keep-alive HTTPS session per thread: every Telegram call re-uses the open connection instead of a fresh TLS handshake."""
+    s_ = getattr(_TGS, "s", None)
+    if s_ is None:
+        try: s_ = requests.Session(); s_.mount("https://", requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=4, max_retries=0))
+        except Exception: s_ = requests
+        _TGS.s = s_
+    return s_
+
 def tg_api(method, body, quiet=False):
     if not TG_TOKEN: return {}
     try:
-        r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=10)
+        r = _tg_http().post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=10)
         try: data = r.json()
         except Exception: data = {}
         if not quiet and (not r.ok or not data.get("ok")): log(f"TG {method} FAILED HTTP {r.status_code}: {data.get('description', r.text[:250])}")
@@ -367,19 +414,22 @@ def clear_chat():
     show(f"🧹 Chat cleared — {len(ids)} chat messages deleted, AI memory reset ({n_mem}).\n(Telegram only lets bots delete messages from the last 48h.)",
          inline([[("⚙️ System", "sys:panel"), ("💼 Portfolio", "pf:r"), ("🔎 Markets", "mk:0")]]))
 
-def _loading(mid=None):
-    mid = mid or kv_get("disp_mid")
-    if mid: tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": "⏳ Loading…"}, quiet=True)
-
-def split_pages(text, size=PAGE_CHARS):
-    pages, cur = [], ""
+def split_pages(text, size=None, lines=None, html_mode=False):
+    """Split into screens of at most `size` chars / `lines` lines. In HTML mode an open <pre> block is closed and re-opened across pages."""
+    size = size or PAGE_CHARS; lines = lines or PAGE_LINES
+    pages, cur, n, in_pre = [], [], 0, False
+    def flush():
+        nonlocal cur, n
+        if cur: pages.append("\n".join(cur) + ("</pre>" if html_mode and in_pre else "")); cur, n = [], 0
     for line in str(text).split("\n"):
-        while len(line) > size:
-            if cur: pages.append(cur); cur = ""
-            pages.append(line[:size]); line = line[size:]
-        if cur and len(cur) + len(line) + 1 > size: pages.append(cur); cur = line
-        else: cur = f"{cur}\n{line}" if cur else line
-    if cur: pages.append(cur)
+        while len(line) > size and not (html_mode and "<" in line):
+            flush(); pages.append(line[:size]); line = line[size:]
+        if cur and (n + len(line) + 1 > size or len(cur) >= lines):
+            flush()
+            if html_mode and in_pre: cur, n = ["<pre>"], 5
+        cur.append(line); n += len(line) + 1
+        if html_mode: in_pre = (in_pre or "<pre>" in line) and "</pre>" not in line
+    flush()
     return pages or [""]
 
 def pager_kb(kb, i, n):
@@ -388,16 +438,8 @@ def pager_kb(kb, i, n):
     if kb and "inline_keyboard" in kb: rows += kb["inline_keyboard"]
     return {"inline_keyboard": rows}
 
-def show(text, kb=None, mode=None, mid=None, page=None):
-  with _LAYER_LOCK:
-    text = str(text)
-    if kb is None: kb = nav_kb()                  # every output carries the navigation keys
-    if mode is None and len(text) > PAGE_CHARS:
-        pages = split_pages(text); STATE["pg"] = {"text": text, "kb": kb}
-        i = min(max(page or 0, 0), len(pages) - 1)
-        text = f"{pages[i]}\n\n📄 {i+1}/{len(pages)}"; kb = pager_kb(kb, i, len(pages))
-    elif page is None: STATE["pg"] = None
-    STATE["disp_last"] = {"text": text, "kb": kb, "mode": mode}
+def _display_write(text, kb, mode, mid=None):
+    """Low-level write of the Output layer: edit in place, or (re)create it if it is missing."""
     if not mid: mid = kv_get("disp_mid")
     body = {"chat_id": TG_CHAT_ID, "text": text[:4000]}
     if kb: body["reply_markup"] = kb
@@ -413,13 +455,84 @@ def show(text, kb=None, mode=None, mid=None, page=None):
         kv_set("disp_mid", r["result"]["message_id"])
         if mid: tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, quiet=True)
 
+def show(text, kb=None, mode=None, mid=None, page=None):
+  with _LAYER_LOCK:
+    text = str(text)
+    w = STATE.get("work")
+    if w: w["done"] = True                         # a real result replaces the "working" text
+    if kb is None: kb = nav_kb()                  # every output carries the navigation keys
+    if len(text) > PAGE_CHARS or text.count("\n") + 1 > PAGE_LINES:
+        pages = split_pages(text, html_mode=bool(mode))
+        if len(pages) > 1:
+            STATE["pg"] = {"text": text, "kb": kb, "mode": mode}
+            i = min(max(page or 0, 0), len(pages) - 1); STATE["pg_i"] = i
+            text = f"{pages[i]}\n\n📄 {i+1}/{len(pages)}"; kb = pager_kb(kb, i, len(pages))
+        elif page is None: STATE["pg"] = None
+    elif page is None: STATE["pg"] = None
+    STATE["disp_last"] = {"text": text, "kb": kb, "mode": mode}
+    _display_write(text, kb, mode, mid)
+
+# ---- "working" text: never wait silently, never show old buttons while processing ----
+_WORK_N = [0]
+WORK_LABELS = {"/portfolio": "Portfolio", "/holdings": "Portfolio", "/status": "Portfolio", "/markets": "Markets", "/system": "System panel", "/positions": "Open positions", "/pnl": "Profit & Loss",
+               "/history": "Trade history", "/audit": "Audit", "/health": "AI health", "/doctor": "AI Doctor", "/fixai": "AI repair", "/momentum": "Momentum scan", "/gates": "Market gates",
+               "/stats": "Statistics", "/buy": "Buy menu", "/sell": "Sell menu", "/start": "Start", "/pause": "Pause", "/resume": "Resume", "/break": "Emergency break", "/search": "Coin search"}
+FAST_CMDS = ("/menu", "/next", "/prev", "/chat", "/newchat", "/clearchat", "/sell", "/pause", "/resume")
+FAST_CB = ("m:", "cg:", "cf:", "sc:", "pr:", "pg:", "bz:", "sl:", "ap:", "al:", "chat:", "pp:off", "pp:reset", "sys:pause", "sys:resume")
+CB_LABELS = {"pf:r": "Portfolio", "sys:status": "Portfolio", "sys:panel": "System panel", "sys:audit": "Audit", "sys:health": "AI health", "sys:doctor": "AI Doctor", "sys:fixai": "AI repair",
+             "sys:stats": "Statistics", "sys:gates": "Market gates", "sys:break": "Emergency break", "moms": "Momentum list", "m:paper": "Paper mode", "cx:go": "Cancelling orders"}
+
+def _cb_label(data):
+    if data in CB_LABELS: return CB_LABELS[data]
+    try:
+        for _t, items in MENUS.values():
+            for lab, cb in items:
+                if cb == data: return lab.split(" ", 1)[-1]
+    except NameError: pass
+    if data.startswith(("mk:", "mkr:")): return ["Gainers", "Losers", "Market gates", "BTC filter", "Buy list", "Entry timing"][int(data.split(":")[1]) % 6] if data.split(":")[1].isdigit() else "Markets"
+    if data.startswith("analyze:"): return "Analysis of " + data.split(":", 1)[1].upper()
+    if data.startswith("sy:"): return "Selling " + data[3:].upper()
+    if data.startswith("by:"): return "Buying " + data.split(":")[1].upper()
+    if data.startswith("sq:"): return "Searching " + data[3:].upper()
+    return "your request"
+
+def work_begin(label, mid=None):
+    """Replace the Output layer by plain 'working' text (all buttons removed) until the real result arrives; a ticker shows it is alive."""
+    mid = mid or kv_get("disp_mid")
+    with _LAYER_LOCK:
+        _WORK_N[0] += 1; w = {"id": _WORK_N[0], "label": label, "t": time.time(), "done": False}; STATE["work"] = w
+        _display_write(f"⏳ {label}…\nWorking, the result will appear here.", {"inline_keyboard": []}, None, mid)
+    def tick():
+        while True:
+            time.sleep(3)
+            with _LAYER_LOCK:
+                if w["done"] or STATE.get("work") is not w: return
+                _display_write(f"⏳ {label}… {int(time.time() - w['t'])}s\nStill working.", {"inline_keyboard": []}, None, mid)
+    threading.Thread(target=tick, daemon=True).start()
+    return w
+
+def work_end(w):
+    """Guarantee the Output layer never stays on 'working': if nothing replaced it, put back the last screen or say it is done."""
+    if not w: return
+    with _LAYER_LOCK:
+        if STATE.get("work") is w: STATE["work"] = None
+        if w["done"]: return
+        w["done"] = True
+        last = STATE.get("disp_last")
+        if last and last.get("text") and not str(last["text"]).startswith("⏳"): _display_write(last["text"], last.get("kb"), last.get("mode"))
+        else: _display_write(f"✅ {w['label']} done. Details are in the Alerts layer above.", nav_kb(), None)
+
 def inline(rows): return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in r] for r in rows]}
 
 # ---------------- DATABASE ----------------
-def conn():
-    folder = os.path.dirname(os.path.abspath(DB_PATH))
+def _db_path(live=False):
+    return DB_PATH[:-3] + "_paper.db" if (PAPER["on"] and not live and DB_PATH.endswith(".db")) else (DB_PATH + "_paper" if PAPER["on"] and not live else DB_PATH)
+
+def conn(live=False):
+    path = _db_path(live)
+    folder = os.path.dirname(os.path.abspath(path))
     if folder: os.makedirs(folder, exist_ok=True)
-    c = sqlite3.connect(DB_PATH, timeout=30)
+    c = sqlite3.connect(path, timeout=30)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA busy_timeout=30000")
     c.execute("PRAGMA synchronous=NORMAL")
@@ -443,10 +556,143 @@ def init_db():
     BOT_PAUSED = (kv_get("bot_paused", "0") == "1") or (kv_get("circuit_breaker", "0") == "1")
     STATE["breaker"] = kv_get("circuit_breaker", "0") == "1"
 
+_SHARED_KV = ("alert_", "disp_", "kb_", "cfg:", "shortcuts", "chat_ids", "lessons", "brief:", "bot_paused", "circuit_breaker", "paper_")   # same in live and paper mode
+def _kvk(k): return k if (not PAPER["on"] or str(k).startswith(_SHARED_KV)) else "paper:" + str(k)   # cooldowns, daily lock, momentum counter... are separate in paper mode
 def kv_get(k, d=None):
-    c = conn(); r = c.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone(); c.close(); return r['v'] if r else d
+    c = conn(True); r = c.execute("SELECT v FROM kv WHERE k=?", (_kvk(k),)).fetchone(); c.close(); return r['v'] if r else d
 def kv_set(k, v):
-    c = conn(); c.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (k, str(v))); c.commit(); c.close()
+    c = conn(True); c.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (_kvk(k), str(v))); c.commit(); c.close()
+# ---------------- PAPER MODE (virtual money, real prices, same strategy code) ----------------
+PAPER_START_USDT = max(10.0, float(os.getenv("PAPER_START_USDT", "100")))
+PAPER_SLIPPAGE_PCT = max(0.0, float(os.getenv("PAPER_SLIPPAGE_PCT", "0.05")))   # every simulated market fill is this much worse than the quote
+PAPER_LOCK = threading.RLock()
+
+class PaperEx:
+    """A simulated account. Prices, candles and markets come from the real exchange; balances, orders, stops and fees are simulated.
+    The bot's own buy/sell/stop code runs unchanged on top of it, so paper results show what the real code would have done."""
+    def _w(self):
+        try: w = json.loads(kv_get("paper_wallet", "") or "")
+        except Exception: w = None
+        if not isinstance(w, dict) or "free" not in w: w = {"free": {"USDT": PAPER_START_USDT}, "orders": [], "nid": 1, "start": PAPER_START_USDT}
+        return w
+    def _save(self, w): kv_set("paper_wallet", json.dumps(w))
+    def _quote(self, sym, side):
+        t = REAL.fetch_ticker(sym); last = float(t.get("last") or 0)
+        q = float((t.get("ask") if side == "buy" else t.get("bid")) or last or 0)
+        if q <= 0: raise RuntimeError(f"paper: no price for {sym}")
+        return q * (1 + PAPER_SLIPPAGE_PCT / 100) if side == "buy" else q * (1 - PAPER_SLIPPAGE_PCT / 100)
+    def _order(self, w, sym, side, px, qty, fee_cur, fee, status="closed", **extra):
+        oid = f"P{w['nid']}"; w["nid"] += 1
+        o = {"id": oid, "symbol": sym, "side": side, "status": status, "average": px, "price": px, "filled": qty, "amount": qty, "cost": px * qty,
+             "fee": {"currency": fee_cur, "cost": fee}, "fees": [], "ts": time.time(), **extra}
+        return o
+    def fetch_balance(self, params=None):
+        with PAPER_LOCK:
+            f = {k: v for k, v in self._w()["free"].items() if v > 1e-12 or k == "USDT"}
+            return {"free": dict(f), "used": {k: 0.0 for k in f}, "total": dict(f)}
+    def create_market_buy_order(self, sym, cost, params=None):
+        with PAPER_LOCK:
+            w = self._w(); cost = float(cost); coin = sym.split("/")[0]
+            if cost <= 0 or cost > w["free"].get("USDT", 0) + 1e-9: raise RuntimeError(f"paper: insufficient USDT (${w['free'].get('USDT', 0):.2f}) for ${cost:.2f}")
+            px = self._quote(sym, "buy"); filled = round(cost / px, 8); rate = _fee_rate(sym); feeq = round(filled * rate, 8)
+            w["free"]["USDT"] = round(w["free"]["USDT"] - cost, 8); w["free"][coin] = round(w["free"].get(coin, 0) + filled - feeq, 8)
+            o = self._order(w, sym, "buy", px, filled, coin, feeq, cost=cost); self._save(w); return o
+    def create_market_sell_order(self, sym, qty, params=None):
+        with PAPER_LOCK:
+            w = self._w(); coin = sym.split("/")[0]; qty = float(qty)
+            if qty <= 0 or qty > w["free"].get(coin, 0) * (1 + 1e-9) + 1e-12: raise RuntimeError(f"paper: not enough {coin} to sell")
+            qty = min(qty, w["free"].get(coin, 0)); px = self._quote(sym, "sell"); gross = qty * px; fee = gross * _fee_rate(sym)
+            w["free"][coin] = round(w["free"].get(coin, 0) - qty, 8)
+            if w["free"][coin] <= 1e-12: w["free"].pop(coin, None)
+            w["free"]["USDT"] = round(w["free"].get("USDT", 0) + gross - fee, 8)
+            o = self._order(w, sym, "sell", px, qty, "USDT", fee); self._save(w); return o
+    def create_order(self, sym, typ, side, qty, price=None, params=None):
+        params = params or {}
+        if side == "sell" and params.get("triggerPrice") is not None:
+            with PAPER_LOCK:
+                w = self._w(); oid = f"P{w['nid']}"; w["nid"] += 1
+                w["orders"].append({"id": oid, "symbol": sym, "side": "sell", "status": "open", "amount": float(qty), "triggerPrice": float(params["triggerPrice"]), "ts": time.time(), "chk": time.time()})
+                w["orders"] = w["orders"][-300:]; self._save(w); return {"id": oid}
+        raise RuntimeError("paper: only trigger sells are supported through create_order")
+    def _view(self, o): return {**o, "info": {"triggerPrice": o["triggerPrice"], "size": o["amount"]}}
+    def fetch_open_orders(self, sym=None, since=None, limit=None, params=None):
+        if not (params or {}).get("trigger"): return []
+        with PAPER_LOCK: return [self._view(o) for o in self._w()["orders"] if o["status"] == "open" and (sym is None or o["symbol"] == sym)]
+    def cancel_order(self, oid, sym=None, params=None):
+        with PAPER_LOCK:
+            w = self._w()
+            for o in w["orders"]:
+                if o["id"] == oid and o["status"] == "open": o["status"] = "canceled"; self._save(w); return self._view(o)
+        raise RuntimeError(f"paper: order {oid} not found")
+    def fetch_order(self, oid, sym=None, params=None):
+        with PAPER_LOCK:
+            for o in self._w()["orders"]:
+                if o["id"] == oid: return self._view(o)
+        raise RuntimeError(f"paper: order {oid} not found")
+    def fetch_my_trades(self, sym=None, since=None, limit=None, params=None): return []
+    def fetch_closed_orders(self, sym=None, since=None, limit=None, params=None):
+        with PAPER_LOCK: return [self._view(o) for o in self._w()["orders"] if o["status"] == "closed" and (sym is None or o["symbol"] == sym)]
+    fetch_orders = fetch_closed_orders
+    def tick(self):
+        """Fire simulated stop orders from real prices: a stop triggers when the last price OR any 1-minute low since the last check touched it."""
+        n = 0
+        with PAPER_LOCK:
+            w = self._w(); changed = False
+            for o in w["orders"]:
+                if o["status"] != "open": continue
+                sym = o["symbol"]; coin = sym.split("/")[0]
+                try:
+                    last = float(REAL.fetch_ticker(sym).get("last") or 0)
+                    lows = [float(c[3]) for c in (REAL.fetch_ohlcv(sym, "1m", limit=6) or []) if c and c[3] is not None and c[0] / 1000 >= o.get("chk", o["ts"]) - 60]
+                except Exception as e: log(f"paper tick {sym}: {str(e)[:80]}"); continue
+                o["chk"] = time.time(); changed = True
+                trig = o["triggerPrice"]
+                if last <= 0 or not (last <= trig or (lows and min(lows) <= trig)): continue
+                qty = min(o["amount"], w["free"].get(coin, 0))
+                base = (trig if last >= trig else last) * (1 - PAPER_SLIPPAGE_PCT / 100)
+                if qty <= 1e-12: o["status"] = "canceled"; continue
+                gross = qty * base; fee = gross * _fee_rate(sym)
+                w["free"][coin] = round(w["free"].get(coin, 0) - qty, 8)
+                if w["free"][coin] <= 1e-12: w["free"].pop(coin, None)
+                w["free"]["USDT"] = round(w["free"].get("USDT", 0) + gross - fee, 8)
+                o.update(status="closed", filled=qty, average=base, price=base, cost=gross, fee={"currency": "USDT", "cost": fee}, fees=[], ts=time.time()); n += 1
+            if changed: self._save(w)
+        return n
+PAPER_EX = PaperEx()
+
+def paper_tick():
+    try: return PAPER_EX.tick()
+    except Exception as e: log(f"paper tick err {e}"); return 0
+
+def _ptag(): return "📝 PAPER MODE · virtual money, no real orders\n" if PAPER["on"] else ""
+
+def paper_summary():
+    w = PAPER_EX._w(); eq = equity(); start = float(w.get("start") or PAPER_START_USDT)
+    c = conn(); n = c.execute("SELECT COUNT(*) FROM trades").fetchone()[0]; c.close()
+    return w, eq, start, n
+
+def set_paper(on):
+    """Switch mode. Refused while positions are open, so real and virtual positions can never mix."""
+    with EXEC_LOCK:
+        if bool(on) == PAPER["on"]: return True, "Already " + ("in paper mode." if on else "live.")
+        if get_positions(): return False, f"Close the {len(get_positions())} open position(s) first (TOOL ▸ Sell), then switch."
+        PAPER["on"] = bool(on); kv_set("paper_mode", "1" if on else "0")
+        init_db()
+        for k in ("gates", "gate_rows", "momentum", "monitor", "best"): STATE[k] = [] if k in ("gates", "gate_rows", "momentum") else None
+        STATE["daily_equity_alert"] = False; STATE.pop("equity_error", None); _TICKS["t"] = 0; _VC.clear()
+        daily_row()
+        return True, ("📝 Paper mode ON: virtual $%.0f account, real prices, no real orders." % float(PAPER_EX._w().get("start") or PAPER_START_USDT)) if on else "💵 LIVE mode: real orders are enabled again."
+
+def paper_reset():
+    with EXEC_LOCK:
+        if not PAPER["on"]: return False, "Not in paper mode."
+        c = conn()
+        for t in ("positions", "trades", "daily"): c.execute(f"DELETE FROM {t}")
+        c.commit(); c.close()
+        cc = conn(True); cc.execute("DELETE FROM kv WHERE k LIKE 'paper:%' OR k='paper_wallet'"); cc.commit(); cc.close()
+        STATE["daily_equity_alert"] = False; daily_row()
+        return True, f"♻️ Paper account reset to ${PAPER_START_USDT:.0f}."
+
 def log_trade(sym, entry, px, qty, pnl, reason, gross_pnl=None, entry_fee_usdt=0.0, exit_fee_usdt=0.0, fill_verified=True, fee_estimated=False, kind=None):
     c = conn()
     c.execute("INSERT INTO trades (ts,symbol,entry,exit,qty,pnl,reason,gross_pnl,entry_fee_usdt,exit_fee_usdt,fill_verified,fee_estimated,kind) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -1100,7 +1346,7 @@ def exit_position(p, price, why, qty=None):
         log_trade(sym, p['entry_price'], px, filled, pnl, why, gross_pnl, entry_fee_alloc, exit_fee, True, fee_estimated or bool(p.get('entry_fee_estimated')), p.get('kind'))
         if pnl < 0 and why.startswith("STOP"): kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
         remaining = max(0.0, old_qty - filled)
-        if remaining > max(1e-12, old_qty * 1e-8):
+        if remaining > max(1e-12, old_qty * 1e-8) and remaining * px >= 1.0:      # a leftover under $1 is dust: close the position instead of tracking it (it would later be logged as a phantom "exchange stop")
             update_position(sym, quantity=remaining, entry_fee_usdt=max(0.0, entry_fee_total - entry_fee_alloc))
         else: remove_position(sym, why)
         send_alert(f"{'🟢' if pnl >= 0 else '🔴'} *EXIT:* {why} {sym}\nSold @ {px:.6g} | Net PnL ${pnl:.2f} (entry fee ${entry_fee_alloc:.4f}, exit fee ${exit_fee:.4f})", layer="alert")
@@ -1617,7 +1863,7 @@ def _verdict_raw(sym):
 def holdings_text():
     try: bal = exchange.fetch_balance()
     except Exception as e: return f"❌ Could not read the account: {str(e)[:120]}"
-    free = float(bal['free'].get('USDT', 0) or 0); lines = ["💼 PORTFOLIO", "━━━━━━━━━━"]; coins_val = 0.0
+    free = float(bal['free'].get('USDT', 0) or 0); lines = ["💼 PORTFOLIO", "━━━━━━━━━━"] + ([_ptag().strip()] if PAPER["on"] else []); coins_val = 0.0
     pos = {p['symbol']: p for p in get_positions()}
     coins = held_coins(bal)
     with CtxPool(max_workers=min(8, max(1, len(coins)))) as ex:
@@ -1891,7 +2137,7 @@ def system_text():
     chat_len = len(STATE.get("chat") or [])
     pb_state = f"ON ({'BTC ok' if not STATE.get('btc_blocked') else 'BTC BLOCKING'})" if STRATEGY_PULLBACK else "OFF"
     mo_state = (f"ON (RS ≥ {MOMENTUM_RS_MIN_PCT}%)" if MOMENTUM_USE_RELATIVE_STRENGTH else "ON (no RS filter)") if STRATEGY_MOMENTUM else "OFF"
-    return (f"⚙️ SYSTEM\nTrading: {'PAUSED' if BOT_PAUSED else 'active'}\n"
+    return (_ptag() + f"⚙️ SYSTEM\nTrading: {'PAUSED' if BOT_PAUSED else 'active'}\n"
             f"Pullback: {pb_state}\n"
             f"Momentum: {mo_state}\n"
             f"BTC filter: {'BLOCKING' if STATE['btc_blocked'] else 'ok'}\n"
@@ -2263,6 +2509,7 @@ def recent_errors(n=5, minutes=30):
 
 def system_snapshot():
     L = [f"TIME {time.strftime('%Y-%m-%d %H:%M', time.gmtime())} UTC"]
+    if PAPER["on"]: L.append("MODE: PAPER (virtual money; real prices; no real orders are sent)")
     try:
         bal = exchange.fetch_balance(); free = float(bal['free'].get('USDT', 0) or 0)
         coins = held_coins(bal); cv = sum(a * px for _, _, a, px in coins)
@@ -2627,7 +2874,7 @@ SHORTCUT_CATALOG = {   # key: (button label, command)
 }
 DEFAULT_SHORTCUTS = ["portfolio", "buy"]
 MENU_BUTTON = "📋 Menu"
-BUTTONS = {"📋 menu": "/menu", **{lab.lower(): cmd for lab, cmd in SHORTCUT_CATALOG.values()}, "💬 chat": "/chat"}
+BUTTONS = {"next": "/next", "prev": "/prev", "📋 menu": "/menu", **{lab.lower(): cmd for lab, cmd in SHORTCUT_CATALOG.values()}, "💬 chat": "/chat"}
 
 def get_shortcuts():
     try: ks = json.loads(kv_get("shortcuts", "") or "[]")
@@ -2638,7 +2885,7 @@ def get_shortcuts():
     return ks[:2]
 
 def keyboard():
-    return {"keyboard": [[MENU_BUTTON] + [SHORTCUT_CATALOG[k][0] for k in get_shortcuts()]], "resize_keyboard": True, "is_persistent": True}
+    return {"keyboard": [[MENU_BUTTON] + [SHORTCUT_CATALOG[k][0] for k in get_shortcuts()]], "resize_keyboard": True, "is_persistent": True, "input_field_placeholder": "Type any coin (SOL, PEPE…) for price, RSI, 24H %"}
 
 # ---- editable settings (saved in the database, applied live, always inside safe limits) ----
 CFG = {   # key: (label, global name, step, min, max, type)
@@ -2740,7 +2987,7 @@ def _fmt_money(v): return f"${v:+,.2f}"
 def positions_text():
     pos = get_positions()
     if not pos: return "📈 OPEN POSITIONS\nNone. The bot is waiting for a setup."
-    lines = [f"📈 OPEN POSITIONS {len(pos)}/{MAX_OPEN_POSITIONS}", "━━━━━━━━━━"]; tot = 0.0
+    lines = [f"📈 OPEN POSITIONS {len(pos)}/{MAX_OPEN_POSITIONS}", "━━━━━━━━━━"] + ([_ptag().strip()] if PAPER["on"] else []); tot = 0.0
     for p in pos:
         try: px = _ticker_mark(p["symbol"])
         except Exception: px = None
@@ -2766,7 +3013,7 @@ def pnl_text():
     try: unreal = unrealised_net_pnl()
     except Exception: unreal = None
     def s(days): return sum(r["pnl"] for r in rows if r["ts"] >= now - days * 86400)
-    lines = ["💰 PROFIT & LOSS", "━━━━━━━━━━",
+    lines = ["💰 PROFIT & LOSS", "━━━━━━━━━━"] + ([_ptag().strip()] if PAPER["on"] else []) + [
              f"Today realised: {_fmt_money(d['pnl'])}" + (f" · open {_fmt_money(unreal)}" if unreal is not None else ""),
              f"Last 7 days: {_fmt_money(s(7))}", f"Last 30 days: {_fmt_money(s(30))}", f"All time: {_fmt_money(sum(r['pnl'] for r in rows))}"]
     if rows:
@@ -2780,7 +3027,7 @@ def pnl_text():
 
 def dashboard_text():
     eq = equity(); d = daily_row(); bs = STATE.get("buy_served"); hb = time.time() - STATE["hb_engine"]
-    return "\n".join(["📊 DASHBOARD", "━━━━━━━━━━",
+    return "\n".join(["📊 DASHBOARD", "━━━━━━━━━━"] + ([_ptag().strip()] if PAPER["on"] else []) + [
         f"Equity ${eq:.2f}" if eq else "Equity unavailable (see Exchange Connection)",
         f"Trading: {'⏸ PAUSED' if BOT_PAUSED else '🟢 active'}" + (" · 🛑 breaker" if STATE.get("breaker") else ""),
         f"Open {len(get_positions())}/{MAX_OPEN_POSITIONS} · Today realised {_fmt_money(d['pnl'])}",
@@ -2895,9 +3142,9 @@ MENUS = {
     "tool": ("🛠 TOOL", [("🛒 Buy", "m:buy"), ("💸 Sell", "m:sell"), ("🩺 Audit", "sys:audit"), ("📡 Scan History", "a:scanh"), ("🧹 Cancel Orders", "a:cancel"), ("🔬 Coin Analysis", "a:coin")]),
     "system": ("🖥 SYSTEM", [("📟 Bot Status", "sys:panel"), ("📡 Scanner Status", "a:scanh"), ("🧠 AI Status", "sys:health"), ("🔌 Exchange", "a:exch"), ("🚨 Emergency", "a:emerg"),
                            ("📋 Activity", "a:act"), ("🧯 Error Logs", "a:err"), ("⏸ Pause", "sys:pause"), ("▶️ Resume", "sys:resume"), ("🤖 AI Doctor", "sys:doctor"), ("🛠 Fix AIs", "sys:fixai"), ("🛑 Break", "sys:break")]),
-    "market": ("🌐 MARKET", [("📈 Gainers", "mk:0"), ("📉 Losers", "mk:1"), ("🚦 Market Gates", "mk:2"), ("₿ BTC Analysis", "mk:3"), ("🛒 Buy List", "mk:4"), ("⏱ Entry Timing", "mk:5"), ("🔬 Trade Funnel", "a:funnel")]),
+    "market": ("🌐 MARKET", [("📈 Gainers", "mk:0"), ("📉 Losers", "mk:1"), ("🚦 Market Gates", "mk:2"), ("₿ BTC Analysis", "mk:3"), ("🛒 Buy List", "mk:4"), ("⏱ Entry Timing", "mk:5"), ("🔬 Trade Funnel", "a:funnel"), ("🔍 Search Coin", "a:search")]),
     "setting": ("⚙️ SETTING", [("🤖 Auto-Trading", "cg:auto"), ("🖐 Manual Trading", "cg:manual"), ("🛡 Risk Management", "cg:risk"), ("🛑 Stop-Loss", "cg:sl"), ("🎯 Take-Profit", "cg:tp"),
-                              ("📏 Position Limits", "cg:limits"), ("📉 Daily Loss Limit", "cg:dll"), ("🎚 Trade Frequency", "cg:freq"), ("🧠 AI Configuration", "cg:ai"), ("🔭 Scanner Config", "a:scancfg"), ("🔔 Notifications", "cg:notif"), ("⌨️ Shortcuts", "m:shortcuts")]),
+                              ("📏 Position Limits", "cg:limits"), ("📉 Daily Loss Limit", "cg:dll"), ("🎚 Trade Frequency", "cg:freq"), ("🧠 AI Configuration", "cg:ai"), ("🔭 Scanner Config", "a:scancfg"), ("🔔 Notifications", "cg:notif"), ("📝 Paper Mode", "m:paper"), ("⌨️ Shortcuts", "m:shortcuts")]),
 }
 
 def menu_text():
@@ -2968,6 +3215,53 @@ def strategy_stats_text():
     L.append("EXITS: " + " · ".join(f"{k} {len(v)} ({sum(v):+.2f})" for k, v in sorted(ex.items(), key=lambda x: -len(x[1]))[:4]))
     return "\n".join(L + warn)
 
+def search_label(x):
+    """EARLY / NEUTRAL / LATE / OVERBOUGHT. Overbought uses the same 1h-RSI line that blocks manual buys."""
+    if x.get("rsi") is not None and x["rsi"] >= MANUAL_OVERBOUGHT_RSI: return "OVERBOUGHT", "🔥", f"1h RSI {x['rsi']:.0f} is at/above {MANUAL_OVERBOUGHT_RSI:.0f}; manual buys are blocked"
+    if x["label"] == "EARLY": return "EARLY ENTRY", "🟢", "uptrend building, not stretched"
+    if x["label"] == "LATE": return "LATE ENTRY", "🔴", x.get("reason") or "already stretched"
+    return "NEUTRAL", "🟡", x.get("reason") or "wait for confirmation"
+
+def _find_base(q):
+    q = re.sub(r"[^A-Z0-9]", "", str(q).upper().replace("/USDT", "").replace("USDT", "")) or ""
+    if not q: return None, []
+    if f"{q}/USDT" in exchange.markets and exchange.markets[f"{q}/USDT"].get("active", True): return q, []
+    near = sorted({m.split("/")[0] for m in exchange.markets if m.endswith("/USDT") and ":" not in m and q in m.split("/")[0]}, key=lambda b: (not b.startswith(q), len(b)))[:6]
+    return None, near
+
+def search_coin(query, mid=None):
+    base, near = _find_base(query)
+    back = [("🔍 Search again", "a:search"), ("🌐 Market", "m:market")]
+    if not base:
+        rows = ([[(b, f"sq:{b}") for b in near[:3]], [(b, f"sq:{b}") for b in near[3:6]]] if near else []) + [back]
+        show(f"🔍 SEARCH\nNo Bitget spot USDT market for '{str(query)[:20]}'." + ("\nDid you mean:" if near else "") , inline([r for r in rows if r]), None, mid); return
+    sym = f"{base}/USDT"
+    try: t = exchange.fetch_ticker(sym)
+    except Exception as e: show(f"🔍 {sym}\n❌ {str(e)[:120]}", inline([back]), None, mid); return
+    x = entry_timing(sym, t, force=True); name, icon, why = search_label(x)
+    price = float(t.get("last") or x.get("price") or 0); pct = t.get("percentage"); vol = t.get("quoteVolume")
+    lines = [f"🔍 {sym}", "━━━━━━━━━━",
+             f"Price: ${_px(price)}" if price else "Price: unavailable",
+             f"RSI (1h): {x['rsi']:.0f}" if x.get("rsi") is not None else "RSI (1h): unavailable (not enough candles)",
+             f"24H: {float(pct):+.2f}%" if pct is not None else "24H: unavailable",
+             f"Volume 24H: ${float(vol) / 1e6:.1f}M" if vol else "Volume 24H: —",
+             "", f"{icon} {name}", why]
+    if x.get("extension") is not None: lines.append(f"{x['extension']:+.1f}% vs MA20 · last 3h {x['impulse']:+.1f}%")
+    show("\n".join(lines), inline([[(f"🛒 Buy {base}", f"bz:{base}"), ("🔬 Full analysis", f"analyze:{base}")], back]), None, mid)
+
+def paper_screen(mid=None, note=""):
+    if PAPER["on"]:
+        w, eq, start, n = paper_summary()
+        txt = (f"📝 PAPER MODE · ON\n━━━━━━━━━━\nVirtual account: ${eq:,.2f} (started ${start:,.0f}) · {((eq / start - 1) * 100 if start else 0):+.2f}%\n"
+               f"Open {len(get_positions())}/{MAX_OPEN_POSITIONS} · closed trades {n}\nFees {_fee_rate('BTC/USDT') * 100:.2f}% per side + {PAPER_SLIPPAGE_PCT:g}% slippage per fill. Real orders are blocked.\n"
+               "Same gates, AI, sizing, stops and take-profits as live.")
+        rows = [[("📊 Paper report", "a:pnl"), ("📈 Positions", "a:pos")], [("♻️ Reset account", "pp:reset"), ("💵 Go live", "pp:off")], [("🔙 Setting", "m:setting")]]
+    else:
+        txt = ("📝 PAPER MODE · OFF (LIVE trading)\n━━━━━━━━━━\nTurn it on to test with a virtual $%.0f account: real prices, the same buy and sell code, no real orders.\n"
+               "You can only switch while no positions are open." % PAPER_START_USDT)
+        rows = [[("📝 Turn paper mode ON", "pp:on")], [("🔙 Setting", "m:setting")]]
+    show((note + "\n\n" if note else "") + txt, inline(rows), None, mid)
+
 def scancfg_text():
     return (f"🔭 SCANNER CONFIG\nWorkers: {SCAN_WORKERS} (max 16)\nRate cap: {SCAN_RPS:g} requests/s\nPullback candidates: {PULLBACK_MAX_CANDIDATES}\nMomentum candidates: {MOMENTUM_MAX_CANDIDATES}\nMomentum scan every {MOMENTUM_SCAN_SECONDS}s\n\n"
             "These are set in Render environment variables (SCAN_WORKERS, SCAN_RPS, PULLBACK_MAX_CANDIDATES, MOMENTUM_MAX_CANDIDATES) because a wrong value can get the API key rate-limited.")
@@ -2982,6 +3276,7 @@ def menu_callback(data, use):
         elif n == "buy": buy_menu(use)
         elif n == "sell": sell_menu(use)
         elif n == "shortcuts": shortcut_screen(None, use)
+        elif n == "paper": paper_screen(use)
         else: return False
     elif data.startswith("a:"):
         a = data[2:]
@@ -2991,6 +3286,9 @@ def menu_callback(data, use):
         if a in screens:
             fn, back, mode = screens[a]; show(fn(), _BACK(back), mode, use)
         elif a == "ask": handle_command("/chat")
+        elif a == "search":
+            STATE["await_search"] = time.time()
+            show("🔍 SEARCH COIN\nType any coin from the Bitget spot market in the message box below (e.g. SOL, PEPE, FUEL).\nYou get price, RSI, 24H % and the verdict: EARLY ENTRY, LATE ENTRY, NEUTRAL or OVERBOUGHT.", inline([[("🌐 Market", "m:market")]]), None, use)
         elif a == "cancel": cancel_orders_screen(use)
         elif a == "coin": coin_picker(use)
         else: return False
@@ -3007,6 +3305,14 @@ def menu_callback(data, use):
         if len(p) == 2 and p[1] in ("1", "2"): shortcut_screen(p[1], use)
         elif len(p) == 3 and p[1] in ("1", "2") and p[2] in SHORTCUT_CATALOG:
             cur = get_shortcuts(); cur[int(p[1]) - 1] = p[2]; kv_set("shortcuts", json.dumps(cur)); ensure_keyboard(True); shortcut_screen(None, use)
+    elif data.startswith("pp:"):
+        a = data[3:]
+        if a == "on": ok, msg = set_paper(True); paper_screen(use, msg)
+        elif a == "off": show("💵 SWITCH TO LIVE?\nReal orders with real money will be enabled again.", inline([[("✅ Yes, go live", "pp:offy"), ("✖ Stay in paper", "m:paper")]]), None, use)
+        elif a == "offy": ok, msg = set_paper(False); paper_screen(use, msg)
+        elif a == "reset": show("♻️ RESET PAPER ACCOUNT?\nVirtual positions, trades and balance are erased. Your real account is not touched.", inline([[("✅ Yes, reset", "pp:resety"), ("✖ Cancel", "m:paper")]]), None, use)
+        elif a == "resety": ok, msg = paper_reset(); paper_screen(use, msg)
+    elif data.startswith("sq:"): STATE.pop("await_search", None); search_coin(data[3:], use)
     elif data.startswith("pr:"):
         if data[3:] in PROFILES: set_profile(data[3:])
         cfg_screen("freq", use)
@@ -3034,7 +3340,13 @@ def handle_command(txt):
     elif cmd in ("/portfolio", "/holdings", "/status"): show_portfolio()
     elif cmd == "/markets": show_markets(0)
     elif cmd == "/system": system_panel()
+    elif cmd in ("/next", "/prev", "next", "prev"):
+        pg = STATE.get("pg")
+        if pg: show(pg["text"], pg["kb"], pg.get("mode"), None, page=STATE.get("pg_i", 0) + (1 if cmd.endswith("next") else -1))
     elif cmd == "/menu": show(menu_text(), menu_kb())
+    elif cmd == "/search":
+        if arg.strip(): search_coin(arg)
+        else: STATE["await_search"] = time.time(); show("🔍 SEARCH COIN\nType a coin name (e.g. SOL).", inline([[("🌐 Market", "m:market")]]))
     elif cmd == "/positions": show(positions_text(), nav_kb())
     elif cmd == "/pnl": show(pnl_text(), nav_kb())
     elif cmd == "/history": show(history_text(), nav_kb(), "HTML")
@@ -3094,14 +3406,14 @@ def handle_command(txt):
         if STATE.get("chat_mode"):
             _L.ctx = "chat"; chat_room(raw)
         else:
+            waiting = time.time() - STATE.get("await_search", 0) < 180
+            if waiting: STATE.pop("await_search", None)
             base = raw.strip().upper()
-            if 2 <= len(base) <= 10 and base.isalnum() and base not in STABLES and f"{base}/USDT" in exchange.markets:
-                send_alert(analyze_coin(f"{base}/USDT"))
-            else:
-                send_alert("Not in chat room. Type a coin name (e.g. SOL) or press 💬 Chat.")
+            if waiting or (2 <= len(base) <= 10 and base.isalnum() and base not in STABLES and f"{base}/USDT" in exchange.markets): search_coin(raw)
+            else: send_alert("Not in chat room. Type a coin name (e.g. SOL), use 🌐 Market ▸ 🔍 Search Coin, or press 💬 Ask AI.")
     else: send_alert("Unknown command.")
 
-DISPLAY_CB = ("mk:", "mkr:", "pf:", "sys:panel", "sys:status", "analyze:", "moms", "pg:", "m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:")
+DISPLAY_CB = ("mk:", "mkr:", "pf:", "sys:panel", "sys:status", "analyze:", "moms", "pg:", "m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:")
 
 def _claim_display(mid):
     # only a tap on the real output-layer message may edit it; stale older ones are deleted
@@ -3114,13 +3426,19 @@ def _claim_display(mid):
     tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": mid}, quiet=True)
     return None
 
-def _slow_cb(data):
-    return data in ("pf:r", "sys:status") or data.startswith(("mkr:", "analyze:")) or (data in ("mk:4", "mk:5") and not STATE.get("momentum"))
-
 def handle_callback(data, mid=None):
+    if data.startswith("ap:") and mid:                       # browse the Alerts layer (older / newer)
+        try: alert_page(int(data[3:]), mid)
+        except Exception as e: log(f"alert page: {e}")
+        return
     use = _claim_display(mid) if data.startswith(DISPLAY_CB) else None
-    if data.startswith(("m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:")) and menu_callback(data, use): return
-    if data.startswith(DISPLAY_CB) and _slow_cb(data): _loading(use)
+    w = None
+    if use and not (data.startswith(FAST_CB) and data != "m:paper"): w = work_begin(_cb_label(data), use)     # shown at once; result replaces it
+    try: _handle_callback(data, mid, use)
+    finally: work_end(w)
+
+def _handle_callback(data, mid, use):
+    if data.startswith(("m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:")) and menu_callback(data, use): return
     if data in ("pf:r", "sys:status"): _TICKS["t"] = 0
     if data.startswith("mk:") or data.startswith("mkr:"):
         try: n = int(data.split(":")[1])
@@ -3131,17 +3449,17 @@ def handle_callback(data, mid=None):
         if pg:
             try: i = int(data[3:])
             except Exception: i = 0
-            show(pg["text"], pg["kb"], None, use, page=i)
+            show(pg["text"], pg["kb"], pg.get("mode"), use, page=i)
     elif data in ("pf:r", "sys:status"): show_portfolio(use)
     elif data == "sys:panel": system_panel(use)
     elif data == "sys:pause": handle_command("/pause")
     elif data == "sys:resume": handle_command("/resume")
     elif data == "sys:stats": handle_command("/stats")
     elif data == "sys:break": handle_command("/break")
-    elif data == "sys:audit": _loading(); handle_command("/audit")
-    elif data == "sys:health": _loading(); handle_command("/health")
-    elif data == "sys:fixai": _loading(); handle_command("/fixai")
-    elif data == "sys:doctor": _loading(); handle_command("/doctor")
+    elif data == "sys:audit": handle_command("/audit")
+    elif data == "sys:health": handle_command("/health")
+    elif data == "sys:fixai": handle_command("/fixai")
+    elif data == "sys:doctor": handle_command("/doctor")
     elif data == "sys:gates": handle_command("/gates")
     elif data == "sys:chat": handle_command("/chat")
     elif data.startswith("analyze:"):
@@ -3155,24 +3473,37 @@ def handle_callback(data, mid=None):
     elif data == "chat:new": clear_chat()
     elif data == "al:clear":
         kv_set("alert_ring", "[]")
-        if mid: tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": "🔔 ALERTS\nCleared."}, quiet=True)
+        if mid: tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": "🔔 ALERTS\nCleared.", "reply_markup": alert_kb()}, quiet=True)
 
 SLOW_CMDS = ("/portfolio", "/holdings", "/status", "/audit", "/momentum", "/health", "/doctor", "/fixai")
 
+def _bg(fn, *a):
+    t = threading.Thread(target=fn, args=a, daemon=True); t.start(); return t
+
 def _run_cmd_bg(text, mid=None):
-    _L.ctx = "out"
+    _L.ctx = "out"; w = None
     try:
-        low = text.strip().lower(); is_cmd = low.startswith("/") or low in BUTTONS
+        low = text.strip().lower(); is_cmd = low.startswith("/") or low in BUTTONS or low in ("next", "prev")
         if mid:
             if STATE.get("chat_mode") and not is_cmd and len(low) >= 2: track_chat(mid)   # your chat text: deleted by Clear chat
-            else: tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, quiet=True)   # commands/menu taps vanish
-        if BUTTONS.get(low, low).partition(" ")[0] in SLOW_CMDS and kv_get("disp_mid"): _loading()
+            else: _bg(tg_api, "deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, True)   # the typed command vanishes at once (in parallel)
+        full = BUTTONS.get(low, low); cmd = full.partition(" ")[0]
+        bare_coin = (not is_cmd) and (not STATE.get("chat_mode")) and 2 <= len(low) <= 10 and low.isalnum()
+        if (is_cmd and cmd not in FAST_CMDS) or bare_coin:
+            w = work_begin(WORK_LABELS.get(cmd) or (f"Looking up {low.upper()}" if bare_coin else cmd[1:].capitalize()))
         handle_command(text)
     except Exception as e: log(f"bg cmd err: {e}")
-    finally: _L.ctx = None
+    finally:
+        try: work_end(w)
+        except Exception as e: log(f"work end err: {e}")
+        _L.ctx = None
+        if time.time() - STATE.get("kb_chk", 0) >= 30:        # the bottom keyboard is permanent: bring its carrier back if it was removed
+            STATE["kb_chk"] = time.time()
+            try: restore_layers()
+            except Exception as e: log(f"keyboard check err: {e}")
 
 def _run_cb_bg(data, mid, cbid=None):
-    if cbid: tg_api("answerCallbackQuery", {"callback_query_id": cbid}, quiet=True)   # stops the spinner at once
+    if cbid: _bg(tg_api, "answerCallbackQuery", {"callback_query_id": cbid}, True)   # stops the spinner at once, in parallel with the work
     _L.ctx = "out"
     try: handle_callback(data, mid)
     except Exception as e: log(f"bg cb err: {e}")
@@ -3252,7 +3583,10 @@ def _scan_cycle_bg():
 
 # ---------------- MAIN ENGINE ----------------
 def run_bot():
-    init_db(); apply_settings(); exchange.load_markets()
+    init_db(); apply_settings()
+    if os.getenv("PAPER_MODE") == "1" or kv_get("paper_mode", "0") == "1":
+        PAPER["on"] = True; init_db(); log("PAPER MODE ON: virtual account, no real orders")
+    exchange.load_markets()
     daily_row()  # capture the UTC-day baseline before adoption or automated trading
     if not DB_PERSISTENT:
         send_alert("⚠️ DATABASE STORAGE WARNING: configure a Render persistent disk and set RENDER_DISK_PATH=/var/data (or DB_PATH=/var/data/sniper.db); otherwise deploy/restart can erase positions, PnL and safety state.", layer="alert")
@@ -3262,13 +3596,14 @@ def run_bot():
         try: sweep_chat()
         except Exception as e: log(f"startup sweep err {e}")
     reset_display_layers()
-    ensure_keyboard(); send_alert("🚀 Bot started. Continuous scanner enabled; top 15 market-cap coins excluded.", layer="alert"); last_scan = 0
+    ensure_keyboard(); send_alert("🚀 Bot started" + (" in 📝 PAPER MODE (virtual money)" if PAPER["on"] else "") + ". Continuous scanner enabled; top 15 market-cap coins excluded.", layer="alert"); last_scan = 0
     STATE["scan_continuous"] = True
     last_audit = time.time() - AUDIT_SECONDS + min(60, AUDIT_SECONDS); last_doc = time.time() - DOCTOR_SECONDS + min(120, DOCTOR_SECONDS)   # first self-audit one minute after start
     while True:
         STATE["hb_engine"] = time.time()
         try:
             with LOCK:
+                if PAPER["on"]: paper_tick()
                 manage_positions(); verify_stops()
                 if time.time() - STATE.get("manual_ai_review_at", 0) >= 900:
                     threading.Thread(target=review_manual_positions, daemon=True).start()
@@ -3295,7 +3630,7 @@ def supervisor():
             if not th[name].is_alive():
                 send_alert(f"🩺 {name} thread died; restarted."); log(f"restarting {name}")
                 th[name] = threading.Thread(target=fn[name], daemon=True); th[name].start()
-        if time.time() - STATE.get("kb_chk", 0) >= 600:      # keyboard carrier deleted by hand or by Telegram? bring it back
+        if time.time() - STATE.get("kb_chk", 0) >= 45:      # keyboard carrier deleted by hand or by Telegram? bring it back
             STATE["kb_chk"] = time.time()
             try: restore_layers()
             except Exception as e: log(f"keyboard check err: {e}")
