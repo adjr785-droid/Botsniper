@@ -328,7 +328,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "59"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "61"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -1610,7 +1610,7 @@ def untradable_map():
 _US_TICKERS = set("AAPL ABBV ABNB ABT ADBE AFRM AGG AMAT AMC AMD AMGN AMZN ARKK ARM ASML AVGO AXP BA BABA BAC BB BIDU BITO BLK BMY BND BRK BRKB C CAT CMCSA COF COIN COP COST CRCL CRM CRWD CSCO CVNA CVS CVX DASH DBC DDOG DE DIA DIS DKNG DOCU EEM EFA ETHE F FBTC FDX GBTC GDX GDXJ GE GILD GLD GM GME GOOG GOOGL GS HD HON HOOD HYG IAU IBIT IBM IEF INTC INTU ISRG ITOT IVV IWM JD JNJ JPM KLAC KO LCID LI LLY LMT LOW LQD LRCX LYFT MA MCD MDB META MMM MRK MRNA MS MSFT MSTR MSTU MU NET NFLX NIO NKE NOW NVDA ORCL OXY PANW PDD PEP PFE PG PINS PLTR PNC PTON PYPL QCOM QQQ RBLX REGN RIVN ROKU RTX SAP SBUX SCHW SHOP SLB SLV SMCI SMH SNAP SNOW SOFI SOXL SOXX SPOT SPXL SPXS SPY SQ SQQQ T TEAM TGT TLT TM TMO TMUS TQQQ TSLA TSM TWLO TXN U UBER UNG UNH UPS UPST USB USO UVXY V VEA VOO VRTX VTI VTV VUG VWO VXX VZ WDAY WFC WMT XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY XOM XPEV ZM".split())
 _TWO_LETTER_OK = {"KO", "GE", "GM", "HD", "PG", "BA", "MA", "MU"}
 # More tickers seen as Bitget stock tokens (Bitget names them "R" + ticker, e.g. RNVDA, RMETA, RLLY, RSOXL).
-_US_TICKERS |= set("ANET ANT AKAM APP ARKB CBRS CELH CHWY CLSK CMG COHR CRDO DELL DHR DUOL ELF ETHA FSLR FTNT GEV GLW HIMS HUBS IONQ IREN JOBY KKR LULU MARA MOD MRVL NBIS NEE NVO OKLO ONON ORCL RDDT RKLB SGOV SNDK SOXS SOXL ULTA VEEV VIST WULF XYZ ABBV ADI AMT BX CCJ CEG DHI GEHC IBKR LEN MPWR NEM NOC PH SHW SYK TT URA VRT WDC STX SLV GLD USO TLT TIP".split())
+_US_TICKERS |= set("ANET ANT AKAM APP ARKB CBRS CELH CHWY CLSK CMG COHR CRDO DELL DHR DUOL ELF ETHA FSLR FTNT GEV GLW HIMS HUBS IONQ IREN JOBY KKR LULU MARA MOD MRVL NBIS NEE NVO OKLO ONON ORCL RDDT RKLB SGOV SNDK SOXS SOXL ULTA VEEV VIST WULF XYZ ABBV ADI AMT BX CCJ CEG DHI GEHC IBKR LEN MPWR NEM NOC PH SHW SYK TT URA VRT WDC STX SLV GLD USO TLT TIP BIPC BAM BEPC BN BIP BEP".split())
 _R_SINGLE = {"S", "F", "T", "V", "C", "U"}
 _REAL_R_COINS = set("RAVE ROBO RAIN RARE RENDER RAY RUNE RVN RLC RIF RPL RSR REN REQ REEF RARE RAD RDNT RENDER RONIN ROSE RSS3 RBN RACA RATS RAI RARI RNDR RDO RLY RLUSD RWA RAIN RIVER RESOLV RED REZ RFC ROAM ROOT RPK RUNE RYO RLS".split())
 STOCK_EXTRA = {c.strip().upper() for c in os.getenv("STOCK_TOKENS", "").split(",") if c.strip()}
@@ -1701,7 +1701,42 @@ def _stock_loop():
             _stock_live()
             if time.time() - _STOCK_LIVE["t"] > 12 * 3600: log(f"stock-token list refreshed: {refresh_stock_tokens()} symbols")
         except Exception as e: log(f"stock-token refresh postponed: {str(e)[:100]}")
-        time.sleep(3600)
+        time.sleep(300 if not _us_live() else 3600)          # list still empty: try again in 5 minutes, not 1 hour
+
+# Stock tokens follow the US market, so on Saturday and Sunday their price barely moves. The bot learns this itself from the coin's own candles
+# and marks such coins as stocks, without any list and without you typing /block. /allow COIN still overrides it.
+_FLAT = {}
+def weekend_flat(sym):
+    """True when at least 85% of the coin's weekend 1h candles moved less than 0.07% (needs 24+ weekend candles). None = cannot tell."""
+    o = exchange.fetch_ohlcv(sym, '1h', limit=200)
+    wk = [c for c in o if c and c[2] is not None and c[3] is not None and c[4] and time.gmtime(c[0] / 1000).tm_wday >= 5]
+    if len(wk) < 24: return None
+    flat = sum(1 for c in wk if (float(c[2]) - float(c[3])) / float(c[4]) < 0.0007)
+    return flat / len(wk) >= 0.85
+
+def _flat_loop():
+    time.sleep(90)
+    try: _FLAT.update(json.loads(kv_get("flat_cache", "{}") or "{}"))
+    except Exception: pass
+    while True:
+        todo = []
+        try:
+            _L.ctx = "scan"
+            now = time.time(); rows = sorted(token_universe() or [], key=lambda r: -r[2])
+            todo = [r[0] for r in rows if now - (_FLAT.get(r[0]) or [0])[0] > 3 * 86400][:15]
+            for b in todo:
+                if b in _kv_set_of("stock_allow") or b in STOCK_ALLOW: _FLAT[b] = [now, 0]; continue
+                try: r = weekend_flat(f"{b}/USDT")
+                except Exception: r = None
+                _FLAT[b] = [now, 1 if r else 0]
+                if r:
+                    cur = set(json.loads(kv_get("stock_auto", "[]") or "[]")); cur.add(b); kv_set("stock_auto", json.dumps(sorted(cur))); _KVS.pop("stock_auto", None)
+                    log(f"auto-detected stock-like token {b} (flat on weekends)")
+                time.sleep(0.4)
+            if todo: kv_set("flat_cache", json.dumps(_FLAT))
+        except Exception as e: log(f"stock detector: {str(e)[:100]}")
+        finally: _L.ctx = None
+        time.sleep(60 if todo else 600)
 
 def _stock_tickers():
     """US tickers: the built-in list plus tickers derived from the CoinGecko / built-in stock-token names (NVDAON -> NVDA)."""
@@ -1721,7 +1756,7 @@ def is_stock_token(base):
     """Tokenized US stocks / ETFs (Ondo '...ON', xStocks '...X'). They are not crypto tokens and are skipped everywhere."""
     b = str(base).upper()
     if b in STOCK_ALLOW or b in _kv_set_of("stock_allow"): return False       # /allow COIN frees a real crypto token that was caught by mistake
-    if b in STOCK_EXTRA or b in _STOCK_KNOWN or b in _kv_set_of("stock_block"): return True      # /block COIN marks a stock the bot missed
+    if b in STOCK_EXTRA or b in _STOCK_KNOWN or b in _kv_set_of("stock_block") or b in _kv_set_of("stock_auto"): return True      # /block COIN marks a stock the bot missed
     try:
         if b in _stock_live(): return True
     except Exception: pass
@@ -4241,6 +4276,12 @@ def coins_text():
     L = [f"🗂 COIN DATABASE · bot v{BOT_VERSION}", "━━━━━━━━━━", f"Bitget spot (USDT pairs): {st['bitget']}", f"Bot database, usable: {st['ok']}", f"Excluded by the bot: {st['bitget'] - st['ok']}"]
     for k, v in sorted(st["reasons"].items(), key=lambda kv: -kv[1]): L.append(f"  • {k}: {v}")
     L.append(f"Tracked in database (all time): {st['db']} · delisted: {st['gone']} · new in 24h: {st['new24']}")
+    try: _n = len(_us_live()); L.append("US stock-ticker list: " + (f"{_n} symbols, loaded {int((time.time() - _US_LIVE['t']) / 3600)}h ago" if _n else "NOT LOADED (stock detection is using the short built-in list only)"))
+    except Exception: pass
+    try:
+        _a = sorted(_kv_set_of("stock_auto"))
+        L.append(f"Stocks found by the bot itself (flat on weekends): {len(_a)}" + (" · " + ", ".join(_a[:12]) if _a else "") + f" · checked {sum(1 for v in _FLAT.values() if v)} flagged of {len(_FLAT)}")
+    except Exception: pass
     L.append(f"Updated every {CATALOG_SECONDS}s · last {int(time.time() - _CAT['t'])}s ago")
     raw = [r for r in _CAT["raw"] if r[1] is not None and r[2] >= TOKEN_MIN_VOL]
     in_bot = {r[0] for r in _CAT["rows"]}
@@ -4950,6 +4991,8 @@ def run_bot():
     elif not gh_on(): send_alert("💾 GitHub backup is OFF. Add GITHUB_TOKEN in Render so the database is saved and restored automatically.", layer="alert")
     if not (STATE.get("stock_thread") and STATE["stock_thread"].is_alive()):
         STATE["stock_thread"] = threading.Thread(target=_stock_loop, daemon=True); STATE["stock_thread"].start()
+    if not (STATE.get("flat_thread") and STATE["flat_thread"].is_alive()):
+        STATE["flat_thread"] = threading.Thread(target=_flat_loop, daemon=True); STATE["flat_thread"].start()
     if not (STATE.get("day_thread") and STATE["day_thread"].is_alive()):
         STATE["day_thread"] = threading.Thread(target=_day_loop, daemon=True); STATE["day_thread"].start()
     if not (STATE.get("newtok_thread") and STATE["newtok_thread"].is_alive()):
