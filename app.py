@@ -44,7 +44,7 @@ MIN_ORDER_USDT = 1.02
 RISK_PER_TRADE_PCT = 0.5
 MAX_TRADE_PCT_OF_EQUITY = 20.0
 MAX_PORTFOLIO_EXPOSURE_PCT = max(20.0, min(90.0, _efloat("MAX_PORTFOLIO_EXPOSURE_PCT", "50")))
-MAX_OPEN_POSITIONS = 3
+MAX_OPEN_POSITIONS = _eint("MAX_OPEN_POSITIONS", 20)      # up to 20 coins at once (Setting > Max open positions changes it)
 STOP_LOSS_PCT = 1.5
 TP1_PCT = 2.5
 TP1_SELL_FRACTION = 0.5
@@ -243,7 +243,7 @@ def _repost_display():
     # two layers only: Alerts (upper) and Output (lower). The reply keyboard is not a layer; it lives at the bottom of Telegram.
     last = STATE.get("disp_last"); old = kv_get("disp_mid")
     if not last or not old: return
-    body = {"chat_id": TG_CHAT_ID, "text": last["text"][:4000]}
+    body = {"chat_id": TG_CHAT_ID, "text": last["text"][:4000], "disable_notification": True}
     if last.get("kb"): body["reply_markup"] = last["kb"]
     if last.get("mode"): body["parse_mode"] = last["mode"]
     r = tg_api("sendMessage", body, quiet=True)
@@ -322,7 +322,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "51"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "55"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -685,7 +685,24 @@ def _snapshot(path):
         src = sqlite3.connect(path, timeout=30); dst = sqlite3.connect(tmp)
         try: src.backup(dst)
         finally: dst.close(); src.close()
-        return gzip.compress(open(tmp, "rb").read(), 6)
+        c = sqlite3.connect(tmp)
+        try:     # the coin catalog and the downloaded ticker lists are rebuilt within minutes at start: keep them out of the backup (smaller, and no change every minute)
+            try: c.execute("DELETE FROM coins")
+            except Exception: pass
+            try: c.execute("DELETE FROM kv WHERE k IN ('us_tickers','stock_tokens') OR k LIKE 'paper:us_tickers%' OR k LIKE 'paper:stock_tokens%'")
+            except Exception: pass
+            c.commit()
+            import hashlib
+            h = hashlib.sha1()      # hash of the CONTENT (not the file bytes), ignoring Telegram message ids, so only real changes cause a new commit
+            for t in ("positions", "trades", "daily", "kv"):
+                try:
+                    for r in c.execute(f"SELECT * FROM {t} ORDER BY 1"):
+                        if t == "kv" and str(r[0]).startswith(("disp_", "alert_mid", "kb_")): continue
+                        h.update(repr(tuple(r)).encode())
+                except Exception: pass
+            c.execute("VACUUM")
+        finally: c.close()
+        return gzip.compress(open(tmp, "rb").read(), 6, mtime=0), h.hexdigest()
     finally:
         try: os.remove(tmp)
         except Exception: pass
@@ -705,7 +722,7 @@ def backup_now(force=False):
         for name, path in _db_files().items():
             ok, n = _db_rows(path)
             if not ok or not os.path.exists(path): continue
-            data = _snapshot(path); hsh = hashlib.sha1(data).hexdigest()
+            data, hsh = _snapshot(path)
             if not force and _BK["hash"].get(name) == hsh: continue
             _gh_put(name, data, f"bot backup {time.strftime('%Y-%m-%d %H:%M', time.gmtime())} UTC"); _BK["hash"][name] = hsh; done += 1
         _BK.update(ok=True, t=time.time(), err="")
@@ -1042,11 +1059,18 @@ def _fee_rate(sym):
 def _estimated_fee(sym, notional):
     return max(0.0, float(notional or 0) * _fee_rate(sym))
 
+_TK5 = {}
+def _tick5(sym):
+    """Ticker cached 5 s, so the daily-loss check (run before every buy) does not call the exchange for every open position each time."""
+    c = _TK5.get(sym)
+    if c and time.time() - c[0] < 5: return c[1]
+    t = exchange.fetch_ticker(sym); _TK5[sym] = (time.time(), t); return t
+
 def unrealised_net_pnl():
     """Today's mark-to-market change, with entry fees only for positions opened today."""
     total = 0.0; day_start = int(time.time() // 86400 * 86400)
     for p in get_positions():
-        ticker = exchange.fetch_ticker(p['symbol']); price = ticker.get('bid') or ticker.get('last')
+        ticker = _tick5(p['symbol']); price = ticker.get('bid') or ticker.get('last')
         if not price or float(price) <= 0: raise ValueError(f"Live liquidation price unavailable for {p['symbol']}")
         price = float(price); qty = float(p['quantity'] or 0)
         opened = int(p.get('opened_at') or 0)
@@ -1389,6 +1413,16 @@ def fill_info(o, sym, fallback_qty=0.0):
                 if trade_fees: o['fees'] = trade_fees
                 o['filled'], o['average'] = filled, px
         except Exception as e: log(f"trade fill lookup {sym}: {e}")
+    if (not px or not filled or float(px) <= 0 or float(filled) <= 0) and fallback_qty and float(fallback_qty) > 0:
+        # The buy was sent but its fill could not be read back. Do NOT leave the coins without a record and a stop: use the live price and the wallet balance.
+        try:
+            coin_ = sym.split('/')[0]; last = float(exchange.fetch_ticker(sym).get('last') or 0)
+            free_ = float((exchange.fetch_balance().get('free') or {}).get(coin_, 0) or 0)
+            if last > 0 and (free_ > 0 or float(fallback_qty) > 0):
+                est = float(fallback_qty); filled = min(est, free_) if free_ > 0 else est; px = last
+                o['fees'] = []; o['fee'] = None; o['filled'], o['average'] = filled, px; o['_estimated_fill'] = True
+                send_alert(f"⚠️ {sym}: the buy went through but Bitget did not return the fill. Recorded from your wallet balance ({filled:.6g}) at the live price; verify it in Portfolio.", layer="alert")
+        except Exception as e: log(f"fill fallback {sym}: {e}")
     if not px or not filled or float(px) <= 0 or float(filled) <= 0:
         raise RuntimeError(f"Actual fill price/quantity unavailable for {sym}; order not safely accounted")
     fee = 0.0; coin = sym.split('/')[0]
@@ -1462,12 +1496,52 @@ def _available_new_exposure(eq):
     cap = eq * MAX_PORTFOLIO_EXPOSURE_PCT / 100
     return max(0.0, cap - exposure)
 
+DAY_TRADE_PCT = _efloat("DAY_TRADE_PCT", 20)      # amount per trade = this % of the portfolio measured at the start of the day
+
+def day_amount():
+    """Amount per trade for today: DAY_TRADE_PCT % of the total portfolio (USDT + coins) taken at the daily reset. Grows and shrinks with the portfolio, one value per day.
+    None only when the portfolio cannot be valued at all."""
+    try:
+        se = float(daily_row().get("start_equity") or 0)
+        if se <= 0: se = equity()
+        return round(se * DAY_TRADE_PCT / 100, 2) if se > 0 else None
+    except Exception: return None
+
+_DAY_CACHES = ("_VC", "_ENTRY_TIMING_CACHE", "_MA_LAST", "_ADV", "_KVS")
+def ensure_day_reset():
+    """Once per day (at the first check after 00:00 UTC = 01:00 Lagos): forget every cached price / indicator / opinion, re-read the market and the portfolio, set today's amount per trade."""
+    day = today()
+    if kv_get("day_reset") == day: return False
+    first = kv_get("day_reset") in (None, "")
+    for n in _DAY_CACHES:
+        try: globals()[n].clear()
+        except Exception: pass
+    for k in ("mk", "tok"): STATE.pop(k, None)
+    _LB["t"] = 0.0; _NGN["t"] = 0; _TOP15_CACHE["at"] = 0; _CAT["t"] = 0.0
+    try: token_universe(True)
+    except Exception as e: log(f"day reset: market refresh failed: {str(e)[:80]}")
+    try: d = daily_row(); eq = float(d.get("start_equity") or 0) or equity()
+    except Exception: eq = 0.0
+    if eq <= 0: return False                                   # could not value the portfolio: try again on the next check
+    kv_set("day_reset", day); amt = round(eq * DAY_TRADE_PCT / 100, 2)
+    if not first:
+        send_alert(f"🔄 NEW DAY RESET\nPrices, indicators and caches refreshed.\nPortfolio ${eq:,.2f} → ${amt:,.2f} per trade ({DAY_TRADE_PCT:g}%) for today.", layer="alert")
+    log(f"day reset {day}: portfolio {eq:.2f}, per trade {amt:.2f}")
+    return True
+
+def _day_loop():
+    time.sleep(40)
+    while True:
+        try: ensure_day_reset()
+        except Exception as e: log(f"day reset failed: {str(e)[:100]}")
+        threading.Event().wait(60)
+
 def position_size():
     eq = equity()
     if eq <= 0: return 0.0
     free = math.floor(float(exchange.fetch_balance()['free'].get('USDT', 0) or 0) * 100) / 100
     if free < MIN_ORDER_USDT: return 0.0
-    target = min((eq * RISK_PER_TRADE_PCT / 100) / (STOP_LOSS_PCT / 100), eq * MAX_TRADE_PCT_OF_EQUITY / 100)
+    target = day_amount() or min((eq * RISK_PER_TRADE_PCT / 100) / (STOP_LOSS_PCT / 100), eq * MAX_TRADE_PCT_OF_EQUITY / 100)
     budget = min(target, free, _available_new_exposure(eq))
     if budget < MIN_ORDER_USDT: return 0.0
     spend = math.floor(budget / STEP_USDT) * STEP_USDT if budget >= STEP_USDT else budget
@@ -1480,9 +1554,9 @@ def position_size_momentum(sl_pct, btc_down=False):
     if free < MIN_ORDER_USDT: return 0.0
     risk_pct = MOMENTUM_RISK_PCT_BTC_DOWN if (btc_down and MOMENTUM_BTC_DOWN_SAFETY) else MOMENTUM_RISK_PCT
     risk_amt = eq * risk_pct / 100
-    target = risk_amt / (sl_pct / 100) if sl_pct > 0 else 0
+    target = day_amount() or ((risk_amt / (sl_pct / 100) if sl_pct > 0 else 0))
     cap = eq * MAX_TRADE_PCT_OF_EQUITY / 100
-    budget = min(target, cap, free, _available_new_exposure(eq))
+    budget = min(target, free, _available_new_exposure(eq)) if day_amount() else min(target, cap, free, _available_new_exposure(eq))
     if budget < MIN_ORDER_USDT: return 0.0
     return round(budget, 2)
 
@@ -1633,11 +1707,24 @@ def is_untradable(sym): return sym in untradable_map()
 def mark_untradable(sym):
     m = untradable_map(); m[sym] = time.time(); kv_set("untradable", json.dumps(m))
 
+def _spent(o, spend):
+    """What was really sent to the exchange for a buy (the amount minus the fee share)."""
+    try: return float((o or {}).get("_quote") or spend)
+    except Exception: return float(spend)
+
 def place_market_buy(sym, spend):
     """The one place a market buy is sent. A coin Bitget refuses for Classic accounts (code 40084) is remembered and skipped everywhere."""
     base = sym.split("/")[0]
     if is_untradable(sym): raise UntradableError(f"{base} can't be bought through the bot's API (Bitget refused it earlier, code 40084). Buy it in the Bitget app. The bot skips it for {UNTRADABLE_DAYS} days.")
-    try: return exchange.create_market_buy_order(sym, spend, {'createMarketBuyOrderRequiresPrice': False})
+    # The amount you choose is the TOTAL: the fee is inside it. Order = amount / (1 + fee rate), rounded down to the cent (5 USDT at 0.1% fee -> 4.99 sent to the exchange),
+    # so the account never pays more than the amount, whether Bitget takes the fee from the coin or from USDT.
+    quote = math.floor(float(spend) / (1 + _fee_rate(sym)) * 100) / 100
+    if float(spend) >= MIN_ORDER_USDT and quote < MIN_ORDER_USDT: quote = float(spend)
+    try:
+        o = exchange.create_market_buy_order(sym, quote, {'createMarketBuyOrderRequiresPrice': False})
+        try: o["_quote"] = quote
+        except Exception: pass
+        return o
     except Exception as e:
         if _unified_only_error(e):
             mark_untradable(sym)
@@ -1664,7 +1751,7 @@ def open_trade(sym, chg, rsi, reason):
         sl = px * (1 - STOP_LOSS_PCT / 100)
         add_position(sym, px, qty, sl, kind="pullback", entry_fee_usdt=entry_fee_usdt, entry_fee_estimated=fee_estimated)
         sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym, qty, sl)
-        send_alert(f"🟢 PULLBACK BUY: {sym}\nSpent ${spend:.2f} @ {px:.6g}\n24H {chg:+.1f}% | RSI {rsi:.0f}\nStop {sl:.6g} ({'✅' if sid else '⚠️'}) | Target +{TP1_PCT}%\n🧠 {reason}", layer="alert")
+        send_alert(f"🟢 PULLBACK BUY: {sym}\nSpent ${_spent(o, spend):.2f} (fee included) @ {px:.6g}\n24H {chg:+.1f}% | RSI {rsi:.0f}\nStop {sl:.6g} ({'✅' if sid else '⚠️'}) | Target +{TP1_PCT}%\n🧠 {reason}", layer="alert")
         return True
 
 # ---------------- VERIFIED EXCHANGE STOP
@@ -2170,7 +2257,7 @@ def scan_and_buy_momentum():
             rs_note = f"RS +{r['rs']:.1f}% vs BTC" if r.get("rs") is not None else "RS off"
             send_alert(
                 f"🚀 MOMENTUM BUY: {sym}\n"
-                f"Spent ${spend:.2f} @ {px:.6g} | {btc_note}\n"
+                f"Spent ${_spent(o, spend):.2f} (fee included) @ {px:.6g} | {btc_note}\n"
                 f"Score {r['score']}/100 | Risk {r['risk']}/100 | {rs_note}\n"
                 f"RSI {r['rsi']:.0f} (1h) | {r['rsi_4h']:.0f} (4h)\n"
                 f"Stop {sl:.6g} (−{sl_pct:.2f}%) | TP1 {tp1:.6g} (+{tp_pct:.2f}%)\n"
@@ -3365,8 +3452,6 @@ def execute_manual_buy(sym, amount_usdt=None):
         if sym not in exchange.markets or not exchange.markets[sym].get("active", True):
             raise ValueError(f"{sym} is not an active exchange market")
         cur = next((p for p in get_positions() if p["symbol"] == sym), None)
-        if cur and cur.get("kind") != "manual":
-            raise ValueError(f"{sym} is already tracked by the bot's own strategy; DCA is only for coins you bought with /buy")
         if not cur and len(get_positions()) >= MAX_OPEN_POSITIONS:
             raise ValueError(f"Maximum open positions reached ({MAX_OPEN_POSITIONS})")
         t = exchange.fetch_ticker(sym); price = float(t.get("last") or 0)
@@ -3385,7 +3470,7 @@ def execute_manual_buy(sym, amount_usdt=None):
                        "Wait for RSI to cool and reassess before buying.", layer="alert")
             return False
         free = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
-        requested = float(amount_usdt) if amount_usdt is not None else float(MANUAL_DEFAULT_USDT)
+        requested = float(amount_usdt) if amount_usdt is not None else float(day_amount() or MANUAL_DEFAULT_USDT)
         if not math.isfinite(requested) or requested <= 0:
             raise ValueError("Requested USDT amount must be a positive finite number")
         if requested > free:
@@ -3404,7 +3489,12 @@ def execute_manual_buy(sym, amount_usdt=None):
         if cur:        # DCA: one position, average entry, one stop sized for the whole amount
             now_p = next(p for p in get_positions() if p["symbol"] == sym)
             qty = float(now_p["quantity"]); avg = float(now_p["entry_price"])
-            sl = float(now_p["stop_loss"]) if cur.get("tp1_done") else avg * (1 - STOP_LOSS_PCT / 100)
+            if cur.get("tp1_done"): sl = float(now_p["stop_loss"])
+            elif cur.get("kind") == "manual": sl = avg * (1 - STOP_LOSS_PCT / 100)
+            else:      # an auto position keeps its own stop distance (pullback / momentum / new-token rules), moved to the new average entry
+                dist = (float(cur["entry_price"]) - float(cur["stop_loss"])) / float(cur["entry_price"]) if float(cur["entry_price"]) > 0 else STOP_LOSS_PCT / 100
+                d_ = dist if 0.002 < dist < 0.5 else STOP_LOSS_PCT / 100
+                sl = min(avg * (1 - d_), price * (1 - d_))      # never above the live price, so the stop cannot fire at once
             update_position(sym, stop_loss=sl)
             try: cancel_orders(sym); time.sleep(1)
             except Exception as e: log(f"DCA cancel old stop {sym}: {e}")
@@ -3414,8 +3504,8 @@ def execute_manual_buy(sym, amount_usdt=None):
         except Exception as e: log(f"manual stop placement {sym}: {e}")
     # The order and portfolio sync complete before AI is contacted; AI cannot delay or veto execution.
     advice, advice_reason = manual_ai_comment(sym, t, force=True)
-    head = (f"🟢 MANUAL DCA ADDED: {sym}\nAdded ${spend:.2f} @ {px:.8g}\nPosition now {qty:.6g} coins, average entry {avg:.8g} (was {old_entry:.8g})\n" if cur
-            else f"🟢 MANUAL BUY SYNCED: {sym}\nSpent ${spend:.2f} @ {px:.8g}\nPortfolio position created and included in automatic monitoring.\n")
+    head = (f"🟢 {'MANUAL ' if cur.get('kind') == 'manual' else 'AUTO POSITION '}DCA ADDED: {sym}\nAdded ${_spent(order, spend):.2f} (fee included) @ {px:.8g}\nPosition now {qty:.6g} coins, average entry {avg:.8g} (was {old_entry:.8g})\n" if cur
+            else f"🟢 MANUAL BUY SYNCED: {sym}\nSpent ${_spent(order, spend):.2f} (fee included) @ {px:.8g}\nPortfolio position created and included in automatic monitoring.\n")
     send_alert(head + f"Exchange stop {'✅ verified' if stop_ok else '⚠️ verification pending'} @ {sl:.8g}\n🧠 AI view: {advice} — {advice_reason}\nAI advice is informational; it did not block this manual order.", layer="alert")
     return True
 
@@ -3462,8 +3552,8 @@ def keyboard():
 CFG = {   # key: (label, global name, step, min, max, type)
     "sl": ("Stop-loss %", "STOP_LOSS_PCT", 0.25, 0.5, 5.0, float), "tp1": ("Take-profit 1 %", "TP1_PCT", 0.25, 1.0, 10.0, float),
     "tps": ("TP1 sell share", "TP1_SELL_FRACTION", 0.1, 0.1, 1.0, float), "trail": ("Trailing stop %", "TRAIL_PCT", 0.25, 0.3, 5.0, float),
-    "risk": ("Risk per trade %", "RISK_PER_TRADE_PCT", 0.1, 0.1, 2.0, float), "maxtrade": ("Max trade % of equity", "MAX_TRADE_PCT_OF_EQUITY", 5.0, 5.0, 40.0, float),
-    "maxpos": ("Max open positions", "MAX_OPEN_POSITIONS", 1, 1, 6, int), "dll": ("Daily loss limit %", "DAILY_LOSS_LIMIT_PCT", 0.5, 0.5, 5.0, float),
+    "risk": ("Risk per trade %", "RISK_PER_TRADE_PCT", 0.1, 0.1, 2.0, float), "maxtrade": ("Max trade % of equity", "MAX_TRADE_PCT_OF_EQUITY", 5.0, 5.0, 40.0, float), "daypct": ("Amount per trade % of day-start portfolio", "DAY_TRADE_PCT", 1.0, 1.0, 50.0, float),
+    "maxpos": ("Max open positions", "MAX_OPEN_POSITIONS", 1, 1, 20, int), "dll": ("Daily loss limit %", "DAILY_LOSS_LIMIT_PCT", 0.5, 0.5, 5.0, float),
     "conf": ("Min AI confidence", "BUY_MIN_CONF", 5, 50, 90, int), "mdef": ("Manual buy default $", "MANUAL_DEFAULT_USDT", 5.0, 5.0, 100.0, float),
     "mrsi": ("Manual overbought RSI", "MANUAL_OVERBOUGHT_RSI", 1.0, 60.0, 85.0, float),
     "pb": ("Pullback strategy", "STRATEGY_PULLBACK", 0, 0, 1, bool), "mo": ("Momentum strategy", "STRATEGY_MOMENTUM", 0, 0, 1, bool),
@@ -3501,7 +3591,7 @@ CFG_GROUPS = {   # menu item: (title, keys, note)
     "risk": ("🛡 RISK MANAGEMENT", ["risk", "maxtrade", "maxpos", "dll"], "How much the bot may risk."),
     "sl": ("🛑 STOP-LOSS", ["sl", "trail"], "Applies to NEW positions; open ones keep their stops."),
     "tp": ("🎯 TAKE-PROFIT", ["tp1", "tps"], "Applies to NEW positions."),
-    "limits": ("📏 POSITION LIMITS", ["maxpos", "maxtrade"], "Cap on open positions and size per trade."),
+    "limits": ("📏 POSITION LIMITS", ["maxpos", "daypct", "maxtrade"], "Cap on open positions and size per trade."),
     "dll": ("📉 DAILY LOSS LIMIT", ["dll"], "New buys lock for the day when realised + unrealised loss reaches this."),
     "ai": ("🧠 AI CONFIGURATION", ["conf", "learn"], "Buy advice below the confidence is skipped."),
     "notif": ("🔔 NOTIFICATIONS", ["hourly", "nn"], ""),
@@ -3519,6 +3609,10 @@ def _cfg_fmt(k):
     return f"{v}" if CFG[k][5] is int else f"{float(v):g}"
 
 def apply_settings():
+    try:
+        if kv_get("mig_maxpos20") != "1":          # one-time: raise the saved limit to 20 (you can lower it again in Setting > Position Limits)
+            kv_set("cfg:maxpos", "20"); kv_set("mig_maxpos20", "1")
+    except Exception: pass
     for k, (lab, name, step, lo, hi, typ) in CFG.items():
         raw = kv_get("cfg:" + k)
         if raw is None: continue
@@ -3757,7 +3851,7 @@ def buy_menu(mid=None):
          "\nFor any other coin type /buy COIN AMOUNT (e.g. /buy SOL 10).\nBlocked when 1h RSI is overbought.", inline(rows), None, mid)
 
 def buy_amount(base, mid=None):
-    amts = sorted({MANUAL_DEFAULT_USDT, 5.0, 10.0, 20.0})
+    amts = sorted({float(day_amount() or MANUAL_DEFAULT_USDT), 5.0, 10.0, 20.0})
     show(f"🛒 BUY {base}\nHow much USDT? (market order, stop-loss placed at once)", inline([[(f"${a:g}", f"by:{base}:{a:g}") for a in amts], [("🔙 Buy", "m:buy")]]), None, mid)
 
 def coin_picker(mid=None):
@@ -4568,7 +4662,7 @@ def open_new_token(sym, spend, auto=False):
         if auto:
             try: kv_set(f"newbuy:{today()}", int(kv_get(f"newbuy:{today()}", 0) or 0) + 1)
             except Exception: pass
-    send_alert(f"🆕🟢 NEW-TOKEN BUY{' (auto)' if auto else ''}: {sym}\nSpent ${spend:.2f} @ {px:.8g}\nStop {sl:.8g} (-{NEW_STOP_PCT:g}%) {'✅ verified' if stop_ok else '⚠️ verification pending'} · TP1 {tp1:.8g} (+{NEW_TP1_PCT:g}%) · trail {NEW_TRAIL_PCT:g}%", layer="alert")
+    send_alert(f"🆕🟢 NEW-TOKEN BUY{' (auto)' if auto else ''}: {sym}\nSpent ${_spent(order, spend):.2f} (fee included) @ {px:.8g}\nStop {sl:.8g} (-{NEW_STOP_PCT:g}%) {'✅ verified' if stop_ok else '⚠️ verification pending'} · TP1 {tp1:.8g} (+{NEW_TP1_PCT:g}%) · trail {NEW_TRAIL_PCT:g}%", layer="alert")
     return True
 
 def _nt_reload_markets():
@@ -4659,6 +4753,8 @@ def run_bot():
     elif not gh_on(): send_alert("💾 GitHub backup is OFF. Add GITHUB_TOKEN in Render so the database is saved and restored automatically.", layer="alert")
     if not (STATE.get("stock_thread") and STATE["stock_thread"].is_alive()):
         STATE["stock_thread"] = threading.Thread(target=_stock_loop, daemon=True); STATE["stock_thread"].start()
+    if not (STATE.get("day_thread") and STATE["day_thread"].is_alive()):
+        STATE["day_thread"] = threading.Thread(target=_day_loop, daemon=True); STATE["day_thread"].start()
     if not (STATE.get("newtok_thread") and STATE["newtok_thread"].is_alive()):
         STATE["newtok_thread"] = threading.Thread(target=_newtok_loop, daemon=True); STATE["newtok_thread"].start()
     ensure_keyboard(); send_alert(f"🚀 Bot started (v{BOT_VERSION})" + (" in 📝 PAPER MODE (virtual money)" if PAPER["on"] else "") + ". Continuous scanner enabled; top 15 market-cap coins excluded.", layer="alert"); last_scan = 0
