@@ -328,7 +328,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "62"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "63"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -1701,6 +1701,9 @@ def _stock_loop():
             if time.time() - _CUR["t"] > 6 * 3600: log(f"coin network list refreshed: {refresh_currencies()} coins without any chain")
         except Exception as e: log(f"coin network list postponed: {str(e)[:100]}")
         try:
+            if time.time() - _OTHER["t"] > 12 * 3600: log(f"other-exchange coin list refreshed: {refresh_other_exchanges()} coins")
+        except Exception as e: log(f"other-exchange list postponed: {str(e)[:100]}")
+        try:
             _stock_live()
             if time.time() - _STOCK_LIVE["t"] > 12 * 3600: log(f"stock-token list refreshed: {refresh_stock_tokens()} symbols")
         except Exception as e: log(f"stock-token refresh postponed: {str(e)[:100]}")
@@ -1717,6 +1720,37 @@ def refresh_currencies():
     if len(withnet) < 200: raise RuntimeError(f"coin network list looks incomplete ({len(withnet)} coins with networks)")
     _CUR["nochain"] = {k for k, v in cur.items() if not (v or {}).get("networks")}; _CUR["n"] = len(withnet); _CUR["t"] = time.time()
     return len(_CUR["nochain"])
+
+_OTHER = {"t": 0.0, "bases": set(), "ex": []}
+def refresh_other_exchanges():
+    """Coins that other big exchanges list. A real crypto token is almost always listed somewhere besides Bitget; Bitget's R-prefixed stock tokens are not.
+    Used only when at least 2 exchanges answered with a big list."""
+    bases, ok = set(), []
+    for xid in ("okx", "gateio", "kucoin", "mexc", "bybit", "htx"):
+        try:
+            cls = getattr(ccxt, xid, None)
+            if not cls: continue
+            ex = cls({"enableRateLimit": True, "timeout": 15000}); m = ex.load_markets()
+            b = {v.get("base") for v in m.values() if v.get("spot") and v.get("quote") in ("USDT", "USDC") and v.get("base")}
+            if len(b) >= 200: bases |= b; ok.append(xid)
+        except Exception as e: log(f"other exchange {xid}: {str(e)[:60]}")
+    if len(ok) < 2: raise RuntimeError(f"only {len(ok)} other exchange(s) answered")
+    _OTHER.update(t=time.time(), bases=bases, ex=ok); return len(bases)
+
+def why_text(coin):
+    b = re.sub(r"[^A-Z0-9]", "", str(coin).upper().replace("/USDT", ""))
+    L = [f"🔎 WHY {b}", "━━━━━━━━━━", f"Treated as: {'STOCK (skipped)' if is_stock_token(b) else 'real token (allowed)'}"]
+    L.append(f"/allow list: {b in _kv_set_of('stock_allow')} · /block list: {b in _kv_set_of('stock_block')} · found by the bot itself: {b in _kv_set_of('stock_auto')}")
+    L.append(f"Built-in stock names: {b in _STOCK_KNOWN or b in STOCK_EXTRA} · CoinGecko stock list: {b in _stock_live()} ({len(_stock_live())} names)")
+    if b[:1] == "R": L.append(f"US ticker rule: {b[1:]} in US list: {b[1:] in _stock_tickers()} ({len(_us_live())} live symbols) · protected real R-coin: {b in _REAL_R_COINS}")
+    L.append("Blockchain: " + ("list not loaded" if not _CUR["t"] else ("NO chain" if b in _CUR["nochain"] else "has a chain or unknown")))
+    L.append("Other exchanges: " + ("list not loaded" if not _OTHER["t"] else (f"listed on {', '.join(_OTHER['ex'])} side" if b in _OTHER["bases"] else f"NOT listed anywhere else ({len(_OTHER['ex'])} checked)")))
+    f = _FLAT.get(b); L.append("Weekend price check: " + ("not checked yet" if not f else ("flat on weekends" if f[1] else "moves on weekends")))
+    try:
+        m = exchange.markets.get(f"{b}/USDT") or {}; info = m.get("info") or {}
+        L.append("Bitget market info: " + ", ".join(f"{k}={str(v)[:14]}" for k, v in list(info.items())[:14]))
+    except Exception: pass
+    return "\n".join(L)
 
 _FLAT = {}
 def weekend_flat(sym):
@@ -1774,6 +1808,7 @@ def is_stock_token(base):
         if b in _stock_live(): return True
     except Exception: pass
     if len(b) >= 3 and b[0] == "R" and b not in _REAL_R_COINS and b in _CUR["nochain"]: return True     # R-prefixed and no blockchain at all = Bitget stock token
+    if len(b) >= 3 and b[0] == "R" and b not in _REAL_R_COINS and _OTHER["t"] and b not in _OTHER["bases"]: return True      # R-coin that no other exchange lists = Bitget stock token
     if len(b) >= 2 and b[0] == "R" and b not in _REAL_R_COINS:
         p = b[1:]
         if p in _R_SINGLE or (p in _stock_tickers() and (len(p) >= 3 or p in _TWO_LETTER_OK)): return True
@@ -4293,6 +4328,10 @@ def coins_text():
     try: _n = len(_us_live()); L.append("US stock-ticker list: " + (f"{_n} symbols, loaded {int((time.time() - _US_LIVE['t']) / 3600)}h ago" if _n else "NOT LOADED (stock detection is using the short built-in list only)"))
     except Exception: pass
     try:
+        _sus = sorted(r[0] for r in _CAT["rows"] if r[0][:1] == "R" and r[0] not in _REAL_R_COINS)
+        if _sus: L.append(f"R-coins still allowed ({len(_sus)}): " + ", ".join(_sus[:20]) + "\nAny of these a stock? Send /why COIN, or /block COIN")
+    except Exception: pass
+    try:
         _rn = sorted(b for b in _CUR["nochain"] if b.startswith("R") and b not in _REAL_R_COINS)
         L.append("Coin network list: " + (f"loaded {int((time.time() - _CUR['t']) / 3600)}h ago · {len(_CUR['nochain'])} coins without a chain · {len(_rn)} of them R-coins treated as stocks" if _CUR["t"] else "NOT LOADED yet"))
     except Exception: pass
@@ -4594,6 +4633,9 @@ def handle_command(txt):
             try: token_universe(True)
             except Exception: pass
             show(f"✅ {coin} is now treated as " + ("a real crypto token (the bot may trade it)." if cmd == "/allow" else "a tokenized stock (the bot skips it)."), _BACK("system"), None)
+    elif cmd == "/why":
+        coin = (arg or "").strip()
+        show(why_text(coin) if coin else "Send /why COIN, for example /why RCB", _BACK("system"), None)
     elif cmd == "/backup":
         show(backup_now(True) + "\n" + backup_status(), inline([[("🖥 System", "m:system"), ("💼 Portfolio", "pf:r")]]), None)
     elif cmd == "/audit": run_audit()
