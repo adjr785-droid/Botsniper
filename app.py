@@ -1,4 +1,4 @@
-import os, re, json, math, html, time, sqlite3, requests, ccxt, threading
+import os, re, json, math, html, time, sqlite3, requests, ccxt, threading, base64
 from concurrent.futures import ThreadPoolExecutor
 from flask import Flask
 try: from flask import request as _flask_request
@@ -221,7 +221,7 @@ def raw_send(msg, kb=None, mode=None):
     r = tg_api("sendMessage", body)
     return (r.get("result") or {}).get("message_id") if r.get("ok") else None
 
-def nav_kb(): return inline([[("📋 Menu", "m:main"), ("💼 Portfolio", "pf:r"), ("🛒 Buy advice", "mk:0"), ("⚙️ System", "sys:panel")]])
+def nav_kb(): return inline([[("📋 Menu", "m:main"), ("💼 Portfolio", "pf:r"), ("🛒 Buy", "m:buy"), ("⚙️ System", "sys:panel")]])
 def alert_kb(page=0, n=1):
     """One slim row: older / page / newer / clear. Navigation to Menu etc. lives on the Output layer, so the two layers stay short."""
     row = []
@@ -255,6 +255,9 @@ def _alert_pages(ring):
 def _alert_text(ring, page=0):
     pages = _alert_pages(ring); page = min(max(int(page), 0), len(pages) - 1)
     head = "🔔 ALERTS (latest last)" + (f" · page {page + 1}/{len(pages)}" if len(pages) > 1 else "")
+    try: lb = live_bal(False, 30)
+    except Exception: lb = ""
+    if lb: head += "\n" + lb
     return head + "\n" + "\n──────\n".join(reversed(pages[page])), page, len(pages)
 
 def _ring_get():
@@ -312,12 +315,34 @@ def reset_display_layers():
     STATE["disp_last"] = None
 
 KB_TEXT = "⌨️ Menu"
+_LB = {"t": 0.0, "s": "", "busy": False}
+def live_bal(block=True, max_age=20):
+    """One line with the live balance: '💰 $41.29 (₦66,000) · Cash $0.00'. Cached; with block=False it never waits for the exchange (refreshes in the background)."""
+    fresh = time.time() - _LB["t"] < max_age
+    if fresh or (not block and _LB["s"]):
+        if not fresh and not _LB["busy"]:
+            _LB["busy"] = True
+            def bg():
+                try: live_bal(True, 0)
+                finally: _LB["busy"] = False
+            threading.Thread(target=bg, daemon=True).start()
+        return _LB["s"]
+    try:
+        bal = exchange.fetch_balance(); free = float((bal.get("free") or {}).get("USDT", 0) or 0)
+        cv = sum(a * px for _, _, a, px in held_coins(bal)); tot = free + cv; r = _NGN.get("r")
+        _LB["s"] = f"💰 ${tot:,.2f}" + (f" (₦{tot * r:,.0f})" if r else "") + f" · Cash ${free:,.2f}"; _LB["t"] = time.time()
+    except Exception: pass
+    return _LB["s"]
+
+def carrier_text():
+    try: return live_bal(True, 25) or KB_TEXT
+    except Exception: return KB_TEXT
 def keyboard_alive():
     """Telegram removes the bottom keyboard when the message that carries it is deleted, so that message must stay.
     True when the carrier still exists (or when Telegram could not be reached, to avoid needless re-creation)."""
     mid = kv_get("kb_mid")
     if not str(mid or "").isdigit(): return False
-    r = tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": KB_TEXT}, quiet=True)
+    r = tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": carrier_text()}, quiet=True)
     if not r: return True
     return bool(r.get("ok")) or "not modified" in str(r.get("description", "")).lower()
 
@@ -326,7 +351,7 @@ def ensure_keyboard(force=False):
     Clean-ups and Clear chat never delete it, and it is re-created whenever it is missing."""
     ver = "k5:" + ",".join(get_shortcuts())
     if not force and kv_get("kb_ver") == ver and keyboard_alive(): return
-    old = kv_get("kb_mid"); mid = raw_send(KB_TEXT, keyboard())
+    old = kv_get("kb_mid"); mid = raw_send(carrier_text(), keyboard())
     if not mid: return
     kv_set("kb_ver", ver); kv_set("kb_mid", mid)
     if str(old or "").isdigit(): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
@@ -439,7 +464,7 @@ def clear_chat():
     keep = _layer_ids(); ids = [i for i in ids if i not in keep]
     _del_many(ids); sweep_chat(); restore_layers()
     show(f"🧹 Chat cleared — {len(ids)} chat messages deleted, AI memory reset ({n_mem}).\n(Telegram only lets bots delete messages from the last 48h.)",
-         inline([[("⚙️ System", "sys:panel"), ("💼 Portfolio", "pf:r"), ("🛒 Buy advice", "mk:0")]]))
+         inline([[("⚙️ System", "sys:panel"), ("💼 Portfolio", "pf:r"), ("🛒 Buy", "m:buy")]]))
 
 def split_pages(text, size=None, lines=None, html_mode=False):
     """Split into screens of at most `size` chars / `lines` lines. In HTML mode an open <pre> block is closed and re-opened across pages."""
@@ -485,6 +510,10 @@ def _display_write(text, kb, mode, mid=None):
 def show(text, kb=None, mode=None, mid=None, page=None):
   with _LAYER_LOCK:
     text = str(text)
+    try:
+        lb = live_bal(True)
+        if lb and "Total:" not in text[:400] and not text.startswith("💰"): text = lb + "\n" + text
+    except Exception: pass
     w = STATE.get("work")
     if w: w["done"] = True                         # a real result replaces the "working" text
     if kb is None: kb = nav_kb()                  # every output carries the navigation keys
@@ -578,11 +607,151 @@ def init_db():
         try: c.execute(f"ALTER TABLE trades ADD COLUMN {col} {typ}")
         except Exception: pass
     c.execute('''CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS coins (base TEXT PRIMARY KEY, status TEXT, reason TEXT, price REAL, pct REAL, vol REAL, first_seen INTEGER, last_seen INTEGER)''')
     c.execute("PRAGMA journal_mode=WAL")
     c.commit(); c.close()
     global BOT_PAUSED
     BOT_PAUSED = (kv_get("bot_paused", "0") == "1") or (kv_get("circuit_breaker", "0") == "1")
     STATE["breaker"] = kv_get("circuit_breaker", "0") == "1"
+
+
+# ---------------- GITHUB BACKUP / RESTORE (the database survives deploys, restarts and uploaded versions) ----------------
+# Set GITHUB_TOKEN (a token with "Contents: read and write" on the repo) in Render. GITHUB_REPO is optional (Render's own repo is used).
+# Backups go to their own branch (default "bot-backup"), so they never trigger a Render redeploy. Before anything starts, the bot checks the local database:
+# missing, empty or damaged -> it is restored from the backup branch. A damaged file is kept aside as *.bad-<time>, never deleted.
+GH_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+GH_REPO = (os.getenv("GITHUB_REPO") or os.getenv("RENDER_GIT_REPO_SLUG") or "").strip().strip("/")
+if GH_REPO.startswith("http"): GH_REPO = "/".join(GH_REPO.rstrip("/").removesuffix(".git").split("/")[-2:])
+GH_BRANCH = os.getenv("GITHUB_BACKUP_BRANCH", "bot-backup").strip() or "bot-backup"
+BACKUP_MIN = max(2, int(os.getenv("BACKUP_MINUTES", "10")))
+_BK = {"hash": {}, "ok": None, "t": 0.0, "err": "", "restored": ""}
+
+def gh_on(): return bool(GH_TOKEN and GH_REPO)
+
+def _gh(method, path, **kw):
+    h = {"Authorization": f"Bearer {GH_TOKEN}", "Accept": kw.pop("accept", "application/vnd.github+json"), "X-GitHub-Api-Version": "2022-11-28"}
+    return requests.request(method, f"https://api.github.com/repos/{GH_REPO}{path}", headers=h, timeout=30, **kw)
+
+def _gh_branch():
+    r = _gh("GET", f"/git/ref/heads/{GH_BRANCH}")
+    if r.status_code == 200: return
+    if r.status_code != 404: raise RuntimeError(f"GitHub {r.status_code}: {r.text[:80]}")
+    d = _gh("GET", ""); d.raise_for_status(); base = d.json().get("default_branch", "main")
+    b = _gh("GET", f"/git/ref/heads/{base}"); b.raise_for_status()
+    c = _gh("POST", "/git/refs", json={"ref": f"refs/heads/{GH_BRANCH}", "sha": b.json()["object"]["sha"]})
+    if c.status_code not in (200, 201, 422): raise RuntimeError(f"cannot create branch {GH_BRANCH}: {c.status_code} {c.text[:80]}")
+
+def _gh_put(name, data, msg):
+    sha = None
+    g = _gh("GET", f"/contents/{name}", params={"ref": GH_BRANCH})
+    if g.status_code == 200: sha = g.json().get("sha")
+    body = {"message": msg, "content": base64.b64encode(data).decode(), "branch": GH_BRANCH}
+    if sha: body["sha"] = sha
+    r = _gh("PUT", f"/contents/{name}", json=body)
+    if r.status_code not in (200, 201): raise RuntimeError(f"GitHub {r.status_code}: {r.text[:100]}")
+
+def _gh_get(name):
+    r = _gh("GET", f"/contents/{name}", params={"ref": GH_BRANCH}, accept="application/vnd.github.raw+json")
+    if r.status_code == 404: return None
+    if r.status_code != 200: raise RuntimeError(f"GitHub {r.status_code}: {r.text[:100]}")
+    return r.content
+
+def _db_rows(path):
+    """(is_healthy, rows_of_user_data) for a database file."""
+    try:
+        c = sqlite3.connect(path, timeout=10)
+        try:
+            if c.execute("PRAGMA integrity_check").fetchone()[0] != "ok": return False, 0
+            names = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            n = sum(c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("positions", "trades", "daily", "kv") if t in names)
+            return True, n
+        finally: c.close()
+    except Exception: return False, 0
+
+def _snapshot(path):
+    """A consistent copy of a live database (safe while the bot is writing), gzipped."""
+    import gzip, tempfile
+    tmp = tempfile.mktemp(suffix=".db")
+    try:
+        src = sqlite3.connect(path, timeout=30); dst = sqlite3.connect(tmp)
+        try: src.backup(dst)
+        finally: dst.close(); src.close()
+        return gzip.compress(open(tmp, "rb").read(), 6)
+    finally:
+        try: os.remove(tmp)
+        except Exception: pass
+
+def _db_files():
+    out = {"sniper.db.gz": DB_PATH}
+    pp = DB_PATH[:-3] + "_paper.db" if DB_PATH.endswith(".db") else DB_PATH + "_paper"
+    if os.path.exists(pp): out["sniper_paper.db.gz"] = pp
+    return out
+
+def backup_now(force=False):
+    """Upload the database(s) to the backup branch. Returns a one-line status."""
+    if not gh_on(): return "GitHub backup is OFF (set GITHUB_TOKEN in Render)"
+    import hashlib
+    try:
+        _gh_branch(); done = 0
+        for name, path in _db_files().items():
+            ok, n = _db_rows(path)
+            if not ok or not os.path.exists(path): continue
+            data = _snapshot(path); hsh = hashlib.sha1(data).hexdigest()
+            if not force and _BK["hash"].get(name) == hsh: continue
+            _gh_put(name, data, f"bot backup {time.strftime('%Y-%m-%d %H:%M', time.gmtime())} UTC"); _BK["hash"][name] = hsh; done += 1
+        _BK.update(ok=True, t=time.time(), err="")
+        return f"backup OK ({done} file(s) sent to branch {GH_BRANCH})" if done else "backup OK (nothing changed)"
+    except Exception as e:
+        _BK.update(ok=False, err=str(e)[:120]); return f"backup FAILED: {str(e)[:120]}"
+
+def db_boot():
+    """Runs before anything opens the database: restore a missing / empty / damaged file from GitHub, quarantine a damaged one, then create tables."""
+    import gzip, tempfile
+    for name, path in _db_files().items():
+        try:
+            exists = os.path.exists(path) and os.path.getsize(path) > 0
+            ok, n = _db_rows(path) if exists else (False, 0)
+            if exists and not ok:
+                bad = f"{path}.bad-{int(time.time())}"
+                try: os.replace(path, bad); log(f"DB damaged: kept as {bad}")
+                except Exception: pass
+                for ext in ("-wal", "-shm"):
+                    try: os.remove(path + ext)
+                    except Exception: pass
+                exists = False
+            if (not exists or n <= 3) and gh_on():
+                raw = _gh_get(name)
+                if raw:
+                    tmp = tempfile.mktemp(suffix=".db"); open(tmp, "wb").write(gzip.decompress(raw)); ok2, n2 = _db_rows(tmp)
+                    if ok2 and n2 > n:
+                        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+                        for ext in ("", "-wal", "-shm"):
+                            try: os.remove(path + ext)
+                            except Exception: pass
+                        os.replace(tmp, path); _BK["restored"] += f"{name} ({n2} rows) "; log(f"DB restored from GitHub backup: {name}")
+                    else:
+                        try: os.remove(tmp)
+                        except Exception: pass
+        except Exception as e: log(f"db_boot {name}: {str(e)[:100]}")
+    try: init_db()
+    except Exception as e:
+        log(f"init_db failed ({e}); starting with a fresh database")
+        try: os.replace(DB_PATH, f"{DB_PATH}.bad-{int(time.time())}")
+        except Exception: pass
+        init_db()
+
+def _backup_loop():
+    time.sleep(60)
+    while True:
+        r = backup_now()
+        if _BK["ok"] is False and time.time() - STATE.get("bk_alert", 0) > 6 * 3600:
+            STATE["bk_alert"] = time.time(); send_alert("⚠️ GitHub backup failed: " + _BK["err"] + "\nCheck GITHUB_TOKEN (Contents: read & write) and GITHUB_REPO in Render.", layer="alert")
+        threading.Event().wait(BACKUP_MIN * 60)
+
+def backup_status():
+    if not gh_on(): return "💾 BACKUP: OFF\nAdd GITHUB_TOKEN in Render (token with Contents: read & write on your repo). Backups then go to branch " + GH_BRANCH + " and are restored automatically at start."
+    ago = f"{int((time.time() - _BK['t']) / 60)} min ago" if _BK["t"] else "not yet"
+    return f"💾 BACKUP: {'✅ OK' if _BK['ok'] else '⚠️ ' + (_BK['err'] or 'waiting for first run')}\nRepo {GH_REPO} · branch {GH_BRANCH} · every {BACKUP_MIN} min · last {ago}" + (f"\n♻️ Restored at start: {_BK['restored']}" if _BK["restored"] else "")
 
 _SHARED_KV = ("alert_", "disp_", "kb_", "cfg:", "shortcuts", "chat_ids", "lessons", "brief:", "bot_paused", "circuit_breaker", "paper_", "untradable", "newtok")   # same in live and paper mode
 def _kvk(k): return k if (not PAPER["on"] or str(k).startswith(_SHARED_KV)) else "paper:" + str(k)   # cooldowns, daily lock, momentum counter... are separate in paper mode
@@ -1321,7 +1490,8 @@ _US_TICKERS |= set("ANET ANT AKAM APP ARKB CBRS CELH CHWY CLSK CMG COHR CRDO DEL
 _R_SINGLE = {"S", "F", "T", "V", "C", "U"}
 _REAL_R_COINS = set("RAY RUNE RVN RLC RIF RPL RSR REN REQ REEF RARE RAD RDNT RENDER RONIN ROSE RSS3 RBN RACA RATS RAI RARI RNDR RDO RLY RLUSD RWA RAIN RIVER RESOLV RED REZ RFC ROAM ROOT RPK RUNE RYO RLS".split())
 STOCK_EXTRA = {c.strip().upper() for c in os.getenv("STOCK_TOKENS", "").split(",") if c.strip()}
-TOP_TOKENS = int(os.getenv("TOP_TOKENS", "500"))
+TOP_TOKENS = int(os.getenv("TOP_TOKENS", "0"))          # 0 = every Bitget spot USDT token that passes the rules (no top-N cut)
+QUERY_SCAN = int(os.getenv("QUERY_SCAN", "300"))      # typed market queries check candles for at most this many coins (highest volume first)
 TOKEN_MIN_VOL = float(os.getenv("TOKEN_MIN_VOL", "100000"))
 
 _STOCK_KNOWN = set("CRCLON MUON NVDAON IBITON SPYON QQQON GOOGLON SLVON TSLAON INTCON IVVON SNDKON TLTON MSTRON IEFAON MSFTON IAUON AGGON AAPLON ORCLON ITOTON AMDON TIPON EFAON IEMGON IWFON COINON EEMON PDDON TSMON METAON AMZNON MRVLON QCOMON OXYON IWNON TQQQON LLYON LMTON HOODON KOON ARMON USOON BABAON IWMON SGOVON PFEON AVGOON IJHON ONDSON CVXON MCDON ASMLON NVOON PGON CSCOON WMTON PLTRON EWYON JPMON PBRON PEPON SBUXON COPXON NOWON BLKON TMON BIDUON VON IBMON EQIXON LINON SMCION PANWON HIMSON RKLBON GEON BAON UNHON COSTON VRTON SQQQON ABNBON GSON ABTON MAON BMNRON NKEON JDON WFCON NFLXON IRENON CRMON NBISON ACNON INCEON FLQLON PYPLON CMGON FUTUON MARAON DISON".split())
@@ -1626,7 +1796,7 @@ def gate_check(sym, t):
     fails = []; rsi = None
     if is_untradable(sym): fails.append("API can't trade this coin (Bitget refused it)")
     _ts = top_token_set()
-    if _ts is not None and sym.split('/')[0] not in _ts: fails.append(f"outside the top {TOP_TOKENS} tokens by volume")
+    if _ts is not None and sym.split('/')[0] not in _ts: fails.append("not in the bot's coin database")
     try:
         pct, vol = t.get('percentage'), t.get('quoteVolume')
         if pct is None: fails.append("no 24H Change")
@@ -2077,7 +2247,7 @@ def holdings_text():
     pos = {p['symbol']: p for p in get_positions()}
     coins = held_coins(bal)
     with CtxPool(max_workers=min(8, max(1, len(coins)))) as ex:
-        verdicts = list(ex.map(lambda c: verdict(c[0]), coins)) if coins else []
+        verdicts = list(ex.map(lambda c: position_advice(c[0]), coins)) if coins else []
     for (sym, coin, amount, price), (v, rsi) in zip(coins, verdicts):
         val = amount * price; coins_val += val; p = pos.get(sym)
         if p:
@@ -2369,7 +2539,7 @@ def system_panel(mid=None):
         [("🛠 Fix AIs", "sys:fixai")],
         [("💬 Chat", "sys:chat"), ("🧹 Clear chat", "chat:new")],
         [("🛑 Break", "sys:break")],
-        [("💼 Portfolio", "pf:r"), ("🛒 Buy advice", "mk:0")],
+        [("💼 Portfolio", "pf:r"), ("🛒 Buy", "m:buy")],
     ]), None, mid)
 
 def audit_system():
@@ -2557,7 +2727,7 @@ AI_SLOTS = {   # slot: (AI name, provider, preferred model-name fragments, best 
     "gpt":  ("⚡ Groq · GPT-OSS", "groq", ("gpt-oss-20b", "gpt-oss-120b", "gpt-oss")),
     "gem":  ("✨ Gemini", "gemini", ("flash",)),
 }
-REPAIR_COOLDOWN = 1800
+REPAIR_COOLDOWN = int(os.getenv("REPAIR_COOLDOWN", "300"))
 _GONE = re.compile(r"404|not found|does not exist|decommission|deprecat|no longer|retired|shut ?down|model_not_found|unsupported model|not supported", re.I)
 
 def _model_gone(err): return bool(err) and bool(_GONE.search(str(err)))
@@ -2649,7 +2819,7 @@ def repair_all(manual=False):
                 rp = STATE.setdefault("repairs", []); rp.append((time.time(), msg)); del rp[:-8]
     for slot, (name, _, _) in AI_SLOTS.items():
         d = (STATE.get("ai") or {}).get(name) or {}
-        if manual or d.get("streak", 0) >= 2 or (slot == "buy" and d.get("streak", 0) >= 1):
+        if manual or d.get("streak", 0) >= 1:
             st, msg = repair_ai(slot, force=manual); out.append((st, msg))
             if st in ("fixed", "failed"):
                 rp = STATE.setdefault("repairs", []); rp.append((time.time(), msg)); del rp[:-8]
@@ -2788,7 +2958,7 @@ def ai_note(name, ok, ms=0, err=None):
     else:
         d["fail"] += 1; d["streak"] += 1; d["last_err"] = _friendly_err(err); d["last_err_t"] = time.time()
         if _LIM_RE.search(str(err or "")): check_limit(name, "rate limit hit")
-        elif _model_gone(err): repair_async(name)                  # model retired / not found -> self-repair starts at once
+        else: repair_async(name)                                   # any failure -> the AI's health state is off, so AI fix starts at once (own cooldown, no spam)
 
 AI_NAMES = ("🧠 Groq · Qwen", "✨ Gemini", "⚡ Groq · GPT-OSS")     # the chat / doctor AIs; buy advice uses BUY_AI_NAME on its own
 
@@ -3099,8 +3269,25 @@ def chat_room(text):
     if acts: send_alert("🔧 AIs agreed on a safe fix:\n" + "\n".join(do_action(a) for a in acts))
 
 # ---------------- MANUAL TRADE ADVISORY + EXECUTION ----------------
-def manual_ai_comment(sym, t=None):
-    """AI opinion is advisory only: it never authorizes, blocks or executes a manual trade."""
+ADVICE_TTL = int(os.getenv("ADVICE_TTL", "900"))
+_ADV = {}
+def manual_ai_comment(sym, t=None, force=False):
+    """AI opinion is advisory only: it never authorizes, blocks or executes a manual trade.
+    ONE opinion per coin (kept ADVICE_TTL seconds) is shared by Portfolio, buy alerts and reviews, so they can never disagree."""
+    c = _ADV.get(sym)
+    if c and not force and time.time() - c[0] < ADVICE_TTL: return c[1], c[2]
+    r = _manual_ai_raw(sym, t)
+    if not str(r[1]).startswith(("AI unavailable", "AI review unavailable")): _ADV[sym] = (time.time(), r[0], r[1])
+    return r
+
+def position_advice(sym):
+    """(decision, rsi) for a held coin. The AI opinion decides; only when the AI is unavailable does the plain RSI/MA rule speak."""
+    rule, rsi = verdict(sym)
+    d, why = manual_ai_comment(sym)
+    if str(why).startswith(("AI unavailable", "AI review unavailable")): return rule, rsi
+    return d, rsi
+
+def _manual_ai_raw(sym, t=None):
     if not GROQ_KEY:
         return "HOLD", "AI unavailable (missing Groq key); manual trading remains available."
     try:
@@ -3174,7 +3361,7 @@ def execute_manual_buy(sym, amount_usdt=None):
             place_stop(sym, qty, sl); time.sleep(1); stop_ok = bool(stop_open(sym, qty, sl))
         except Exception as e: log(f"manual stop placement {sym}: {e}")
     # The order and portfolio sync complete before AI is contacted; AI cannot delay or veto execution.
-    advice, advice_reason = manual_ai_comment(sym, t)
+    advice, advice_reason = manual_ai_comment(sym, t, force=True)
     head = (f"🟢 MANUAL DCA ADDED: {sym}\nAdded ${spend:.2f} @ {px:.8g}\nPosition now {qty:.6g} coins, average entry {avg:.8g} (was {old_entry:.8g})\n" if cur
             else f"🟢 MANUAL BUY SYNCED: {sym}\nSpent ${spend:.2f} @ {px:.8g}\nPortfolio position created and included in automatic monitoring.\n")
     send_alert(head + f"Exchange stop {'✅ verified' if stop_ok else '⚠️ verification pending'} @ {sl:.8g}\n🧠 AI view: {advice} — {advice_reason}\nAI advice is informational; it did not block this manual order.", layer="alert")
@@ -3533,8 +3720,8 @@ MENUS = {
     "menu": ("📋 MENU", [("📊 Dashboard", "a:dash"), ("💼 Holdings", "pf:r"), ("📈 Open Positions", "a:pos"), ("🧾 Trade History", "a:hist"), ("💰 Profit & Loss", "a:pnl"), ("🤖 Ask AI", "a:ask")]),
     "tool": ("🛠 TOOL", [("🛒 Buy", "m:buy"), ("💸 Sell", "m:sell"), ("🩺 Audit", "sys:audit"), ("📡 Scan History", "a:scanh"), ("🧹 Cancel Orders", "a:cancel"), ("🔬 Coin Analysis", "a:coin")]),
     "system": ("🖥 SYSTEM", [("📟 Bot Status", "sys:panel"), ("📡 Scanner Status", "a:scanh"), ("🧠 AI Status", "sys:health"), ("🔌 Exchange", "a:exch"), ("🚨 Emergency", "a:emerg"),
-                           ("📋 Activity", "a:act"), ("🧯 Error Logs", "a:err"), ("⏸ Pause", "sys:pause"), ("▶️ Resume", "sys:resume"), ("🤖 AI Doctor", "sys:doctor"), ("🛠 Fix AIs", "sys:fixai"), ("🔬 Trade Funnel", "a:funnel"), ("🛑 Break", "sys:break")]),
-    "market": ("🌐 MARKET", [("🛒 Buy Advice", "mk:4"), ("🔍 Search Coin", "a:search"), ("🧭 Ask Market", "a:qhelp"), ("🆕 New Listings", "a:newl")]),
+                           ("📋 Activity", "a:act"), ("🧯 Error Logs", "a:err"), ("⏸ Pause", "sys:pause"), ("▶️ Resume", "sys:resume"), ("🤖 AI Doctor", "sys:doctor"), ("🛠 Fix AIs", "sys:fixai"), ("🔬 Trade Funnel", "a:funnel"), ("💾 Backup", "sys:backup"), ("🗂 Coin Database", "a:coins"), ("🛑 Break", "sys:break")]),
+    "market": ("🌐 MARKET", [("🔍 Search Coin", "a:search"), ("🧭 Ask Market", "a:qhelp"), ("🆕 New Listings", "a:newl")]),
     "setting": ("⚙️ SETTING", [("🤖 Auto-Trading", "cg:auto"), ("🖐 Manual Trading", "cg:manual"), ("🛡 Risk Management", "cg:risk"), ("🛑 Stop-Loss", "cg:sl"), ("🎯 Take-Profit", "cg:tp"),
                               ("📏 Position Limits", "cg:limits"), ("📉 Daily Loss Limit", "cg:dll"), ("🎚 Trade Frequency", "cg:freq"), ("🧠 AI Configuration", "cg:ai"), ("🔭 Scanner Config", "a:scancfg"), ("🔔 Notifications", "cg:notif"), ("📝 Paper Mode", "m:paper"), ("🆕 New Tokens", "cg:newtok"), ("⌨️ Shortcuts", "m:shortcuts")]),
 }
@@ -3551,7 +3738,7 @@ def show_menu(name, mid=None):
 
 def _fail_bucket(f):
     f = str(f)
-    for key, name in (("outside the top", "outside top-500 tokens"), ("API can't trade", "API can't trade (Bitget refused)"), ("24H Change", "24h change out of range"), ("volume", "volume too low"), ("spread", "spread too wide"), ("bid/ask", "no bid/ask"), ("cooling", "cooling down"),
+    for key, name in (("not in the bot", "not in coin database"), ("API can't trade", "API can't trade (Bitget refused)"), ("24H Change", "24h change out of range"), ("volume", "volume too low"), ("spread", "spread too wide"), ("bid/ask", "no bid/ask"), ("cooling", "cooling down"),
                       ("RSI", "RSI out of range"), ("stretched", "stretched above MA10"), ("trend", "trend (price>MA5>MA10)"), ("spike", "15m vertical spike"), ("candle", "no candle data"), ("15m data", "no candle data"), ("gate error", "gate error")):
         if key in f: return name
     return f[:24]
@@ -3685,23 +3872,90 @@ def _query_rows(rows_t):
     return "\n".join(f"{b[:7]:<7} {_px(p):>9} {c:>+6.1f}% {('%.0f' % r) if r is not None else '—':>3} {('%+.1f%%' % e) if e is not None else '—':>6} {lab[0]}" for b, p, c, r, e, lab in rows_t)
 
 def top_token_set():
-    """Bases in the top-500 universe, or None when it cannot be read right now (then nothing is blocked on that ground)."""
+    """Bases in the bot's coin database, or None when it cannot be read right now (then nothing is blocked on that ground)."""
     try:
         u = token_universe()
         return {r[0] for r in u} if u else None
     except Exception: return None
 
+# ---------------- COIN DATABASE (the bot's own catalog of the Bitget spot market) ----------------
+# Every CATALOG_SECONDS the bot reads ALL Bitget spot USDT coins, sorts each into "ok" (a real, tradable token) or "excluded" (with the reason: stablecoin, leveraged token,
+# tokenized stock/ETF, Bitget refuses it, no price, low volume) and saves it in its own table. Every scanner, buy list and typed query reads this catalog,
+# so the bot's list is never the same as Bitget's raw list, and its numbers are always known (Coin Database screen, /coins).
+CATALOG_SECONDS = max(20, int(os.getenv("CATALOG_SECONDS", "60")))
+_CAT = {"t": 0.0, "rows": [], "stat": {}, "raw": []}
+_CAT_LOCK = threading.Lock()
+
+def catalog_classify(sym, x, refused):
+    base = sym.split('/')[0]
+    if base in STABLES: return "stablecoin"
+    if re.search(r'\d+[LS]$', base): return "leveraged token"
+    if is_stock_token(base): return "tokenized stock / ETF"
+    if sym in refused: return "Bitget refuses it (Classic account)"
+    if not x.get('last') or x.get('percentage') is None: return "no price"
+    if (x.get('quoteVolume') or 0) < TOKEN_MIN_VOL: return "low volume"
+    return ""
+
+def catalog_refresh():
+    """Read every Bitget spot USDT coin, classify it, save the catalog. Returns the 'ok' rows (base, 24H %, volume, price) by volume."""
+    with _CAT_LOCK:
+        tk = exchange.fetch_tickers(); refused = untradable_map(); now = int(time.time())
+        ok, rec, raw, reasons = [], [], [], {}
+        for sym, x in tk.items():
+            if not sym.endswith('/USDT') or ':' in sym: continue
+            base = sym.split('/')[0]; why = catalog_classify(sym, x, refused)
+            pct = x.get('percentage'); vol = x.get('quoteVolume') or 0; px = x.get('last')
+            raw.append((base, pct, vol, why))
+            rec.append((base, "excluded" if why else "ok", why, px, pct, vol, now, now))
+            if why: reasons[why] = reasons.get(why, 0) + 1
+            else: ok.append((base, pct, vol, px))
+        ok.sort(key=lambda r: -r[2])
+        if TOP_TOKENS > 0: ok = ok[:TOP_TOKENS]
+        total = len(raw)
+        if total >= 20:                                           # never overwrite the catalog with a broken / empty answer
+            c = conn(True)
+            try:
+                if c.execute("SELECT COUNT(*) FROM coins").fetchone()[0] == 0: rec = [r[:6] + (0, r[7]) for r in rec]      # first fill: arrival time unknown, so nothing counts as "new"
+                c.executemany("INSERT INTO coins (base,status,reason,price,pct,vol,first_seen,last_seen) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(base) DO UPDATE SET "
+                              "status=excluded.status, reason=excluded.reason, price=excluded.price, pct=excluded.pct, vol=excluded.vol, last_seen=excluded.last_seen", rec)
+                c.execute("UPDATE coins SET status='gone', reason='no longer listed' WHERE last_seen < ?", (now - 1800,))
+                n_db, n_gone, n_new = (c.execute("SELECT COUNT(*) FROM coins").fetchone()[0], c.execute("SELECT COUNT(*) FROM coins WHERE status='gone'").fetchone()[0],
+                                       c.execute("SELECT COUNT(*) FROM coins WHERE first_seen > ?", (now - 86400,)).fetchone()[0])
+                c.commit()
+            finally: c.close()
+            _CAT.update(t=time.time(), rows=ok, raw=raw, stat={"bitget": total, "ok": len(ok), "reasons": reasons, "db": n_db, "gone": n_gone, "new24": n_new, "at": now})
+        return ok
+
 def token_universe(force=False):
-    """Top TOP_TOKENS Bitget spot USDT tokens by 24H volume; stablecoins, leveraged tokens and tokenized stocks / ETFs removed. Rows: (base, 24H %, volume, price)."""
-    c = STATE.get("tok")
-    if c and not force and time.time() - c[0] < 60: return c[1]
-    rows = []
-    for sym, x in exchange.fetch_tickers().items():
-        base = sym.split('/')[0]
-        if (sym.endswith('/USDT') and ':' not in sym and base not in STABLES and not is_stock_token(base) and not re.search(r'\d+[LS]$', base)
-                and x.get('last') and x.get('percentage') is not None and (x.get('quoteVolume') or 0) >= TOKEN_MIN_VOL):
-            rows.append((base, x['percentage'], x['quoteVolume'], x['last']))
-    rows.sort(key=lambda r: -r[2]); rows = rows[:TOP_TOKENS]; STATE["tok"] = (time.time(), rows); return rows
+    """The bot's own catalog rows: (base, 24H %, volume, price) of every Bitget spot USDT token that is a real, tradable token. Refreshed in the background."""
+    if _CAT["rows"] and not force and time.time() - _CAT["t"] < CATALOG_SECONDS * 2: return _CAT["rows"]
+    if force and _CAT["rows"] and time.time() - _CAT["t"] < 15: return _CAT["rows"]
+    rows = catalog_refresh()
+    return rows if rows else _CAT["rows"]
+
+def _catalog_loop():
+    time.sleep(5)
+    while True:
+        try: catalog_refresh()
+        except Exception as e: log(f"coin database refresh failed: {str(e)[:100]}")
+        threading.Event().wait(CATALOG_SECONDS)
+
+def coins_text():
+    if not _CAT["stat"]:
+        try: token_universe(True)
+        except Exception as e: return f"🗂 COIN DATABASE\nNot ready yet ({str(e)[:80]})"
+    st = _CAT["stat"]
+    if not st: return "🗂 COIN DATABASE\nNo data yet. Try again in a minute."
+    L = ["🗂 COIN DATABASE", "━━━━━━━━━━", f"Bitget spot (USDT pairs): {st['bitget']}", f"Bot database, usable: {st['ok']}", f"Excluded by the bot: {st['bitget'] - st['ok']}"]
+    for k, v in sorted(st["reasons"].items(), key=lambda kv: -kv[1]): L.append(f"  • {k}: {v}")
+    L.append(f"Tracked in database (all time): {st['db']} · delisted: {st['gone']} · new in 24h: {st['new24']}")
+    L.append(f"Updated every {CATALOG_SECONDS}s · last {int(time.time() - _CAT['t'])}s ago")
+    raw = [r for r in _CAT["raw"] if r[1] is not None and r[2] >= TOKEN_MIN_VOL]
+    top_b = sorted(raw, key=lambda r: -r[1])[:5]; top_m = sorted([r for r in _CAT["rows"] if r[1] is not None], key=lambda r: -r[1])[:5]
+    L.append("\nBitget top gainers: " + ", ".join(f"{b} {p:+.0f}%" + (" ✗" if w else "") for b, p, v, w in top_b))
+    L.append("Bot top gainers:     " + ", ".join(f"{r[0]} {r[1]:+.0f}%" for r in top_m))
+    L.append("✗ = the bot excludes it (stock, stablecoin, leveraged or refused)")
+    return "\n".join(L)
 
 _MA_LAST = {}
 def _chain_ok(base, chain):
@@ -3734,7 +3988,7 @@ def market_filter(f, mid=None):
         uni = token_universe(True); rows = [r for r in uni if r[2] >= vmin]
         chain = f.get("chain") or []
         pool = sorted(rows, key=lambda r: r[2], reverse=True)
-        tm = _timed(pool, TOP_TOKENS)
+        tm = _timed(pool, QUERY_SCAN)
         out = [x for x in tm if x[3] is not None and (rmax is None or (x[3] >= rmax if up else x[3] <= rmax)) and _chain_ok(x[0], chain)]
         out = sorted(out, key=lambda x: x[3], reverse=up)[:12] if rmax is not None else sorted(out, key=lambda x: -x[6])[:12]
         nm = lambda k: "Price" if k == "price" else k.upper()
@@ -3765,7 +4019,7 @@ def market_query(kind, n=8, mid=None):
             elif kind in ("late", "overbought"): pool = sorted([r for r in base_rows if r[1] >= 5], key=lambda r: r[1], reverse=True)
             elif kind == "oversold": pool = sorted([r for r in base_rows if r[1] <= 0], key=lambda r: r[1])
             else: pool = sorted(base_rows, key=lambda r: r[2], reverse=True)
-            tm = _timed(pool, TOP_TOKENS)
+            tm = _timed(pool, QUERY_SCAN)
             if kind == "early": out = [x for x in tm if x[5] == "EARLY"]
             elif kind == "late": out = [x for x in tm if x[5] == "LATE"]
             elif kind == "neutral": out = [x for x in tm if x[5] == "NEUTRAL"]
@@ -3841,7 +4095,7 @@ def menu_callback(data, use):
         a = data[2:]
         screens = {"dash": (dashboard_text, "menu", None), "pos": (positions_text, "menu", None), "hist": (history_text, "menu", "HTML"), "pnl": (pnl_text, "menu", None),
                    "scanh": (scan_history_text, "system", "HTML"), "exch": (exchange_text, "system", None), "emerg": (emergency_text, "system", None),
-                   "act": (activity_text, "system", None), "funnel": (funnel_text, "system", None), "err": (errors_text, "system", None), "scancfg": (scancfg_text, "setting", None)}
+                   "act": (activity_text, "system", None), "funnel": (funnel_text, "system", None), "coins": (coins_text, "system", None), "err": (errors_text, "system", None), "scancfg": (scancfg_text, "setting", None)}
         if a in screens:
             fn, back, mode = screens[a]; show(fn(), _BACK(back), mode, use)
         elif a == "newl": newtok_screen(use)
@@ -3903,7 +4157,7 @@ def handle_command(txt):
 
     if cmd == "/start": ensure_keyboard(True); show_portfolio()
     elif cmd in ("/portfolio", "/holdings", "/status"): show_portfolio()
-    elif cmd == "/markets": show_markets(0)
+    elif cmd == "/markets": buy_menu()
     elif cmd == "/system": system_panel()
     elif cmd in ("/next", "/prev", "next", "prev"):
         pg = STATE.get("pg")
@@ -3923,6 +4177,9 @@ def handle_command(txt):
     elif cmd in ("/newchat", "/clearchat"): clear_chat()
     elif cmd == "/stats": send_alert(stats_text())
     elif cmd == "/gates": send_alert(gates_text())
+    elif cmd == "/coins": show(coins_text(), _BACK("system"), None)
+    elif cmd == "/backup":
+        show(backup_now(True) + "\n" + backup_status(), inline([[("🖥 System", "m:system"), ("💼 Portfolio", "pf:r")]]), None)
     elif cmd == "/audit": run_audit()
     elif cmd == "/health": send_alert(health_text())
     elif cmd == "/fixai":
@@ -4018,7 +4275,7 @@ def _handle_callback(data, mid, use):
     if data.startswith("mk:") or data.startswith("mkr:"):
         try: n = int(data.split(":")[1])
         except Exception: n = 0
-        show_markets(n, use, force=data.startswith("mkr:"))
+        buy_menu(use)
     elif data.startswith("pg:"):
         pg = STATE.get("pg")
         if pg:
@@ -4032,6 +4289,7 @@ def _handle_callback(data, mid, use):
     elif data == "sys:stats": handle_command("/stats")
     elif data == "sys:break": handle_command("/break")
     elif data == "sys:audit": handle_command("/audit")
+    elif data == "sys:backup": handle_command("/backup")
     elif data == "sys:health": handle_command("/health")
     elif data == "sys:fixai": handle_command("/fixai")
     elif data == "sys:doctor": handle_command("/doctor")
@@ -4041,9 +4299,9 @@ def _handle_callback(data, mid, use):
         base = data.split(":", 1)[1].upper()
         sym = f"{base}/USDT"
         momo = next((r for r in (STATE.get("momentum") or []) if r["sym"] == sym), None)
-        if momo: show(analyze_coin_momentum(momo), inline([[("🔙 Buy list", "mk:4"), ("💼 Portfolio", "pf:r")]]), None, use)
+        if momo: show(analyze_coin_momentum(momo), inline([[("🔙 Buy", "m:buy"), ("💼 Portfolio", "pf:r")]]), None, use)
         elif sym in exchange.markets:
-            show(analyze_coin(sym), inline([[("🔙 Buy list", "mk:4"), ("💼 Portfolio", "pf:r")]]), None, use)
+            show(analyze_coin(sym), inline([[("🔙 Buy", "m:buy"), ("💼 Portfolio", "pf:r")]]), None, use)
     elif data == "moms": show(momentum_text(), momentum_kb(), None, use)
     elif data == "chat:new": clear_chat()
     elif data == "al:clear":
@@ -4318,7 +4576,7 @@ def run_bot():
         PAPER["on"] = True; init_db(); log("PAPER MODE ON: virtual account, no real orders")
     exchange.load_markets()
     daily_row()  # capture the UTC-day baseline before adoption or automated trading
-    if not DB_PERSISTENT:
+    if not DB_PERSISTENT and not gh_on():
         send_alert("⚠️ DATABASE STORAGE WARNING: configure a Render persistent disk and set RENDER_DISK_PATH=/var/data (or DB_PATH=/var/data/sniper.db); otherwise deploy/restart can erase positions, PnL and safety state.", layer="alert")
     if SELL_LEFTOVERS: sell_existing_coins()
     elif ADOPT_UNTRACKED: adopt_untracked()
@@ -4326,6 +4584,12 @@ def run_bot():
         try: sweep_chat()
         except Exception as e: log(f"startup sweep err {e}")
     reset_display_layers()
+    if not (STATE.get("catalog_thread") and STATE["catalog_thread"].is_alive()):
+        STATE["catalog_thread"] = threading.Thread(target=_catalog_loop, daemon=True); STATE["catalog_thread"].start()
+    if gh_on() and not (STATE.get("backup_thread") and STATE["backup_thread"].is_alive()):
+        STATE["backup_thread"] = threading.Thread(target=_backup_loop, daemon=True); STATE["backup_thread"].start()
+    if _BK["restored"]: send_alert("♻️ DATABASE RESTORED from GitHub backup: " + _BK["restored"] + "\nPositions, PnL and settings are back.", layer="alert")
+    elif not gh_on(): send_alert("💾 GitHub backup is OFF. Add GITHUB_TOKEN in Render so the database is saved and restored automatically.", layer="alert")
     if not (STATE.get("stock_thread") and STATE["stock_thread"].is_alive()):
         STATE["stock_thread"] = threading.Thread(target=_stock_loop, daemon=True); STATE["stock_thread"].start()
     if not (STATE.get("newtok_thread") and STATE["newtok_thread"].is_alive()):
@@ -4387,6 +4651,18 @@ def health_route():
 
 if __name__ == "__main__":
     log("=== STARTING APP ===")
+    try: db_boot()
+    except Exception as e: log(f"db_boot error: {e}")
+    try:
+        import signal
+        _old_term = signal.getsignal(signal.SIGTERM)
+        def _on_term(sig, frm):
+            try: log("SIGTERM: final backup"); backup_now(True)
+            except Exception: pass
+            if callable(_old_term): _old_term(sig, frm)
+            else: os._exit(0)
+        signal.signal(signal.SIGTERM, _on_term)
+    except Exception as e: log(f"signal setup skipped: {e}")
     prepare_telegram_polling()
     threading.Thread(target=supervisor, daemon=True).start()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
