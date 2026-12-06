@@ -584,7 +584,7 @@ def init_db():
     BOT_PAUSED = (kv_get("bot_paused", "0") == "1") or (kv_get("circuit_breaker", "0") == "1")
     STATE["breaker"] = kv_get("circuit_breaker", "0") == "1"
 
-_SHARED_KV = ("alert_", "disp_", "kb_", "cfg:", "shortcuts", "chat_ids", "lessons", "brief:", "bot_paused", "circuit_breaker", "paper_", "untradable")   # same in live and paper mode
+_SHARED_KV = ("alert_", "disp_", "kb_", "cfg:", "shortcuts", "chat_ids", "lessons", "brief:", "bot_paused", "circuit_breaker", "paper_", "untradable", "newtok")   # same in live and paper mode
 def _kvk(k): return k if (not PAPER["on"] or str(k).startswith(_SHARED_KV)) else "paper:" + str(k)   # cooldowns, daily lock, momentum counter... are separate in paper mode
 def kv_get(k, d=None):
     c = conn(True); r = c.execute("SELECT v FROM kv WHERE k=?", (_kvk(k),)).fetchone(); c.close(); return r['v'] if r else d
@@ -1316,13 +1316,90 @@ def untradable_map():
 # are skipped everywhere (queries, buy advice, scanners). Add more with the STOCK_TOKENS env var (comma separated, e.g. XYZON,ABCX).
 _US_TICKERS = set("AAPL ABBV ABNB ABT ADBE AFRM AGG AMAT AMC AMD AMGN AMZN ARKK ARM ASML AVGO AXP BA BABA BAC BB BIDU BITO BLK BMY BND BRK BRKB C CAT CMCSA COF COIN COP COST CRCL CRM CRWD CSCO CVNA CVS CVX DASH DBC DDOG DE DIA DIS DKNG DOCU EEM EFA ETHE F FBTC FDX GBTC GDX GDXJ GE GILD GLD GM GME GOOG GOOGL GS HD HON HOOD HYG IAU IBIT IBM IEF INTC INTU ISRG ITOT IVV IWM JD JNJ JPM KLAC KO LCID LI LLY LMT LOW LQD LRCX LYFT MA MCD MDB META MMM MRK MRNA MS MSFT MSTR MSTU MU NET NFLX NIO NKE NOW NVDA ORCL OXY PANW PDD PEP PFE PG PINS PLTR PNC PTON PYPL QCOM QQQ RBLX REGN RIVN ROKU RTX SAP SBUX SCHW SHOP SLB SLV SMCI SMH SNAP SNOW SOFI SOXL SOXX SPOT SPXL SPXS SPY SQ SQQQ T TEAM TGT TLT TM TMO TMUS TQQQ TSLA TSM TWLO TXN U UBER UNG UNH UPS UPST USB USO UVXY V VEA VOO VRTX VTI VTV VUG VWO VXX VZ WDAY WFC WMT XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY XOM XPEV ZM".split())
 _TWO_LETTER_OK = {"KO", "GE", "GM", "HD", "PG", "BA", "MA", "MU"}
+# More tickers seen as Bitget stock tokens (Bitget names them "R" + ticker, e.g. RNVDA, RMETA, RLLY, RSOXL).
+_US_TICKERS |= set("ANET ANT AKAM APP ARKB CBRS CELH CHWY CLSK CMG COHR CRDO DELL DHR DUOL ELF ETHA FSLR FTNT GEV GLW HIMS HUBS IONQ IREN JOBY KKR LULU MARA MOD MRVL NBIS NEE NVO OKLO ONON ORCL RDDT RKLB SGOV SNDK SOXS SOXL ULTA VEEV VIST WULF XYZ ABBV ADI AMT BX CCJ CEG DHI GEHC IBKR LEN MPWR NEM NOC PH SHW SYK TT URA VRT WDC STX SLV GLD USO TLT TIP".split())
+_R_SINGLE = {"S", "F", "T", "V", "C", "U"}
+_REAL_R_COINS = set("RAY RUNE RVN RLC RIF RPL RSR REN REQ REEF RARE RAD RDNT RENDER RONIN ROSE RSS3 RBN RACA RATS RAI RARI RNDR RDO RLY RLUSD RWA RAIN RIVER RESOLV RED REZ RFC ROAM ROOT RPK RUNE RYO RLS".split())
 STOCK_EXTRA = {c.strip().upper() for c in os.getenv("STOCK_TOKENS", "").split(",") if c.strip()}
 TOP_TOKENS = int(os.getenv("TOP_TOKENS", "500"))
 TOKEN_MIN_VOL = float(os.getenv("TOKEN_MIN_VOL", "100000"))
 
+_STOCK_KNOWN = set("CRCLON MUON NVDAON IBITON SPYON QQQON GOOGLON SLVON TSLAON INTCON IVVON SNDKON TLTON MSTRON IEFAON MSFTON IAUON AGGON AAPLON ORCLON ITOTON AMDON TIPON EFAON IEMGON IWFON COINON EEMON PDDON TSMON METAON AMZNON MRVLON QCOMON OXYON IWNON TQQQON LLYON LMTON HOODON KOON ARMON USOON BABAON IWMON SGOVON PFEON AVGOON IJHON ONDSON CVXON MCDON ASMLON NVOON PGON CSCOON WMTON PLTRON EWYON JPMON PBRON PEPON SBUXON COPXON NOWON BLKON TMON BIDUON VON IBMON EQIXON LINON SMCION PANWON HIMSON RKLBON GEON BAON UNHON COSTON VRTON SQQQON ABNBON GSON ABTON MAON BMNRON NKEON JDON WFCON NFLXON IRENON CRMON NBISON ACNON INCEON FLQLON PYPLON CMGON FUTUON MARAON DISON".split())
+_STOCK_CG = ("ondo-tokenized-assets", "xstocks-ecosystem", "tokenized-stock", "tokenized-exchange-traded-funds-etfs", "robinhood-chain-stocks-ecosystem")
+STOCK_ALLOW = {c.strip().upper() for c in os.getenv("STOCK_ALLOW", "").split(",") if c.strip()}      # real crypto tokens wrongly caught as stocks
+_STOCK_LIVE = {"s": None, "t": 0.0}
+
+def _stock_live():
+    """Symbols CoinGecko files under tokenized stocks / ETFs (refreshed in the background every 12 h, remembered across restarts)."""
+    if _STOCK_LIVE["s"] is None:
+        try:
+            j = json.loads(kv_get("stock_tokens", "{}") or "{}"); _STOCK_LIVE["s"] = set(j.get("s") or []); _STOCK_LIVE["t"] = float(j.get("t") or 0)
+        except Exception: _STOCK_LIVE["s"] = set()
+    return _STOCK_LIVE["s"]
+
+_CG = {"until": 0.0}      # CoinGecko free API rate-limits (429): after one, every CoinGecko call waits
+
+def cg_ready(): return time.time() >= _CG["until"]
+
+def cg_hit(resp=None, minutes=15):
+    """Call after a CoinGecko 429: honours Retry-After and blocks all CoinGecko calls for a while."""
+    wait = minutes * 60
+    try:
+        if resp is not None and resp.headers.get("Retry-After"): wait = max(wait, int(float(resp.headers["Retry-After"])))
+    except Exception: pass
+    _CG["until"] = time.time() + wait
+
+def refresh_stock_tokens():
+    """Pull the tokenized-stock lists from CoinGecko. Keeps the old list if CoinGecko fails."""
+    if not cg_ready(): raise RuntimeError("CoinGecko rate limit, waiting")
+    found = set()
+    for cat in _STOCK_CG:
+        for page in (1, 2, 3):
+            r = requests.get("https://api.coingecko.com/api/v3/coins/markets", params={"vs_currency": "usd", "category": cat, "per_page": 250, "page": page, "sparkline": "false"}, timeout=15)
+            if getattr(r, "status_code", 200) == 429: cg_hit(r); raise RuntimeError("CoinGecko 429, will retry later")
+            r.raise_for_status(); rows = r.json()
+            found |= {str(x.get("symbol", "")).upper() for x in rows if x.get("symbol")}
+            time.sleep(10)
+            if len(rows) < 250: break
+    if len(found) < 20: raise RuntimeError(f"CoinGecko returned only {len(found)} stock tokens")
+    _STOCK_LIVE["s"] = found | _stock_live(); _STOCK_LIVE["t"] = time.time()
+    kv_set("stock_tokens", json.dumps({"t": _STOCK_LIVE["t"], "s": sorted(_STOCK_LIVE["s"])}))
+    return len(found)
+
+def _stock_loop():
+    time.sleep(30)
+    while True:
+        try:
+            _stock_live()
+            if time.time() - _STOCK_LIVE["t"] > 12 * 3600: log(f"stock-token list refreshed: {refresh_stock_tokens()} symbols")
+            time.sleep(3600)
+        except Exception as e: log(f"stock-token refresh postponed: {str(e)[:100]}"); time.sleep(3600)
+
+def _stock_tickers():
+    """US tickers: the built-in list plus tickers derived from the CoinGecko / built-in stock-token names (NVDAON -> NVDA)."""
+    try:
+        live = _stock_live(); key = len(live)
+        if _TICK_CACHE.get("k") != key:
+            d = set()
+            for n in set(live) | _STOCK_KNOWN:
+                for suf in ("ON", "X"):
+                    if n.endswith(suf) and len(n) - len(suf) >= 2: d.add(n[:-len(suf)])
+            _TICK_CACHE.update(k=key, s=_US_TICKERS | d)
+        return _TICK_CACHE["s"]
+    except Exception: return _US_TICKERS
+_TICK_CACHE = {}
+
 def is_stock_token(base):
+    """Tokenized US stocks / ETFs (Ondo '...ON', xStocks '...X'). They are not crypto tokens and are skipped everywhere."""
     b = str(base).upper()
-    if b in STOCK_EXTRA: return True
+    if b in STOCK_ALLOW: return False
+    if b in STOCK_EXTRA or b in _STOCK_KNOWN: return True
+    try:
+        if b in _stock_live(): return True
+    except Exception: pass
+    if len(b) >= 2 and b[0] == "R" and b not in _REAL_R_COINS:
+        p = b[1:]
+        if p in _R_SINGLE or (p in _stock_tickers() and (len(p) >= 3 or p in _TWO_LETTER_OK)): return True
     for suf in ("ON", "X"):
         if b.endswith(suf):
             p = b[:-len(suf)]
@@ -1497,7 +1574,7 @@ def _manage_positions_locked():
             is_mom = p.get('kind') == 'momentum'
             tp1_price = p.get('tp1_price') or (p['entry_price'] * (1 + TP1_PCT / 100))
             trail_pct = p.get('trail_pct') or TRAIL_PCT
-            sell_frac = MOMENTUM_TP1_SELL_FRACTION if is_mom else TP1_SELL_FRACTION
+            sell_frac = NEW_TP1_SELL_FRACTION if p.get('kind') == 'new' else (MOMENTUM_TP1_SELL_FRACTION if is_mom else TP1_SELL_FRACTION)
 
             if totals is not None and float(totals.get(coin, 0) or 0) * price < 1.0:
                 fill_px, fill_qty, exit_fee, exact, fee_estimated = closed_stop_fill(p)
@@ -1584,9 +1661,11 @@ def top15_marketcap_symbols(force=False):
     """Refresh top-15 market-cap symbols periodically; retain last good result on API failure."""
     if not force and time.time() - _TOP15_CACHE["at"] < 21600:
         return set(_TOP15_CACHE["symbols"])
+    if not cg_ready(): return set(_TOP15_CACHE["symbols"])
     try:
         r = requests.get("https://api.coingecko.com/api/v3/coins/markets",
                          params={"vs_currency": "usd", "order": "market_cap_desc", "per_page": 15, "page": 1, "sparkline": "false"}, timeout=8)
+        if getattr(r, "status_code", 200) == 429: cg_hit(r)
         r.raise_for_status()
         rows = r.json()
         symbols = {str(x.get("symbol", "")).upper() for x in rows if x.get("symbol")}
@@ -1595,7 +1674,8 @@ def top15_marketcap_symbols(force=False):
         else:
             log("top-15 market-cap API returned too few symbols; retaining cached exclusions")
     except Exception as e:
-        log(f"top-15 market-cap refresh failed; using cached exclusions: {e}")
+        _TOP15_CACHE["at"] = time.time() - 21600 + 1800      # retry in 30 min, not on every scan
+        log(f"top-15 market-cap refresh postponed (CoinGecko busy); using the saved list: {str(e)[:60]}")
     return set(_TOP15_CACHE["symbols"])
 
 # ---------------- PULLBACK SCAN ----------------
@@ -1898,7 +1978,7 @@ def held_coins(bal=None):
         try: tk = tickers_cached()
         except Exception: tk = {}
     for coin, amount in totals.items():
-        if not amount or amount <= 0 or coin in STABLES or coin.upper() in EXCLUDE_COINS: continue
+        if not amount or amount <= 0 or coin in STABLES or coin.upper() in EXCLUDE_COINS or is_stock_token(coin): continue
         sym = f"{coin}/USDT"
         if sym not in exchange.markets: continue
         try: price = (tk.get(sym) or {}).get('last') or exchange.fetch_ticker(sym)['last']
@@ -2007,6 +2087,10 @@ def holdings_text():
             ent, stp = f"{p['entry_price']:.6g}", f"{p['stop_loss']:.6g}"
         else: top, ent, stp = f"⚪ {coin} · Live total ${val:,.2f} (not tracked by the bot)", "—", "—"
         lines += [top, f"Entry: {ent}", f"Stop: {stp}", f"Qty: {amount:.8g}", f"RSI {rsi:.0f} | ➜ {v}" if rsi is not None else f"➜ {v}", ""]
+    try:
+        sk = [f"{c} {float(a_):.6g}" for c, a_ in (bal.get('total') or {}).items() if a_ and float(a_) > 0 and is_stock_token(c)]
+    except Exception: sk = []
+    if sk: lines += ["⚠️ Stock tokens in the account (ignored by the bot): " + ", ".join(sk[:6]), ""]
     d = daily_row(); r = ngn_rate()
     head = lines[:2 + (1 if PAPER["on"] else 0)]
     summary = [f"Total: ${free + coins_val:,.2f}{_ngn(free + coins_val, r)}", f"Cash: ${free:,.2f}", f"Coins: ${coins_val:,.2f}",
@@ -3151,6 +3235,13 @@ CFG = {   # key: (label, global name, step, min, max, type)
     "rsimin": ("Pullback RSI min", "RSI_MIN", 1.0, 35.0, 55.0, float), "rsimax": ("Pullback RSI max", "RSI_MAX", 1.0, 60.0, 68.0, float),
     "ext": ("Max stretch above MA10 %", "MAX_EXTENSION_PCT", 0.5, 2.0, 5.0, float), "vol": ("Min 24h volume $", "MIN_VOLUME_USDT", 1e6, 1e6, 1e7, float),
     "cool": ("Re-buy cooldown (h)", "REBUY_COOLDOWN_HOURS", 1.0, 1.0, 12.0, float),
+    "nn": ("New-token alerts", "NEW_NOTIFY", 0, 0, 1, bool), "nab": ("New-token auto-buy", "NEW_AUTO_BUY", 0, 0, 1, bool),
+    "nusd": ("Buy size $", "NEW_BUY_USDT", 1.0, 2.0, 100.0, float), "npd": ("Auto-buys per day", "NEW_MAX_PER_DAY", 1, 1, 10, int),
+    "nmax": ("Max open new tokens", "NEW_MAX_OPEN", 1, 1, 6, int), "nsl": ("Stop-loss %", "NEW_STOP_PCT", 1.0, 2.0, 25.0, float),
+    "ntp": ("Take-profit 1 %", "NEW_TP1_PCT", 2.5, 5.0, 100.0, float), "nts": ("TP1 sell share", "NEW_TP1_SELL_FRACTION", 0.1, 0.1, 1.0, float),
+    "ntr": ("Trailing stop %", "NEW_TRAIL_PCT", 1.0, 2.0, 25.0, float), "nvol": ("Min 24h volume $", "NEW_MIN_VOLUME", 50000.0, 50000.0, 5e6, float),
+    "nsp": ("Max spread %", "NEW_MAX_SPREAD_PCT", 0.25, 0.25, 5.0, float), "nwait": ("Wait after listing (min)", "NEW_WAIT_MIN", 1, 0, 60, int),
+    "nrun": ("Max run-up since seen %", "NEW_MAX_RUNUP_PCT", 5.0, 5.0, 200.0, float), "nage": ("Stop trying after (h)", "NEW_MAX_AGE_H", 1, 1, 48, int),
 }
 PROFILES = {   # one-tap trade-frequency presets; risk per trade, stops, position cap and the daily loss lock are NOT changed by them
     "careful":  {"mpd": 1, "rs": 3.0, "mscore": 60, "min24": 1.5,  "rsimin": 45.0, "rsimax": 68.0, "ext": 3.0, "vol": 5e6, "cool": 6.0},
@@ -3174,7 +3265,9 @@ CFG_GROUPS = {   # menu item: (title, keys, note)
     "limits": ("📏 POSITION LIMITS", ["maxpos", "maxtrade"], "Cap on open positions and size per trade."),
     "dll": ("📉 DAILY LOSS LIMIT", ["dll"], "New buys lock for the day when realised + unrealised loss reaches this."),
     "ai": ("🧠 AI CONFIGURATION", ["conf", "learn"], "Buy advice below the confidence is skipped."),
-    "notif": ("🔔 NOTIFICATIONS", ["hourly"], ""),
+    "notif": ("🔔 NOTIFICATIONS", ["hourly", "nn"], ""),
+    "newtok": ("🆕 NEW TOKENS", ["nn", "nab", "nusd", "npd", "nmax", "nsl", "ntp", "nts", "ntr", "nvol", "nsp", "nwait", "nrun", "nage"],
+               "Own rules for newly listed tokens (no RSI or history exists yet). Auto-buy is OFF until you turn it on; alerts always carry Buy buttons. Applies to NEW buys."),
     "freq": ("🎚 TRADE FREQUENCY", ["mpd", "rs", "mscore", "min24", "rsimin", "rsimax", "ext", "vol", "cool"], "Looser = more trades but weaker setups. Risk per trade, stops, the position cap and the daily loss lock stay as set."),
 }
 
@@ -3183,6 +3276,7 @@ def _cfg_fmt(k):
     v = _cfg_get(k)
     if CFG[k][5] is bool: return "ON" if v else "OFF"
     if k == "vol": return f"{float(v) / 1e6:g}M"
+    if k == "nvol": return f"{float(v) / 1e3:g}k"
     return f"{v}" if CFG[k][5] is int else f"{float(v):g}"
 
 def apply_settings():
@@ -3440,9 +3534,9 @@ MENUS = {
     "tool": ("🛠 TOOL", [("🛒 Buy", "m:buy"), ("💸 Sell", "m:sell"), ("🩺 Audit", "sys:audit"), ("📡 Scan History", "a:scanh"), ("🧹 Cancel Orders", "a:cancel"), ("🔬 Coin Analysis", "a:coin")]),
     "system": ("🖥 SYSTEM", [("📟 Bot Status", "sys:panel"), ("📡 Scanner Status", "a:scanh"), ("🧠 AI Status", "sys:health"), ("🔌 Exchange", "a:exch"), ("🚨 Emergency", "a:emerg"),
                            ("📋 Activity", "a:act"), ("🧯 Error Logs", "a:err"), ("⏸ Pause", "sys:pause"), ("▶️ Resume", "sys:resume"), ("🤖 AI Doctor", "sys:doctor"), ("🛠 Fix AIs", "sys:fixai"), ("🔬 Trade Funnel", "a:funnel"), ("🛑 Break", "sys:break")]),
-    "market": ("🌐 MARKET", [("🛒 Buy Advice", "mk:4"), ("🔍 Search Coin", "a:search"), ("🧭 Ask Market", "a:qhelp")]),
+    "market": ("🌐 MARKET", [("🛒 Buy Advice", "mk:4"), ("🔍 Search Coin", "a:search"), ("🧭 Ask Market", "a:qhelp"), ("🆕 New Listings", "a:newl")]),
     "setting": ("⚙️ SETTING", [("🤖 Auto-Trading", "cg:auto"), ("🖐 Manual Trading", "cg:manual"), ("🛡 Risk Management", "cg:risk"), ("🛑 Stop-Loss", "cg:sl"), ("🎯 Take-Profit", "cg:tp"),
-                              ("📏 Position Limits", "cg:limits"), ("📉 Daily Loss Limit", "cg:dll"), ("🎚 Trade Frequency", "cg:freq"), ("🧠 AI Configuration", "cg:ai"), ("🔭 Scanner Config", "a:scancfg"), ("🔔 Notifications", "cg:notif"), ("📝 Paper Mode", "m:paper"), ("⌨️ Shortcuts", "m:shortcuts")]),
+                              ("📏 Position Limits", "cg:limits"), ("📉 Daily Loss Limit", "cg:dll"), ("🎚 Trade Frequency", "cg:freq"), ("🧠 AI Configuration", "cg:ai"), ("🔭 Scanner Config", "a:scancfg"), ("🔔 Notifications", "cg:notif"), ("📝 Paper Mode", "m:paper"), ("🆕 New Tokens", "cg:newtok"), ("⌨️ Shortcuts", "m:shortcuts")]),
 }
 
 def menu_text():
@@ -3750,6 +3844,7 @@ def menu_callback(data, use):
                    "act": (activity_text, "system", None), "funnel": (funnel_text, "system", None), "err": (errors_text, "system", None), "scancfg": (scancfg_text, "setting", None)}
         if a in screens:
             fn, back, mode = screens[a]; show(fn(), _BACK(back), mode, use)
+        elif a == "newl": newtok_screen(use)
         elif a == "qhelp": show(QUERY_HELP, inline([[("🌐 Market", "m:market"), ("💼 Portfolio", "pf:r")]]), None, use)
         elif a == "ask": handle_command("/chat")
         elif a == "search":
@@ -3912,6 +4007,13 @@ def handle_callback(data, mid=None):
 
 def _handle_callback(data, mid, use):
     if data.startswith(("m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:")) and menu_callback(data, use): return
+    if data.startswith("nb:"):
+        try: _, b, amt = data.split(":"); b = b.upper(); amt = float(amt)
+        except Exception: return
+        try: open_new_token(f"{b}/USDT", amt)
+        except UntradableError as e: send_alert(f"🚫 NEW-TOKEN BUY SKIPPED {b}/USDT: {e}", layer="alert")
+        except Exception as e: send_alert(f"❌ NEW-TOKEN BUY NOT EXECUTED: {b}/USDT\n{str(e)[:200]}", layer="alert")
+        return
     if data in ("pf:r", "sys:status"): _TICKS["t"] = 0
     if data.startswith("mk:") or data.startswith("mkr:"):
         try: n = int(data.split(":")[1])
@@ -4058,6 +4160,157 @@ def _scan_cycle_bg():
                 STATE["scan_running"] = True; STATE["scan_started"] = time.time()
                 threading.Thread(target=_scan_cycle_bg, daemon=True).start()
 
+# ---------------- NEW TOKENS (their own rules) ----------------
+# Every minute the bot compares Bitget's spot USDT list with the list it already knew. A token that is new gets an alert with Buy buttons and, if you
+# switch auto-buy on, may be bought under its OWN rules (settings: SETTING > New Tokens). These rules do not use RSI or history (a new token has none);
+# they use liquidity, spread, how far the price already ran, a short wait after listing, small size and a wider stop.
+NEW_NOTIFY = os.getenv("NEW_NOTIFY", "1") == "1"
+NEW_AUTO_BUY = os.getenv("NEW_AUTO_BUY", "0") == "1"                  # OFF until you switch it on
+NEW_BUY_USDT = float(os.getenv("NEW_BUY_USDT", "5"))
+NEW_MAX_PER_DAY = int(os.getenv("NEW_MAX_PER_DAY", "2"))
+NEW_MAX_OPEN = int(os.getenv("NEW_MAX_OPEN", "2"))
+NEW_STOP_PCT = float(os.getenv("NEW_STOP_PCT", "8"))
+NEW_TP1_PCT = float(os.getenv("NEW_TP1_PCT", "15"))
+NEW_TP1_SELL_FRACTION = float(os.getenv("NEW_TP1_SELL_FRACTION", "0.5"))
+NEW_TRAIL_PCT = float(os.getenv("NEW_TRAIL_PCT", "8"))
+NEW_MIN_VOLUME = float(os.getenv("NEW_MIN_VOLUME", "300000"))
+NEW_MAX_SPREAD_PCT = float(os.getenv("NEW_MAX_SPREAD_PCT", "1.5"))
+NEW_WAIT_MIN = int(os.getenv("NEW_WAIT_MIN", "5"))
+NEW_MAX_RUNUP_PCT = float(os.getenv("NEW_MAX_RUNUP_PCT", "25"))
+NEW_MAX_AGE_H = int(os.getenv("NEW_MAX_AGE_H", "6"))
+NEW_POLL_SECONDS = int(os.getenv("NEW_POLL_SECONDS", "60"))
+
+def _nt_load():
+    try: return json.loads(kv_get("newtok", "{}") or "{}")
+    except Exception: return {}
+
+def _nt_save(d):
+    cut = time.time() - 14 * 86400
+    kv_set("newtok", json.dumps({k: v for k, v in d.items() if v.get("t", 0) >= cut}))
+
+def _nt_amounts(): return [round(NEW_BUY_USDT * m, 2) for m in (1, 2, 4)]
+
+def _nt_kb(base):
+    a = _nt_amounts()
+    return inline([[(f"🛒 ${x:g}", f"nb:{base}:{x:g}") for x in a], [("🔍 Check", f"sq:{base}"), ("📋 Menu", "m:main")]])
+
+def _nt_rules_line():
+    return (f"Rules: auto-buy {'ON' if NEW_AUTO_BUY else 'OFF'} · size ${NEW_BUY_USDT:g} · stop {NEW_STOP_PCT:g}% · TP1 +{NEW_TP1_PCT:g}% (sell {NEW_TP1_SELL_FRACTION*100:.0f}%) · trail {NEW_TRAIL_PCT:g}%")
+
+def newtok_gate(base, x, d):
+    """Reasons a new token is not auto-bought yet (empty list = go)."""
+    sym = f"{base}/USDT"; f = []; now = time.time()
+    if is_untradable(sym): f.append("API can't trade it")
+    if any(p["symbol"] == sym for p in get_positions()): f.append("already held")
+    age = now - d.get("t", now)
+    if age < NEW_WAIT_MIN * 60: f.append(f"waiting {int(NEW_WAIT_MIN - age / 60) + 1} more min after listing")
+    vol = float(x.get("quoteVolume") or 0)
+    if vol < NEW_MIN_VOLUME: f.append(f"24h volume ${vol:,.0f} below ${NEW_MIN_VOLUME:,.0f}")
+    bid, ask = x.get("bid"), x.get("ask")
+    if not bid or not ask or float(bid) <= 0 or float(ask) < float(bid): f.append("no valid bid/ask")
+    elif (float(ask) - float(bid)) / float(ask) * 100 > NEW_MAX_SPREAD_PCT: f.append(f"spread above {NEW_MAX_SPREAD_PCT:g}%")
+    p0, last = float(d.get("p0") or 0), float(x.get("last") or 0)
+    if p0 > 0 and last > 0 and (last / p0 - 1) * 100 > NEW_MAX_RUNUP_PCT: f.append(f"already +{(last / p0 - 1) * 100:.0f}% since listing (limit {NEW_MAX_RUNUP_PCT:g}%)")
+    try: done = int(kv_get(f"newbuy:{today()}", 0) or 0)
+    except Exception: done = 0
+    if done >= NEW_MAX_PER_DAY: f.append(f"daily limit {NEW_MAX_PER_DAY} reached")
+    if sum(1 for p in get_positions() if p.get("kind") == "new") >= NEW_MAX_OPEN: f.append(f"{NEW_MAX_OPEN} new-token positions already open")
+    if not trading_allowed(): f.append("trading paused / locked")
+    return f
+
+def open_new_token(sym, spend, auto=False):
+    """Buy a new token under the new-token rules: own stop, TP1 and trailing stop. Returns True when bought."""
+    base = sym.split("/")[0]
+    with EXEC_LOCK:
+        if is_stock_token(base): raise ValueError(f"{sym} is a tokenized stock, not a crypto token")
+        if any(p["symbol"] == sym for p in get_positions()): raise ValueError(f"{sym} is already held")
+        if sym not in exchange.markets or not exchange.markets[sym].get("active", True): raise ValueError(f"{sym} is not tradable yet on Bitget")
+        t = exchange.fetch_ticker(sym); price = float(t.get("last") or 0)
+        if price <= 0: raise ValueError("live price unavailable")
+        free = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
+        spend = math.floor(min(float(spend), free) * 100) / 100
+        if spend < MIN_ORDER_USDT: raise ValueError(f"not enough free USDT (have ${free:.2f}, need at least ${MIN_ORDER_USDT:.2f})")
+        order = place_market_buy(sym, spend)
+        px, filled, base_fee = fill_info(order, sym, spend / price)
+        qty = max(0.0, float(filled) - float(base_fee or 0))
+        if qty <= 0: raise RuntimeError("exchange returned no filled quantity; position not recorded")
+        entry_fee, fee_est = order_fee_usdt(order, sym, px, filled, with_meta=True)
+        sl = px * (1 - NEW_STOP_PCT / 100); tp1 = px * (1 + NEW_TP1_PCT / 100)
+        add_position(sym, px, qty, sl, tp1_price=tp1, trail_pct=NEW_TRAIL_PCT, kind="new", entry_fee_usdt=entry_fee, entry_fee_estimated=fee_est)
+        stop_ok = False
+        try: place_stop(sym, qty, sl); time.sleep(1); stop_ok = bool(stop_open(sym, qty, sl))
+        except Exception as e: log(f"new-token stop {sym}: {e}")
+        if auto:
+            try: kv_set(f"newbuy:{today()}", int(kv_get(f"newbuy:{today()}", 0) or 0) + 1)
+            except Exception: pass
+    send_alert(f"🆕🟢 NEW-TOKEN BUY{' (auto)' if auto else ''}: {sym}\nSpent ${spend:.2f} @ {px:.8g}\nStop {sl:.8g} (-{NEW_STOP_PCT:g}%) {'✅ verified' if stop_ok else '⚠️ verification pending'} · TP1 {tp1:.8g} (+{NEW_TP1_PCT:g}%) · trail {NEW_TRAIL_PCT:g}%", layer="alert")
+    return True
+
+def _nt_reload_markets():
+    for ctx in (None, "out"):
+        old = getattr(_L, "ctx", None); _L.ctx = ctx
+        try: exchange.load_markets(True)
+        except Exception as e: log(f"new-token market reload: {str(e)[:80]}")
+        finally: _L.ctx = old
+
+def newtok_poll():
+    tk = exchange.fetch_tickers(); cur = {}
+    for sym, x in tk.items():
+        base = sym.split("/")[0]
+        if (sym.endswith("/USDT") and ":" not in sym and x.get("last") and base not in STABLES and base not in EXCLUDE_COINS and not is_stock_token(base) and not re.search(r"\d+[LS]$", base)):
+            cur[base] = x
+    raw = kv_get("newtok_known")
+    if raw is None:                                   # first run: everything listed today is old news
+        kv_set("newtok_known", json.dumps(sorted(cur))); return "seeded"
+    try: known = set(json.loads(raw))
+    except Exception: known = set(cur)
+    fresh = [b for b in cur if b not in known]
+    data = _nt_load(); now = time.time()
+    if fresh:
+        kv_set("newtok_known", json.dumps(sorted(known | set(fresh)))); _nt_reload_markets()
+        for b in fresh: data[b] = {"t": now, "p0": float(cur[b]["last"]), "alert": 0}
+    for b, d in list(data.items()):
+        x = cur.get(b)
+        if not x: continue
+        if not d.get("alert") and NEW_NOTIFY:
+            d["alert"] = 1
+            vol = float(x.get("quoteVolume") or 0); bid, ask = x.get("bid"), x.get("ask")
+            sp = f"{(float(ask) - float(bid)) / float(ask) * 100:.2f}%" if bid and ask and float(ask) > 0 else "n/a"
+            send_alert(f"🆕 NEW TOKEN LISTED: {b}/USDT\nPrice {float(x['last']):.8g} · 24h volume ${vol:,.0f} · spread {sp}\nNo RSI or history yet. High risk, prices move fast.\n{_nt_rules_line()}", _nt_kb(b), layer="alert")
+        if NEW_AUTO_BUY and not d.get("bought") and now - d.get("t", now) <= NEW_MAX_AGE_H * 3600:
+            fails = newtok_gate(b, x, d); d["skip"] = "; ".join(fails)[:160]
+            if not fails:
+                d["bought"] = 1
+                try: open_new_token(f"{b}/USDT", NEW_BUY_USDT, auto=True)
+                except UntradableError as e: send_alert(f"🚫 NEW TOKEN SKIPPED {b}/USDT: {e}", layer="alert")
+                except Exception as e: send_alert(f"❌ NEW-TOKEN AUTO-BUY FAILED {b}/USDT: {str(e)[:160]}", layer="alert")
+    _nt_save(data); return f"{len(fresh)} new"
+
+def _newtok_loop():
+    time.sleep(20)
+    while True:
+        try: newtok_poll()
+        except Exception as e: log(f"new-token watch: {str(e)[:120]}")
+        time.sleep(max(20, NEW_POLL_SECONDS))
+
+def newtok_text():
+    d = _nt_load(); now = time.time()
+    rows = sorted(d.items(), key=lambda kv: -kv[1].get("t", 0))[:6]
+    L = ["🆕 NEW LISTINGS", "━━━━━━━━━━", _nt_rules_line(), ""]
+    if not rows: L.append("No new token seen since the bot started watching. It checks Bitget every minute and alerts you here.")
+    for b, x in rows:
+        try: px = float(exchange.fetch_ticker(f"{b}/USDT")["last"]); chg = f"{(px / x['p0'] - 1) * 100:+.0f}% since seen" if x.get("p0") else ""
+        except Exception: chg = "price n/a"
+        age = (now - x["t"]) / 3600
+        L += [f"{b} · seen {age:.1f}h ago · {chg}", f"   {'bought' if x.get('bought') else (x.get('skip') or 'watching')[:70]}"]
+    return "\n".join(L)
+
+def newtok_screen(mid=None):
+    d = _nt_load(); rows = sorted(d.items(), key=lambda kv: -kv[1].get("t", 0))[:3]
+    kb = [[(f"🛒 ${_nt_amounts()[0]:g} {b}", f"nb:{b}:{_nt_amounts()[0]:g}") for b, _ in rows]] if rows else []
+    kb.append([("⚙️ New-token rules", "cg:newtok"), ("🌐 Market", "m:market")])
+    show(newtok_text(), inline(kb), None, mid)
+
 # ---------------- MAIN ENGINE ----------------
 def run_bot():
     init_db(); apply_settings()
@@ -4073,6 +4326,10 @@ def run_bot():
         try: sweep_chat()
         except Exception as e: log(f"startup sweep err {e}")
     reset_display_layers()
+    if not (STATE.get("stock_thread") and STATE["stock_thread"].is_alive()):
+        STATE["stock_thread"] = threading.Thread(target=_stock_loop, daemon=True); STATE["stock_thread"].start()
+    if not (STATE.get("newtok_thread") and STATE["newtok_thread"].is_alive()):
+        STATE["newtok_thread"] = threading.Thread(target=_newtok_loop, daemon=True); STATE["newtok_thread"].start()
     ensure_keyboard(); send_alert("🚀 Bot started" + (" in 📝 PAPER MODE (virtual money)" if PAPER["on"] else "") + ". Continuous scanner enabled; top 15 market-cap coins excluded.", layer="alert"); last_scan = 0
     STATE["scan_continuous"] = True
     last_audit = time.time() - AUDIT_SECONDS + min(60, AUDIT_SECONDS); last_doc = time.time() - DOCTOR_SECONDS + min(120, DOCTOR_SECONDS)   # first self-audit one minute after start
