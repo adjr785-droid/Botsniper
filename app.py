@@ -43,6 +43,7 @@ STEP_USDT = 5.0
 MIN_ORDER_USDT = 1.02
 RISK_PER_TRADE_PCT = 0.5
 MAX_TRADE_PCT_OF_EQUITY = 20.0
+LIVE_SLIPPAGE_BUFFER_PCT = max(0.0, _efloat("LIVE_SLIPPAGE_BUFFER_PCT", "0.10"))  # estimated round-trip execution cost for risk sizing / net-RR checks
 MAX_PORTFOLIO_EXPOSURE_PCT = max(20.0, min(90.0, _efloat("MAX_PORTFOLIO_EXPOSURE_PCT", "50")))
 MAX_OPEN_POSITIONS = _eint("MAX_OPEN_POSITIONS", 20)      # up to 20 coins at once (Setting > Max open positions changes it)
 STOP_LOSS_PCT = 1.5
@@ -1536,29 +1537,45 @@ def _day_loop():
         except Exception as e: log(f"day reset failed: {str(e)[:100]}")
         threading.Event().wait(60)
 
-def position_size():
+def _risk_sized_budget(sl_pct, risk_pct, sym=None):
+    """Size from stop-distance risk, then cap by configured allocation, free cash and portfolio exposure.
+    Fees are charged on both sides; LIVE_SLIPPAGE_BUFFER_PCT is a round-trip allowance."""
     eq = equity()
-    if eq <= 0: return 0.0
-    free = math.floor(float(exchange.fetch_balance()['free'].get('USDT', 0) or 0) * 100) / 100
+    if eq <= 0 or sl_pct is None or float(sl_pct) <= 0: return 0.0
+    try:
+        free = math.floor(float(exchange.fetch_balance()['free'].get('USDT', 0) or 0) * 100) / 100
+    except Exception as e:
+        log(f"position sizing balance error: {str(e)[:100]}"); return 0.0
     if free < MIN_ORDER_USDT: return 0.0
-    target = day_amount() or min((eq * RISK_PER_TRADE_PCT / 100) / (STOP_LOSS_PCT / 100), eq * MAX_TRADE_PCT_OF_EQUITY / 100)
-    budget = min(target, free, _available_new_exposure(eq))
+    # Use the market's actual configured taker fee; fall back conservatively to 0.1% per side.
+    try: fee_pct = 2.0 * _fee_rate(sym) * 100.0 if sym else 0.2
+    except Exception: fee_pct = 0.2
+    costs_pct = fee_pct + LIVE_SLIPPAGE_BUFFER_PCT
+    risk_amount = eq * max(0.0, float(risk_pct)) / 100
+    effective_stop_pct = float(sl_pct) + costs_pct
+    target = risk_amount / (effective_stop_pct / 100) if effective_stop_pct > 0 else 0.0
+    allocation_cap = eq * MAX_TRADE_PCT_OF_EQUITY / 100
+    daily_cap = day_amount()
+    if daily_cap is not None and daily_cap > 0: allocation_cap = min(allocation_cap, daily_cap)
+    budget = min(target, allocation_cap, free, _available_new_exposure(eq))
     if budget < MIN_ORDER_USDT: return 0.0
     spend = math.floor(budget / STEP_USDT) * STEP_USDT if budget >= STEP_USDT else budget
     return round(spend, 2) if spend >= MIN_ORDER_USDT else 0.0
 
+def _net_reward_risk(sym, stop_pct, target_pct):
+    """Estimated reward/risk after round-trip taker fees and slippage allowance."""
+    try: round_trip_cost = 2.0 * _fee_rate(sym) * 100.0 + LIVE_SLIPPAGE_BUFFER_PCT
+    except Exception: round_trip_cost = 0.2 + LIVE_SLIPPAGE_BUFFER_PCT
+    net_reward = float(target_pct) - round_trip_cost
+    net_risk = float(stop_pct) + round_trip_cost
+    return net_reward / net_risk if net_reward > 0 and net_risk > 0 else 0.0
+
+def position_size(sym=None):
+    return _risk_sized_budget(STOP_LOSS_PCT, RISK_PER_TRADE_PCT, sym)
+
 def position_size_momentum(sl_pct, btc_down=False):
-    eq = equity()
-    if eq <= 0: return 0.0
-    free = math.floor(float(exchange.fetch_balance()['free'].get('USDT', 0) or 0) * 100) / 100
-    if free < MIN_ORDER_USDT: return 0.0
     risk_pct = MOMENTUM_RISK_PCT_BTC_DOWN if (btc_down and MOMENTUM_BTC_DOWN_SAFETY) else MOMENTUM_RISK_PCT
-    risk_amt = eq * risk_pct / 100
-    target = day_amount() or ((risk_amt / (sl_pct / 100) if sl_pct > 0 else 0))
-    cap = eq * MAX_TRADE_PCT_OF_EQUITY / 100
-    budget = min(target, free, _available_new_exposure(eq)) if day_amount() else min(target, cap, free, _available_new_exposure(eq))
-    if budget < MIN_ORDER_USDT: return 0.0
-    return round(budget, 2)
+    return _risk_sized_budget(sl_pct, risk_pct, None)
 
 # ---------------- COINS THE BOT'S API CANNOT BUY ----------------
 UNTRADABLE_DAYS = 7
@@ -1740,7 +1757,11 @@ def open_trade(sym, chg, rsi, reason):
         if timing.get("label") == "LATE":
             _scan_note("pb_entry", f"blocked {sym}: late entry ({timing.get('reason', 'overextended')})")
             return False
-        spend = position_size()
+        net_rr = _net_reward_risk(sym, STOP_LOSS_PCT, TP1_PCT)
+        if net_rr < 1.2:
+            _scan_note("pb_entry", f"blocked {sym}: net reward/risk {net_rr:.2f} below 1.20 after fees/slippage")
+            return False
+        spend = position_size(sym)
         if spend < MIN_ORDER_USDT: log("Not enough USDT"); return False
         try: o = place_market_buy(sym, spend)
         except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
@@ -1996,7 +2017,7 @@ def scan_and_buy():
     npos = len(get_positions())
     auto_allowed = trading_allowed() and npos < MAX_OPEN_POSITIONS
     btc_clear = btc_ok()   # BTC down only blocks BUYING: the scan below keeps running so Gates and the scanner monitor stay fresh
-    tickers = exchange.fetch_tickers(); cands = []
+    tickers = tickers_cached(ttl=10); cands = []
     held = {p['symbol'] for p in get_positions()}; top15 = top15_marketcap_symbols(); topset = top_token_set()
     for sym, t in tickers.items():
         base = sym.split('/')[0]
@@ -2084,7 +2105,7 @@ def fake_risk_score(sym, t, o1h):
 
 def momentum_screener():
     # scanning never stops when BTC is down; only buying is gated (see scan_and_buy_momentum)
-    try: tickers = exchange.fetch_tickers()
+    try: tickers = tickers_cached(ttl=10)
     except Exception as e: log(f"momentum tickers err: {e}"); return []
     # Pre-fetch BTC 1h once for relative strength comparison
     btc_1h = None
@@ -2238,10 +2259,10 @@ def scan_and_buy_momentum():
             sl_pct = (price - sl) / price * 100
             tp_pct = (tp1 - price) / price * 100
             if sl_pct <= 0 or sl_pct > MOMENTUM_MAX_STOP_PCT: continue
-            if tp_pct / sl_pct < MOMENTUM_MIN_RR: continue
+            if _net_reward_risk(sym, sl_pct, tp_pct) < MOMENTUM_MIN_RR: continue
             with EXEC_LOCK:
                 if not trading_allowed() or any(p["symbol"] == sym for p in get_positions()) or len(get_positions()) >= MAX_OPEN_POSITIONS: continue
-                spend = position_size_momentum(sl_pct, btc_down=btc_down)
+                spend = position_size_momentum(sl_pct, btc_down=btc_down, sym=sym)
                 if spend < MIN_ORDER_USDT: return False
                 try: o = place_market_buy(sym, spend)
                 except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
@@ -2273,11 +2294,15 @@ def scan_and_buy_momentum():
 
 # ---------------- EXISTING COINS ----------------
 _TICKS = {"t": 0, "d": {}}
+_TICKS_LOCK = threading.RLock()
 def _is_ui(): return getattr(_L, "ctx", None) in ("out", "chat")
 def tickers_cached(ttl=15, force=False):
-    if force or time.time() - _TICKS["t"] > ttl:
-        _TICKS["d"] = exchange.fetch_tickers(); _TICKS["t"] = time.time()
-    return _TICKS["d"]
+    with _TICKS_LOCK:
+        if force or time.time() - _TICKS["t"] > ttl:
+            fresh = exchange.fetch_tickers()
+            if fresh:
+                _TICKS["d"] = fresh; _TICKS["t"] = time.time()
+        return _TICKS["d"]
 
 def held_coins(bal=None):
     out = []
