@@ -1,4 +1,12 @@
 import os, re, json, math, html, time, sqlite3, requests, ccxt, threading, base64
+
+def _eint(name, default):
+    """Number settings from Render: a blank or wrong value falls back to the default instead of crashing the bot at start."""
+    try: return int(float(str(os.getenv(name, default)).strip() or default))
+    except Exception: return int(float(default))
+def _efloat(name, default):
+    try: return float(str(os.getenv(name, default)).strip() or default)
+    except Exception: return float(default)
 from concurrent.futures import ThreadPoolExecutor
 from flask import Flask
 try: from flask import request as _flask_request
@@ -35,7 +43,7 @@ STEP_USDT = 5.0
 MIN_ORDER_USDT = 1.02
 RISK_PER_TRADE_PCT = 0.5
 MAX_TRADE_PCT_OF_EQUITY = 20.0
-MAX_PORTFOLIO_EXPOSURE_PCT = max(20.0, min(90.0, float(os.getenv("MAX_PORTFOLIO_EXPOSURE_PCT", "50"))))
+MAX_PORTFOLIO_EXPOSURE_PCT = max(20.0, min(90.0, _efloat("MAX_PORTFOLIO_EXPOSURE_PCT", "50")))
 MAX_OPEN_POSITIONS = 3
 STOP_LOSS_PCT = 1.5
 TP1_PCT = 2.5
@@ -47,7 +55,7 @@ MIN_VOLUME_USDT = 4_000_000
 RSI_MIN, RSI_MAX = 42.0, 68.0
 MAX_EXTENSION_PCT = 3.5
 LOOP_SECONDS = 20
-SCAN_SECONDS = max(30, int(os.getenv("SCAN_SECONDS", "60")))
+SCAN_SECONDS = max(30, _eint("SCAN_SECONDS", "60"))
 HOURLY_BALANCE = os.getenv("HOURLY_BALANCE", "1") == "1"
 BTC_RSI_MIN = 45.0
 BTC_DROP_1H_PCT = 1.5
@@ -57,10 +65,10 @@ GATE_MAX_15M_PCT = 4.0
 REBUY_COOLDOWN_HOURS = 4
 HANG_RESTART = os.getenv("HANG_RESTART", "1") == "1"
 LEARN = os.getenv("AI_LEARN", "1") == "1"            # the buy AI writes a lesson after every losing trade and reuses it
-BUY_MIN_CONF = int(os.getenv("BUY_MIN_CONF", "60"))      # buy advice needs at least this confidence (0-100)
-SCAN_WORKERS = min(16, max(1, int(os.getenv("SCAN_WORKERS", "8"))))      # parallel scan workers (8 default, 16 max)
-SCAN_RPS = max(2.0, float(os.getenv("SCAN_RPS", "14")))                 # all workers together stay under this many Bitget requests/second
-PULLBACK_MAX_CANDIDATES = max(50, int(os.getenv("PULLBACK_MAX_CANDIDATES", "400")))
+BUY_MIN_CONF = _eint("BUY_MIN_CONF", "60")      # buy advice needs at least this confidence (0-100)
+SCAN_WORKERS = min(16, max(1, _eint("SCAN_WORKERS", "8")))      # parallel scan workers (8 default, 16 max)
+SCAN_RPS = max(2.0, _efloat("SCAN_RPS", "14"))                 # all workers together stay under this many Bitget requests/second
+PULLBACK_MAX_CANDIDATES = max(50, _eint("PULLBACK_MAX_CANDIDATES", "400"))
 STABLES = {'USDT', 'USDC', 'DAI', 'FDUSD', 'TUSD', 'USDD', 'USDE'}
 
 # ---------------- STRATEGY SWITCHES ----------------
@@ -68,13 +76,13 @@ STRATEGY_PULLBACK = True
 STRATEGY_MOMENTUM = True
 
 # ---------------- MOMENTUM STRATEGY ----------------
-MOMENTUM_SCAN_SECONDS   = max(60, int(os.getenv("MOMENTUM_SCAN_SECONDS", "60")))
+MOMENTUM_SCAN_SECONDS   = max(60, _eint("MOMENTUM_SCAN_SECONDS", "60"))
 MOMENTUM_TOP_N          = 5
-MOMENTUM_AI_POOL        = max(1, int(os.getenv("MOMENTUM_AI_POOL", "12")))
+MOMENTUM_AI_POOL        = max(1, _eint("MOMENTUM_AI_POOL", "12"))
 MOMENTUM_MIN_VOLUME     = 20_000_000
 MOMENTUM_MIN_SCORE      = 60
 MOMENTUM_MAX_FAKE_RISK  = 40
-MOMENTUM_MAX_CANDIDATES = max(30, int(os.getenv("MOMENTUM_MAX_CANDIDATES", "200")))
+MOMENTUM_MAX_CANDIDATES = max(30, _eint("MOMENTUM_MAX_CANDIDATES", "200"))
 MOMENTUM_MAX_RSI_1H     = 63.0
 MOMENTUM_MAX_RSI_4H     = 65.0
 MOMENTUM_MAX_24H        = 25.0
@@ -176,9 +184,9 @@ def log(*a):
     except Exception: pass
 _L = threading.local()
 ALERT_KEEP = 24                                          # alerts remembered (browse with ◀ Older / Newer ▶)
-PAGE_CHARS = int(os.getenv("PAGE_CHARS", "600"))          # one output screen: at most this many characters ...
-PAGE_LINES = int(os.getenv("PAGE_LINES", "10"))           # ... and this many lines; longer text is paged with ◀ ▶ buttons
-ALERT_PAGE_CHARS = int(os.getenv("ALERT_PAGE_CHARS", "260"))
+PAGE_CHARS = _eint("PAGE_CHARS", "600")          # one output screen: at most this many characters ...
+PAGE_LINES = _eint("PAGE_LINES", "10")           # ... and this many lines; longer text is paged with ◀ ▶ buttons
+ALERT_PAGE_CHARS = _eint("ALERT_PAGE_CHARS", "260")
 SILENT_PREFIXES = ("🛡", "🔁", "✅", "🔧", "🧹", "ℹ️")      # routine alerts update the Alerts layer in place (no buzz, nothing moves)
 STARTUP_CLEAN = os.getenv("STARTUP_CLEAN", "1") == "1"
 SWEEP_SPAN = 400
@@ -314,7 +322,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "50"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "51"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -624,7 +632,7 @@ GH_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 GH_REPO = (os.getenv("GITHUB_REPO") or os.getenv("RENDER_GIT_REPO_SLUG") or "").strip().strip("/")
 if GH_REPO.startswith("http"): GH_REPO = "/".join(GH_REPO.rstrip("/").removesuffix(".git").split("/")[-2:])
 GH_BRANCH = os.getenv("GITHUB_BACKUP_BRANCH", "bot-backup").strip() or "bot-backup"
-BACKUP_MIN = max(2, int(os.getenv("BACKUP_MINUTES", "10")))
+BACKUP_MIN = max(2, _eint("BACKUP_MINUTES", "10"))
 _BK = {"hash": {}, "ok": None, "t": 0.0, "err": "", "restored": ""}
 
 def gh_on(): return bool(GH_TOKEN and GH_REPO)
@@ -761,8 +769,8 @@ def kv_get(k, d=None):
 def kv_set(k, v):
     c = conn(True); c.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (_kvk(k), str(v))); c.commit(); c.close()
 # ---------------- PAPER MODE (virtual money, real prices, same strategy code) ----------------
-PAPER_START_USDT = max(10.0, float(os.getenv("PAPER_START_USDT", "100")))
-PAPER_SLIPPAGE_PCT = max(0.0, float(os.getenv("PAPER_SLIPPAGE_PCT", "0.05")))   # every simulated market fill is this much worse than the quote
+PAPER_START_USDT = max(10.0, _efloat("PAPER_START_USDT", "100"))
+PAPER_SLIPPAGE_PCT = max(0.0, _efloat("PAPER_SLIPPAGE_PCT", "0.05"))   # every simulated market fill is this much worse than the quote
 PAPER_LOCK = threading.RLock()
 
 class PaperEx:
@@ -1500,9 +1508,9 @@ _US_TICKERS |= set("ANET ANT AKAM APP ARKB CBRS CELH CHWY CLSK CMG COHR CRDO DEL
 _R_SINGLE = {"S", "F", "T", "V", "C", "U"}
 _REAL_R_COINS = set("RAVE ROBO RAIN RARE RENDER RAY RUNE RVN RLC RIF RPL RSR REN REQ REEF RARE RAD RDNT RENDER RONIN ROSE RSS3 RBN RACA RATS RAI RARI RNDR RDO RLY RLUSD RWA RAIN RIVER RESOLV RED REZ RFC ROAM ROOT RPK RUNE RYO RLS".split())
 STOCK_EXTRA = {c.strip().upper() for c in os.getenv("STOCK_TOKENS", "").split(",") if c.strip()}
-TOP_TOKENS = int(os.getenv("TOP_TOKENS", "0"))          # 0 = every Bitget spot USDT token that passes the rules (no top-N cut)
-QUERY_SCAN = int(os.getenv("QUERY_SCAN", "300"))      # typed market queries check candles for at most this many coins (highest volume first)
-TOKEN_MIN_VOL = float(os.getenv("TOKEN_MIN_VOL", "100000"))
+TOP_TOKENS = _eint("TOP_TOKENS", "0")          # 0 = every Bitget spot USDT token that passes the rules (no top-N cut)
+QUERY_SCAN = _eint("QUERY_SCAN", "300")      # typed market queries check candles for at most this many coins (highest volume first)
+TOKEN_MIN_VOL = _efloat("TOKEN_MIN_VOL", "100000")
 
 _STOCK_KNOWN = set("CRCLON MUON NVDAON IBITON SPYON QQQON GOOGLON SLVON TSLAON INTCON IVVON SNDKON TLTON MSTRON IEFAON MSFTON IAUON AGGON AAPLON ORCLON ITOTON AMDON TIPON EFAON IEMGON IWFON COINON EEMON PDDON TSMON METAON AMZNON MRVLON QCOMON OXYON IWNON TQQQON LLYON LMTON HOODON KOON ARMON USOON BABAON IWMON SGOVON PFEON AVGOON IJHON ONDSON CVXON MCDON ASMLON NVOON PGON CSCOON WMTON PLTRON EWYON JPMON PBRON PEPON SBUXON COPXON NOWON BLKON TMON BIDUON VON IBMON EQIXON LINON SMCION PANWON HIMSON RKLBON GEON BAON UNHON COSTON VRTON SQQQON ABNBON GSON ABTON MAON BMNRON NKEON JDON WFCON NFLXON IRENON CRMON NBISON ACNON INCEON FLQLON PYPLON CMGON FUTUON MARAON DISON".split())
 _STOCK_CG = ("ondo-tokenized-assets", "xstocks-ecosystem", "tokenized-stock", "tokenized-exchange-traded-funds-etfs", "robinhood-chain-stocks-ecosystem")
@@ -2608,7 +2616,7 @@ def audit_system():
     return issues
 
 # ---------------- SELF-HEAL ----------------
-AUDIT_SECONDS = int(os.getenv("AUDIT_SECONDS", "900"))   # self-audit and repair every 15 min (0 = off)
+AUDIT_SECONDS = _eint("AUDIT_SECONDS", "900")   # self-audit and repair every 15 min (0 = off)
 QTY_DRIFT_PCT = 3.0                                       # database vs account quantity tolerance
 
 def stop_orders(sym):
@@ -2771,7 +2779,7 @@ AI_SLOTS = {   # slot: (AI name, provider, preferred model-name fragments, best 
     "gpt":  ("⚡ Groq · GPT-OSS", "groq", ("gpt-oss-20b", "gpt-oss-120b", "gpt-oss")),
     "gem":  ("✨ Gemini", "gemini", ("flash",)),
 }
-REPAIR_COOLDOWN = int(os.getenv("REPAIR_COOLDOWN", "300"))
+REPAIR_COOLDOWN = _eint("REPAIR_COOLDOWN", "300")
 _GONE = re.compile(r"404|not found|does not exist|decommission|deprecat|no longer|retired|shut ?down|model_not_found|unsupported model|not supported", re.I)
 
 def _model_gone(err): return bool(err) and bool(_GONE.search(str(err)))
@@ -2889,8 +2897,8 @@ def repair_async(name):
 # ---------------- AI LIMIT GUARD (built into AI repair) ----------------
 # Watches every AI call. Groq tells us how much of its quota is left (response headers); Gemini only says "429", so its calls are counted per minute.
 # An AI near its limit is rested (other AIs serve meanwhile) and, if its daily quota is nearly gone or it keeps hitting 429, repair switches it to another live model (quotas are per model).
-LIMIT_WARN_PCT = float(os.getenv("AI_LIMIT_WARN_PCT", "15"))      # act when this % (or less) of a quota is left
-GEMINI_RPM = int(os.getenv("GEMINI_RPM", "10"))                     # Gemini free-tier requests per minute; warns at 80% of it
+LIMIT_WARN_PCT = _efloat("AI_LIMIT_WARN_PCT", "15")      # act when this % (or less) of a quota is left
+GEMINI_RPM = _eint("GEMINI_RPM", "10")                     # Gemini free-tier requests per minute; warns at 80% of it
 LIMIT_SWITCH_COOLDOWN = 900
 _LIM_RE = re.compile(r"429|rate.?limit|quota|too many|resource.?exhausted", re.I)
 
@@ -2977,7 +2985,7 @@ def limit_lines():
     return out
 
 # ---------------- AI AWARENESS · HEALTH · DOCTOR ----------------
-DOCTOR_SECONDS = int(os.getenv("DOCTOR_SECONDS", "900"))      # AI health probe + doctor round (0 = off)
+DOCTOR_SECONDS = _eint("DOCTOR_SECONDS", "900")      # AI health probe + doctor round (0 = off)
 SAFE_ACTIONS = {
     "RUN_AUDIT": "run the self-audit and repair now",
     "REFRESH_CACHES": "clear price / verdict / market caches",
@@ -3313,7 +3321,7 @@ def chat_room(text):
     if acts: send_alert("🔧 AIs agreed on a safe fix:\n" + "\n".join(do_action(a) for a in acts))
 
 # ---------------- MANUAL TRADE ADVISORY + EXECUTION ----------------
-ADVICE_TTL = int(os.getenv("ADVICE_TTL", "900"))
+ADVICE_TTL = _eint("ADVICE_TTL", "900")
 _ADV = {}
 def manual_ai_comment(sym, t=None, force=False):
     """AI opinion is advisory only: it never authorizes, blocks or executes a manual trade.
@@ -3347,7 +3355,7 @@ def _manual_ai_raw(sym, t=None):
     except Exception as e:
         return "HOLD", f"AI review unavailable: {str(e)[:120]}"
 
-MANUAL_OVERBOUGHT_RSI = float(os.getenv("MANUAL_OVERBOUGHT_RSI", "70"))
+MANUAL_OVERBOUGHT_RSI = _efloat("MANUAL_OVERBOUGHT_RSI", "70")
 MANUAL_DEFAULT_USDT = 10.0
 
 def execute_manual_buy(sym, amount_usdt=None):
@@ -3926,7 +3934,7 @@ def top_token_set():
 # Every CATALOG_SECONDS the bot reads ALL Bitget spot USDT coins, sorts each into "ok" (a real, tradable token) or "excluded" (with the reason: stablecoin, leveraged token,
 # tokenized stock/ETF, Bitget refuses it, no price, low volume) and saves it in its own table. Every scanner, buy list and typed query reads this catalog,
 # so the bot's list is never the same as Bitget's raw list, and its numbers are always known (Coin Database screen, /coins).
-CATALOG_SECONDS = max(20, int(os.getenv("CATALOG_SECONDS", "60")))
+CATALOG_SECONDS = max(20, _eint("CATALOG_SECONDS", "60"))
 _CAT = {"t": 0.0, "rows": [], "stat": {}, "raw": []}
 _CAT_LOCK = threading.Lock()
 
@@ -4483,19 +4491,19 @@ def _scan_cycle_bg():
 # they use liquidity, spread, how far the price already ran, a short wait after listing, small size and a wider stop.
 NEW_NOTIFY = os.getenv("NEW_NOTIFY", "1") == "1"
 NEW_AUTO_BUY = os.getenv("NEW_AUTO_BUY", "0") == "1"                  # OFF until you switch it on
-NEW_BUY_USDT = float(os.getenv("NEW_BUY_USDT", "5"))
-NEW_MAX_PER_DAY = int(os.getenv("NEW_MAX_PER_DAY", "2"))
-NEW_MAX_OPEN = int(os.getenv("NEW_MAX_OPEN", "2"))
-NEW_STOP_PCT = float(os.getenv("NEW_STOP_PCT", "8"))
-NEW_TP1_PCT = float(os.getenv("NEW_TP1_PCT", "15"))
-NEW_TP1_SELL_FRACTION = float(os.getenv("NEW_TP1_SELL_FRACTION", "0.5"))
-NEW_TRAIL_PCT = float(os.getenv("NEW_TRAIL_PCT", "8"))
-NEW_MIN_VOLUME = float(os.getenv("NEW_MIN_VOLUME", "300000"))
-NEW_MAX_SPREAD_PCT = float(os.getenv("NEW_MAX_SPREAD_PCT", "1.5"))
-NEW_WAIT_MIN = int(os.getenv("NEW_WAIT_MIN", "5"))
-NEW_MAX_RUNUP_PCT = float(os.getenv("NEW_MAX_RUNUP_PCT", "25"))
-NEW_MAX_AGE_H = int(os.getenv("NEW_MAX_AGE_H", "6"))
-NEW_POLL_SECONDS = int(os.getenv("NEW_POLL_SECONDS", "60"))
+NEW_BUY_USDT = _efloat("NEW_BUY_USDT", "5")
+NEW_MAX_PER_DAY = _eint("NEW_MAX_PER_DAY", "2")
+NEW_MAX_OPEN = _eint("NEW_MAX_OPEN", "2")
+NEW_STOP_PCT = _efloat("NEW_STOP_PCT", "8")
+NEW_TP1_PCT = _efloat("NEW_TP1_PCT", "15")
+NEW_TP1_SELL_FRACTION = _efloat("NEW_TP1_SELL_FRACTION", "0.5")
+NEW_TRAIL_PCT = _efloat("NEW_TRAIL_PCT", "8")
+NEW_MIN_VOLUME = _efloat("NEW_MIN_VOLUME", "300000")
+NEW_MAX_SPREAD_PCT = _efloat("NEW_MAX_SPREAD_PCT", "1.5")
+NEW_WAIT_MIN = _eint("NEW_WAIT_MIN", "5")
+NEW_MAX_RUNUP_PCT = _efloat("NEW_MAX_RUNUP_PCT", "25")
+NEW_MAX_AGE_H = _eint("NEW_MAX_AGE_H", "6")
+NEW_POLL_SECONDS = _eint("NEW_POLL_SECONDS", "60")
 
 def _nt_load():
     try: return json.loads(kv_get("newtok", "{}") or "{}")
@@ -4724,4 +4732,4 @@ if __name__ == "__main__":
     except Exception as e: log(f"signal setup skipped: {e}")
     prepare_telegram_polling()
     threading.Thread(target=supervisor, daemon=True).start()
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
+    app.run(host="0.0.0.0", port=_eint("PORT", 8080))
