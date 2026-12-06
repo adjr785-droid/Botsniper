@@ -314,6 +314,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
+BOT_VERSION = "48"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -3977,7 +3978,7 @@ def coins_text():
         except Exception as e: return f"🗂 COIN DATABASE\nNot ready yet ({str(e)[:80]})"
     st = _CAT["stat"]
     if not st: return "🗂 COIN DATABASE\nNo data yet. Try again in a minute."
-    L = ["🗂 COIN DATABASE", "━━━━━━━━━━", f"Bitget spot (USDT pairs): {st['bitget']}", f"Bot database, usable: {st['ok']}", f"Excluded by the bot: {st['bitget'] - st['ok']}"]
+    L = [f"🗂 COIN DATABASE · bot v{BOT_VERSION}", "━━━━━━━━━━", f"Bitget spot (USDT pairs): {st['bitget']}", f"Bot database, usable: {st['ok']}", f"Excluded by the bot: {st['bitget'] - st['ok']}"]
     for k, v in sorted(st["reasons"].items(), key=lambda kv: -kv[1]): L.append(f"  • {k}: {v}")
     L.append(f"Tracked in database (all time): {st['db']} · delisted: {st['gone']} · new in 24h: {st['new24']}")
     L.append(f"Updated every {CATALOG_SECONDS}s · last {int(time.time() - _CAT['t'])}s ago")
@@ -4638,7 +4639,7 @@ def run_bot():
         STATE["stock_thread"] = threading.Thread(target=_stock_loop, daemon=True); STATE["stock_thread"].start()
     if not (STATE.get("newtok_thread") and STATE["newtok_thread"].is_alive()):
         STATE["newtok_thread"] = threading.Thread(target=_newtok_loop, daemon=True); STATE["newtok_thread"].start()
-    ensure_keyboard(); send_alert("🚀 Bot started" + (" in 📝 PAPER MODE (virtual money)" if PAPER["on"] else "") + ". Continuous scanner enabled; top 15 market-cap coins excluded.", layer="alert"); last_scan = 0
+    ensure_keyboard(); send_alert(f"🚀 Bot started (v{BOT_VERSION})" + (" in 📝 PAPER MODE (virtual money)" if PAPER["on"] else "") + ". Continuous scanner enabled; top 15 market-cap coins excluded.", layer="alert"); last_scan = 0
     STATE["scan_continuous"] = True
     last_audit = time.time() - AUDIT_SECONDS + min(60, AUDIT_SECONDS); last_doc = time.time() - DOCTOR_SECONDS + min(120, DOCTOR_SECONDS)   # first self-audit one minute after start
     while True:
