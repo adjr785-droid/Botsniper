@@ -328,7 +328,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "63"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "64"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -1743,6 +1743,7 @@ def why_text(coin):
     L.append(f"/allow list: {b in _kv_set_of('stock_allow')} · /block list: {b in _kv_set_of('stock_block')} · found by the bot itself: {b in _kv_set_of('stock_auto')}")
     L.append(f"Built-in stock names: {b in _STOCK_KNOWN or b in STOCK_EXTRA} · CoinGecko stock list: {b in _stock_live()} ({len(_stock_live())} names)")
     if b[:1] == "R": L.append(f"US ticker rule: {b[1:]} in US list: {b[1:] in _stock_tickers()} ({len(_us_live())} live symbols) · protected real R-coin: {b in _REAL_R_COINS}")
+    L.append(f"Bitget raw name has lowercase r (rXXXX): {b in _rlower()} · {len(_rlower())} such coins")
     L.append("Blockchain: " + ("list not loaded" if not _CUR["t"] else ("NO chain" if b in _CUR["nochain"] else "has a chain or unknown")))
     L.append("Other exchanges: " + ("list not loaded" if not _OTHER["t"] else (f"listed on {', '.join(_OTHER['ex'])} side" if b in _OTHER["bases"] else f"NOT listed anywhere else ({len(_OTHER['ex'])} checked)")))
     f = _FLAT.get(b); L.append("Weekend price check: " + ("not checked yet" if not f else ("flat on weekends" if f[1] else "moves on weekends")))
@@ -1799,10 +1800,22 @@ def _stock_tickers():
     except Exception: return _US_TICKERS
 _TICK_CACHE = {}
 
+_RLOW = {"n": -1, "s": set()}
+def _rlower():
+    """Bitget writes its stock tokens with a lowercase r in the raw coin name (baseCoin = 'rUTZ'); ccxt shows them as RUTZ. Read straight from the market data, no list needed."""
+    try:
+        mk = exchange.markets; n = len(mk)
+        if _RLOW["n"] != n:
+            _RLOW["s"] = {str((v.get("info") or {}).get("baseCoin") or "").upper() for v in mk.values() if re.fullmatch(r"r[A-Z0-9]{1,14}", str((v.get("info") or {}).get("baseCoin") or ""))}
+            _RLOW["n"] = n
+    except Exception: pass
+    return _RLOW["s"]
+
 def is_stock_token(base):
     """Tokenized US stocks / ETFs (Ondo '...ON', xStocks '...X'). They are not crypto tokens and are skipped everywhere."""
     b = str(base).upper()
     if b in STOCK_ALLOW or b in _kv_set_of("stock_allow"): return False       # /allow COIN frees a real crypto token that was caught by mistake
+    if b in _rlower() and b not in _REAL_R_COINS: return True                   # raw name 'rXXXX' = Bitget stock token
     if b in STOCK_EXTRA or b in _STOCK_KNOWN or b in _kv_set_of("stock_block") or b in _kv_set_of("stock_auto"): return True      # /block COIN marks a stock the bot missed
     try:
         if b in _stock_live(): return True
