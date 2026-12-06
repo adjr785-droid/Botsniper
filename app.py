@@ -328,7 +328,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "61"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "62"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -1698,6 +1698,9 @@ def _stock_loop():
             if time.time() - _US_LIVE["t"] > 24 * 3600: log(f"US ticker list refreshed: {refresh_us_tickers()} symbols")
         except Exception as e: log(f"US ticker list postponed: {str(e)[:100]}")
         try:
+            if time.time() - _CUR["t"] > 6 * 3600: log(f"coin network list refreshed: {refresh_currencies()} coins without any chain")
+        except Exception as e: log(f"coin network list postponed: {str(e)[:100]}")
+        try:
             _stock_live()
             if time.time() - _STOCK_LIVE["t"] > 12 * 3600: log(f"stock-token list refreshed: {refresh_stock_tokens()} symbols")
         except Exception as e: log(f"stock-token refresh postponed: {str(e)[:100]}")
@@ -1705,6 +1708,16 @@ def _stock_loop():
 
 # Stock tokens follow the US market, so on Saturday and Sunday their price barely moves. The bot learns this itself from the coin's own candles
 # and marks such coins as stocks, without any list and without you typing /block. /allow COIN still overrides it.
+_CUR = {"t": 0.0, "nochain": set(), "n": 0}
+def refresh_currencies():
+    """Bitget's coin list with on-chain networks. Real crypto tokens can be deposited / withdrawn on a chain; Bitget's R-prefixed stock tokens have none.
+    Trusted only when most coins show networks (otherwise the answer is ignored)."""
+    cur = exchange.fetch_currencies() or {}
+    withnet = [k for k, v in cur.items() if (v or {}).get("networks")]
+    if len(withnet) < 200: raise RuntimeError(f"coin network list looks incomplete ({len(withnet)} coins with networks)")
+    _CUR["nochain"] = {k for k, v in cur.items() if not (v or {}).get("networks")}; _CUR["n"] = len(withnet); _CUR["t"] = time.time()
+    return len(_CUR["nochain"])
+
 _FLAT = {}
 def weekend_flat(sym):
     """True when at least 85% of the coin's weekend 1h candles moved less than 0.07% (needs 24+ weekend candles). None = cannot tell."""
@@ -1760,6 +1773,7 @@ def is_stock_token(base):
     try:
         if b in _stock_live(): return True
     except Exception: pass
+    if len(b) >= 3 and b[0] == "R" and b not in _REAL_R_COINS and b in _CUR["nochain"]: return True     # R-prefixed and no blockchain at all = Bitget stock token
     if len(b) >= 2 and b[0] == "R" and b not in _REAL_R_COINS:
         p = b[1:]
         if p in _R_SINGLE or (p in _stock_tickers() and (len(p) >= 3 or p in _TWO_LETTER_OK)): return True
@@ -4277,6 +4291,10 @@ def coins_text():
     for k, v in sorted(st["reasons"].items(), key=lambda kv: -kv[1]): L.append(f"  • {k}: {v}")
     L.append(f"Tracked in database (all time): {st['db']} · delisted: {st['gone']} · new in 24h: {st['new24']}")
     try: _n = len(_us_live()); L.append("US stock-ticker list: " + (f"{_n} symbols, loaded {int((time.time() - _US_LIVE['t']) / 3600)}h ago" if _n else "NOT LOADED (stock detection is using the short built-in list only)"))
+    except Exception: pass
+    try:
+        _rn = sorted(b for b in _CUR["nochain"] if b.startswith("R") and b not in _REAL_R_COINS)
+        L.append("Coin network list: " + (f"loaded {int((time.time() - _CUR['t']) / 3600)}h ago · {len(_CUR['nochain'])} coins without a chain · {len(_rn)} of them R-coins treated as stocks" if _CUR["t"] else "NOT LOADED yet"))
     except Exception: pass
     try:
         _a = sorted(_kv_set_of("stock_auto"))
