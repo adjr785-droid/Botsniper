@@ -55,6 +55,11 @@ MIN_24H, MAX_24H = 1.25, 25.0
 MIN_VOLUME_USDT = 4_000_000
 RSI_MIN, RSI_MAX = 42.0, 68.0
 MAX_EXTENSION_PCT = 3.5
+PULLBACK_MIN_ADX = max(10.0, _efloat("PULLBACK_MIN_ADX", "18"))
+PULLBACK_MIN_VOLUME_RATIO = max(1.0, _efloat("PULLBACK_MIN_VOLUME_RATIO", "1.10"))
+MOMENTUM_MIN_ADX = max(10.0, _efloat("MOMENTUM_MIN_ADX", "18"))
+MOMENTUM_MIN_VOLUME_RATIO = max(1.0, _efloat("MOMENTUM_MIN_VOLUME_RATIO", "1.15"))
+MAX_HOURLY_ATR_PCT = max(1.0, _efloat("MAX_HOURLY_ATR_PCT", "5.0"))
 LOOP_SECONDS = 20
 SCAN_SECONDS = max(30, _eint("SCAN_SECONDS", "60"))
 HOURLY_BALANCE = os.getenv("HOURLY_BALANCE", "1") == "1"
@@ -1187,16 +1192,55 @@ def _obv_slope(ohlcv, n=10):
     den = sum((xs[i] - mx) ** 2 for i in range(n))
     return num / den if den else 0
 
+def _volume_expansion_ratio(ohlcv, recent=3, baseline=12):
+    """Compare recent completed hourly volume with the preceding baseline window."""
+    bars = ohlcv[:-1] if len(ohlcv) > recent + baseline else ohlcv
+    if len(bars) < recent + baseline: return None
+    recent_vol = [float(x[5] or 0) for x in bars[-recent:]]
+    base_vol = [float(x[5] or 0) for x in bars[-recent-baseline:-recent]]
+    avg_recent = sum(recent_vol) / recent
+    avg_base = sum(base_vol) / baseline
+    return avg_recent / avg_base if avg_base > 0 else None
+
+def _market_regime(ohlcv):
+    """Classify a coin's hourly market regime without assuming a trade signal."""
+    if not ohlcv or len(ohlcv) < 50: return "unknown", {}
+    closes = [float(x[4]) for x in ohlcv]
+    price = closes[-2] if len(closes) > 1 else closes[-1]
+    ema20, ema50 = _ema(closes[:-1], 20), _ema(closes[:-1], 50)
+    adx = _adx(ohlcv[:-1], 14)
+    atr = _atr(ohlcv[:-1], 14)
+    atr_pct = (atr / price * 100) if atr and price > 0 else None
+    vol_ratio = _volume_expansion_ratio(ohlcv)
+    if atr_pct is not None and atr_pct >= MAX_HOURLY_ATR_PCT:
+        regime = "volatile"
+    elif ema20 is not None and ema50 is not None and ema20 > ema50 and adx is not None and adx >= PULLBACK_MIN_ADX:
+        regime = "bullish"
+    elif ema20 is not None and ema50 is not None and ema20 < ema50 and adx is not None and adx >= PULLBACK_MIN_ADX:
+        regime = "bearish"
+    else:
+        regime = "ranging"
+    return regime, {"adx": adx, "atr_pct": atr_pct, "vol_ratio": vol_ratio,
+                    "ema20": ema20, "ema50": ema50}
+
 def check_setup(sym):
     try:
-        closes = [x[4] for x in exchange.fetch_ohlcv(sym, '1h', limit=60)]
-        if len(closes) < 20: return False, None, None
+        ohlcv = exchange.fetch_ohlcv(sym, '1h', limit=60)
+        closes = [x[4] for x in ohlcv]
+        if len(closes) < 50: return False, None, None, {}
         price = closes[-1]; ma5 = sum(closes[-5:]) / 5; ma10 = sum(closes[-10:]) / 10
         rsi = rsi_wilder(closes); ext = (price / ma10 - 1) * 100
-        ok = price > ma5 > ma10 and rsi is not None and RSI_MIN <= rsi <= RSI_MAX and ext <= MAX_EXTENSION_PCT
-        return ok, rsi, ext
+        regime, metrics = _market_regime(ohlcv)
+        ema_ok = bool(metrics.get("ema20") and metrics.get("ema50") and metrics["ema20"] > metrics["ema50"])
+        ok = (price > ma5 > ma10 and ema_ok and rsi is not None
+              and RSI_MIN <= rsi <= RSI_MAX and ext <= MAX_EXTENSION_PCT
+              and regime == "bullish"
+              and metrics.get("adx") is not None and metrics["adx"] >= PULLBACK_MIN_ADX
+              and metrics.get("vol_ratio") is not None and metrics["vol_ratio"] >= PULLBACK_MIN_VOLUME_RATIO
+              and metrics.get("atr_pct") is not None and metrics["atr_pct"] < MAX_HOURLY_ATR_PCT)
+        return ok, rsi, ext, metrics
     except Exception as e:
-        log(f"setup err {sym}: {e}"); return False, None, None
+        log(f"setup err {sym}: {e}"); return False, None, None, {}
 
 def btc_ok():
     try:
@@ -1573,9 +1617,9 @@ def _net_reward_risk(sym, stop_pct, target_pct):
 def position_size(sym=None):
     return _risk_sized_budget(STOP_LOSS_PCT, RISK_PER_TRADE_PCT, sym)
 
-def position_size_momentum(sl_pct, btc_down=False):
+def position_size_momentum(sl_pct, btc_down=False, sym=None):
     risk_pct = MOMENTUM_RISK_PCT_BTC_DOWN if (btc_down and MOMENTUM_BTC_DOWN_SAFETY) else MOMENTUM_RISK_PCT
-    return _risk_sized_budget(sl_pct, risk_pct, None)
+    return _risk_sized_budget(sl_pct, risk_pct, sym)
 
 # ---------------- COINS THE BOT'S API CANNOT BUY ----------------
 UNTRADABLE_DAYS = 7
@@ -1970,12 +2014,21 @@ def gate_check(sym, t):
             if sp > GATE_MAX_SPREAD_PCT: fails.append(f"spread {sp:.2f}% too wide")
         if cooldown_left(sym) > 0: fails.append("cooling down")
         if not fails:
-            ok, rsi, ext = check_setup(sym)
+            ok, rsi, ext, metrics = check_setup(sym)
             if rsi is None: fails.append("no candle data")
-            elif not ok:
+            else:
                 if not (RSI_MIN <= rsi <= RSI_MAX): fails.append(f"RSI {rsi:.0f} outside {RSI_MIN:.0f}-{RSI_MAX:.0f}")
                 if ext is not None and ext > MAX_EXTENSION_PCT: fails.append(f"stretched {ext:.1f}% above MA10")
-                if not any("RSI" in f or "stretched" in f for f in fails): fails.append("trend gate")
+                if metrics.get("ema20") is None or metrics.get("ema50") is None or metrics["ema20"] <= metrics["ema50"]:
+                    fails.append("1h trend not bullish")
+                if metrics.get("adx") is None or metrics["adx"] < PULLBACK_MIN_ADX:
+                    fails.append(f"ADX below {PULLBACK_MIN_ADX:.0f}")
+                if metrics.get("vol_ratio") is None or metrics["vol_ratio"] < PULLBACK_MIN_VOLUME_RATIO:
+                    fails.append(f"volume expansion below {PULLBACK_MIN_VOLUME_RATIO:.2f}x")
+                if metrics.get("atr_pct") is None or metrics["atr_pct"] >= MAX_HOURLY_ATR_PCT:
+                    fails.append(f"hourly volatility too high/unknown")
+                if not ok and not any(("RSI" in f or "stretched" in f or "trend" in f or "ADX" in f or "volume expansion" in f or "volatility" in f) for f in fails):
+                    fails.append("trend gate")
             g = gain_15m(sym)
             if g is None: fails.append("no 15m data")
             elif g > GATE_MAX_15M_PCT: fails.append(f"vertical spike +{g:.1f}% in 15m")
@@ -2057,15 +2110,13 @@ def momentum_score(sym, t, o1h, o4h):
     e20, e50 = _ema(closes, 20), _ema(closes, 50)
     trend_ok = bool(e20 and e50 and e20 > e50)
     trend_4h = False
-    if o4h and len(o4h) >= 20:
-        e4 = _ema([c[4] for c in o4h], 20)
-        trend_4h = bool(e4 and price > e4)
-    vols = [c[5] for c in o1h[-24:]]
-    vol_ratio = 1.0
-    if len(vols) >= 24:
-        a, b = sum(vols[:12]) / 12, sum(vols[12:]) / 12
-        if a > 0: vol_ratio = b / a
-    obv_up = (_obv_slope(o1h, 10) or 0) > 0
+    if o4h and len(o4h) >= 51:
+        c4 = [c[4] for c in o4h[:-1]]
+        e4_20, e4_50 = _ema(c4, 20), _ema(c4, 50)
+        trend_4h = bool(e4_20 and e4_50 and e4_20 > e4_50 and price > e4_20)
+    regime, regime_metrics = _market_regime(o1h)
+    vol_ratio = regime_metrics.get("vol_ratio")
+    obv_up = (_obv_slope(o1h[:-1], 10) or 0) > 0
     s = 0
     if trend_ok: s += 20
     if trend_4h: s += 10
@@ -2080,7 +2131,9 @@ def momentum_score(sym, t, o1h, o4h):
     elif vol_ratio >= 1.3: s += 10
     elif vol_ratio >= 1.0: s += 5
     if obv_up: s += 10
-    return min(100, s), {"rsi": rsi, "adx": adx, "trend": trend_ok, "trend_4h": trend_4h, "vol_ratio": vol_ratio, "obv_up": obv_up}
+    return min(100, s), {"rsi": rsi, "adx": adx, "trend": trend_ok, "trend_4h": trend_4h,
+                         "vol_ratio": vol_ratio, "obv_up": obv_up, "regime": regime,
+                         "atr_pct": regime_metrics.get("atr_pct")}
 
 def fake_risk_score(sym, t, o1h):
     flags, risk, hard = [], 0, False
@@ -2128,15 +2181,24 @@ def momentum_screener():
         sym, t = item
         try:
             o1h = exchange.fetch_ohlcv(sym, '1h', limit=60)
-            o4h = exchange.fetch_ohlcv(sym, '4h', limit=30)
+            o4h = exchange.fetch_ohlcv(sym, '4h', limit=60)
             ms, comp = momentum_score(sym, t, o1h, o4h)
             rsi_1h = comp.get("rsi"); cl = [c[4] for c in o1h] if o1h else []
             m = {"sym": sym, "score": ms, "price": t.get('last') or (cl[-1] if cl else 0), "pct": t.get('percentage') or 0,
                  "rsi": rsi_1h, "rsi_4h": None, "risk": 0, "rs": None, "ai_approved": None, "why": "",
                  "ma5": sum(cl[-5:]) / 5 if len(cl) >= 5 else None, "ma10": sum(cl[-10:]) / 10 if len(cl) >= 10 else None,
                  "ma20": sum(cl[-20:]) / 20 if len(cl) >= 20 else None}
+            m.update({"adx": comp.get("adx"), "vol_ratio": comp.get("vol_ratio"),
+                      "trend_4h": comp.get("trend_4h"), "obv_up": comp.get("obv_up"),
+                      "regime": comp.get("regime"), "atr_pct": comp.get("atr_pct")})
             mon.append(m)
             if ms < 30: m["why"] = f"score {ms}<30"; return
+            if comp.get("regime") != "bullish": m["why"] = f"regime {comp.get('regime')}"; return
+            if comp.get("adx") is None or comp["adx"] < MOMENTUM_MIN_ADX: m["why"] = f"ADX below {MOMENTUM_MIN_ADX:.0f}"; return
+            if comp.get("vol_ratio") is None or comp["vol_ratio"] < MOMENTUM_MIN_VOLUME_RATIO: m["why"] = f"volume below {MOMENTUM_MIN_VOLUME_RATIO:.2f}x"; return
+            if not comp.get("trend_4h"): m["why"] = "4h trend not confirmed"; return
+            if not comp.get("obv_up"): m["why"] = "OBV not rising"; return
+            if comp.get("atr_pct") is None or comp["atr_pct"] >= MAX_HOURLY_ATR_PCT: m["why"] = "hourly volatility too high/unknown"; return
             if rsi_1h is None or rsi_1h > MOMENTUM_MAX_RSI_1H: m["why"] = "no RSI" if rsi_1h is None else f"RSI 1h {rsi_1h:.0f} high"; return
             rsi_4h = rsi_wilder([c[4] for c in o4h]) if o4h and len(o4h) >= 20 else None
             m["rsi_4h"] = rsi_4h
@@ -2159,7 +2221,10 @@ def momentum_screener():
             out.append({"sym": sym, "score": ms, "risk": fr, "pct": t.get('percentage') or 0,
                         "flags": flags, "rsi": rsi_1h, "rsi_4h": rsi_4h,
                         "price": t.get('last') or 0, "vol": t.get('quoteVolume') or 0,
-                        "atr": atr, "rs": rs, "ai_approved": None, "ai_reason": ""})
+                        "atr": atr, "rs": rs, "ai_approved": None, "ai_reason": "",
+                        "adx": comp.get("adx"), "vol_ratio": comp.get("vol_ratio"),
+                        "trend_4h": comp.get("trend_4h"), "obv_up": comp.get("obv_up"),
+                        "regime": comp.get("regime"), "atr_pct": comp.get("atr_pct")})
         except Exception as e: log(f"momentum score {sym}: {e}")
     scan_map(_work, cheap[:MOMENTUM_MAX_CANDIDATES])                       # every candidate scored in parallel
     STATE.setdefault("scanstat", {})["mo"] = {"universe": universe, "n": len(cheap[:MOMENTUM_MAX_CANDIDATES]), "secs": time.time() - t0, "workers": min(SCAN_WORKERS, max(1, len(cheap))), "rps_cap": SCAN_RPS, "candidate_cap": MOMENTUM_MAX_CANDIDATES}
@@ -2204,6 +2269,11 @@ def _is_buy_advice(r):
             and r.get("rsi") is not None and r.get("rsi") <= MOMENTUM_MAX_RSI_1H
             and r.get("rsi_4h") is not None and r.get("rsi_4h") <= MOMENTUM_MAX_RSI_4H
             and r.get("ai_approved") is True
+            and r.get("regime") == "bullish"
+            and (r.get("adx") or 0) >= MOMENTUM_MIN_ADX
+            and (r.get("vol_ratio") or 0) >= MOMENTUM_MIN_VOLUME_RATIO
+            and r.get("trend_4h") is True and r.get("obv_up") is True
+            and r.get("atr_pct") is not None and r.get("atr_pct") < MAX_HOURLY_ATR_PCT
             and (not MOMENTUM_USE_RELATIVE_STRENGTH or (r.get("rs") is not None and r.get("rs") >= MOMENTUM_RS_MIN_PCT)))
 
 def momentum_scan():
@@ -2244,9 +2314,16 @@ def scan_and_buy_momentum():
             current_rsi_1h = rsi_wilder([c[4] for c in o1h])
             if current_rsi_1h is None or current_rsi_1h > MOMENTUM_MAX_RSI_1H: continue
             if abs(current_rsi_1h - r["rsi"]) > MOMENTUM_RSI_DRIFT_MAX: continue
-            o4h = exchange.fetch_ohlcv(sym, '4h', limit=30)
+            o4h = exchange.fetch_ohlcv(sym, '4h', limit=60)
             current_rsi_4h = rsi_wilder([c[4] for c in o4h]) if len(o4h) >= 20 else None
             if current_rsi_4h is None or current_rsi_4h > MOMENTUM_MAX_RSI_4H: continue
+            _, live_comp = momentum_score(sym, t, o1h, o4h)
+            if (live_comp.get("regime") != "bullish"
+                    or (live_comp.get("adx") or 0) < MOMENTUM_MIN_ADX
+                    or (live_comp.get("vol_ratio") or 0) < MOMENTUM_MIN_VOLUME_RATIO
+                    or not live_comp.get("trend_4h") or not live_comp.get("obv_up")
+                    or live_comp.get("atr_pct") is None
+                    or live_comp["atr_pct"] >= MAX_HOURLY_ATR_PCT): continue
             ok, fails, _ = gate_check(sym, t)
             if not ok: continue
             timing = entry_timing(sym, t, force=True)
