@@ -314,7 +314,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "49"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "50"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -979,14 +979,23 @@ def equity():
         totals = (exchange.fetch_balance().get("total") or {})
         eq = float(totals.get("USDT", 0) or 0)
         if not math.isfinite(eq) or eq < 0: raise ValueError("invalid USDT balance")
-        failures = []
+        failures, skipped = [], []
+        try: held_bases = {p["symbol"].split("/")[0].upper() for p in get_positions()}
+        except Exception: held_bases = set()
         for coin, raw in totals.items():
             coin = str(coin).upper()
             try: amount = float(raw or 0)
             except (TypeError, ValueError): failures.append(coin); continue
             if amount <= 0 or coin == "USDT": continue
             try: eq += amount * _asset_usdt_price(coin)
-            except Exception as e: failures.append(f"{coin}: {str(e)[:65]}")
+            except Exception as e:
+                # a leftover coin Bitget cannot price (delisted / no USDT market, e.g. SATS, COQ) is skipped and reported;
+                # only a coin the bot itself holds a position in must be priceable
+                if coin in held_bases: failures.append(f"{coin}: {str(e)[:65]}")
+                else: skipped.append(coin)
+        STATE["unpriced"] = skipped
+        if skipped and time.time() - STATE.get("unpriced_log", 0) > 3600:
+            STATE["unpriced_log"] = time.time(); log(f"equity: {len(skipped)} unpriceable leftover coin(s) not counted: {', '.join(skipped[:10])}")
         if failures: raise ValueError("unpriced wallet assets: " + "; ".join(failures[:8]))
         if not math.isfinite(eq) or eq <= 0: raise ValueError("total equity is zero or invalid")
         STATE.pop("equity_error", None)
