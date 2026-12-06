@@ -753,7 +753,7 @@ def backup_status():
     ago = f"{int((time.time() - _BK['t']) / 60)} min ago" if _BK["t"] else "not yet"
     return f"💾 BACKUP: {'✅ OK' if _BK['ok'] else '⚠️ ' + (_BK['err'] or 'waiting for first run')}\nRepo {GH_REPO} · branch {GH_BRANCH} · every {BACKUP_MIN} min · last {ago}" + (f"\n♻️ Restored at start: {_BK['restored']}" if _BK["restored"] else "")
 
-_SHARED_KV = ("alert_", "disp_", "kb_", "cfg:", "shortcuts", "chat_ids", "lessons", "brief:", "bot_paused", "circuit_breaker", "paper_", "untradable", "newtok")   # same in live and paper mode
+_SHARED_KV = ("alert_", "disp_", "kb_", "cfg:", "shortcuts", "chat_ids", "lessons", "brief:", "bot_paused", "circuit_breaker", "paper_", "untradable", "newtok", "us_tickers", "stock_")   # same in live and paper mode
 def _kvk(k): return k if (not PAPER["on"] or str(k).startswith(_SHARED_KV)) else "paper:" + str(k)   # cooldowns, daily lock, momentum counter... are separate in paper mode
 def kv_get(k, d=None):
     c = conn(True); r = c.execute("SELECT v FROM kv WHERE k=?", (_kvk(k),)).fetchone(); c.close(); return r['v'] if r else d
@@ -1488,7 +1488,7 @@ _TWO_LETTER_OK = {"KO", "GE", "GM", "HD", "PG", "BA", "MA", "MU"}
 # More tickers seen as Bitget stock tokens (Bitget names them "R" + ticker, e.g. RNVDA, RMETA, RLLY, RSOXL).
 _US_TICKERS |= set("ANET ANT AKAM APP ARKB CBRS CELH CHWY CLSK CMG COHR CRDO DELL DHR DUOL ELF ETHA FSLR FTNT GEV GLW HIMS HUBS IONQ IREN JOBY KKR LULU MARA MOD MRVL NBIS NEE NVO OKLO ONON ORCL RDDT RKLB SGOV SNDK SOXS SOXL ULTA VEEV VIST WULF XYZ ABBV ADI AMT BX CCJ CEG DHI GEHC IBKR LEN MPWR NEM NOC PH SHW SYK TT URA VRT WDC STX SLV GLD USO TLT TIP".split())
 _R_SINGLE = {"S", "F", "T", "V", "C", "U"}
-_REAL_R_COINS = set("RAY RUNE RVN RLC RIF RPL RSR REN REQ REEF RARE RAD RDNT RENDER RONIN ROSE RSS3 RBN RACA RATS RAI RARI RNDR RDO RLY RLUSD RWA RAIN RIVER RESOLV RED REZ RFC ROAM ROOT RPK RUNE RYO RLS".split())
+_REAL_R_COINS = set("RAVE ROBO RAIN RARE RENDER RAY RUNE RVN RLC RIF RPL RSR REN REQ REEF RARE RAD RDNT RENDER RONIN ROSE RSS3 RBN RACA RATS RAI RARI RNDR RDO RLY RLUSD RWA RAIN RIVER RESOLV RED REZ RFC ROAM ROOT RPK RUNE RYO RLS".split())
 STOCK_EXTRA = {c.strip().upper() for c in os.getenv("STOCK_TOKENS", "").split(",") if c.strip()}
 TOP_TOKENS = int(os.getenv("TOP_TOKENS", "0"))          # 0 = every Bitget spot USDT token that passes the rules (no top-N cut)
 QUERY_SCAN = int(os.getenv("QUERY_SCAN", "300"))      # typed market queries check candles for at most this many coins (highest volume first)
@@ -1536,25 +1536,54 @@ def refresh_stock_tokens():
     kv_set("stock_tokens", json.dumps({"t": _STOCK_LIVE["t"], "s": sorted(_STOCK_LIVE["s"])}))
     return len(found)
 
+_US_LIVE = {"s": None, "t": 0.0}
+def _us_live():
+    """Every ticker listed on US exchanges (NASDAQ + NYSE/Arca/Cboe: shares AND ETFs), from the official NASDAQ symbol directory. Kept across restarts."""
+    if _US_LIVE["s"] is None:
+        try:
+            j = json.loads(kv_get("us_tickers", "{}") or "{}"); _US_LIVE["s"] = set(j.get("s") or []); _US_LIVE["t"] = float(j.get("t") or 0)
+        except Exception: _US_LIVE["s"] = set()
+    return _US_LIVE["s"]
+
+def refresh_us_tickers():
+    found = set()
+    for url in ("https://www.nasdaqtrader.com/dynamic/symdir/nasdaqlisted.txt", "https://www.nasdaqtrader.com/dynamic/symdir/otherlisted.txt"):
+        r = requests.get(url, timeout=25); r.raise_for_status()
+        for ln in r.text.splitlines()[1:]:
+            sym = ln.split("|")[0].strip().upper()
+            if sym and sym.isalpha() and len(sym) <= 5: found.add(sym)
+    if len(found) < 2000: raise RuntimeError(f"US ticker list too small ({len(found)})")
+    _US_LIVE["s"] = found; _US_LIVE["t"] = time.time()
+    kv_set("us_tickers", json.dumps({"t": _US_LIVE["t"], "s": sorted(found)}))
+    return len(found)
+
+def _kv_set_of(key):
+    try: return set(json.loads(kv_get(key, "[]") or "[]"))
+    except Exception: return set()
+
 def _stock_loop():
-    time.sleep(30)
+    time.sleep(20)
     while True:
+        try:
+            _us_live()
+            if time.time() - _US_LIVE["t"] > 24 * 3600: log(f"US ticker list refreshed: {refresh_us_tickers()} symbols")
+        except Exception as e: log(f"US ticker list postponed: {str(e)[:100]}")
         try:
             _stock_live()
             if time.time() - _STOCK_LIVE["t"] > 12 * 3600: log(f"stock-token list refreshed: {refresh_stock_tokens()} symbols")
-            time.sleep(3600)
-        except Exception as e: log(f"stock-token refresh postponed: {str(e)[:100]}"); time.sleep(3600)
+        except Exception as e: log(f"stock-token refresh postponed: {str(e)[:100]}")
+        time.sleep(3600)
 
 def _stock_tickers():
     """US tickers: the built-in list plus tickers derived from the CoinGecko / built-in stock-token names (NVDAON -> NVDA)."""
     try:
-        live = _stock_live(); key = len(live)
+        live = _stock_live(); us = _us_live(); key = (len(live), len(us))
         if _TICK_CACHE.get("k") != key:
             d = set()
             for n in set(live) | _STOCK_KNOWN:
                 for suf in ("ON", "X"):
                     if n.endswith(suf) and len(n) - len(suf) >= 2: d.add(n[:-len(suf)])
-            _TICK_CACHE.update(k=key, s=_US_TICKERS | d)
+            _TICK_CACHE.update(k=key, s=_US_TICKERS | d | us)
         return _TICK_CACHE["s"]
     except Exception: return _US_TICKERS
 _TICK_CACHE = {}
@@ -1562,8 +1591,8 @@ _TICK_CACHE = {}
 def is_stock_token(base):
     """Tokenized US stocks / ETFs (Ondo '...ON', xStocks '...X'). They are not crypto tokens and are skipped everywhere."""
     b = str(base).upper()
-    if b in STOCK_ALLOW: return False
-    if b in STOCK_EXTRA or b in _STOCK_KNOWN: return True
+    if b in STOCK_ALLOW or b in _kv_set_of("stock_allow"): return False       # /allow COIN frees a real crypto token that was caught by mistake
+    if b in STOCK_EXTRA or b in _STOCK_KNOWN or b in _kv_set_of("stock_block"): return True      # /block COIN marks a stock the bot missed
     try:
         if b in _stock_live(): return True
     except Exception: pass
@@ -3940,6 +3969,8 @@ def _catalog_loop():
         except Exception as e: log(f"coin database refresh failed: {str(e)[:100]}")
         threading.Event().wait(CATALOG_SECONDS)
 
+_WHY_SHORT = {"stablecoin": "stable", "leveraged token": "leveraged", "tokenized stock / ETF": "stock", "Bitget refuses it (Classic account)": "refused", "no price": "no price", "low volume": "low vol"}
+
 def coins_text():
     if not _CAT["stat"]:
         try: token_universe(True)
@@ -3951,10 +3982,13 @@ def coins_text():
     L.append(f"Tracked in database (all time): {st['db']} · delisted: {st['gone']} · new in 24h: {st['new24']}")
     L.append(f"Updated every {CATALOG_SECONDS}s · last {int(time.time() - _CAT['t'])}s ago")
     raw = [r for r in _CAT["raw"] if r[1] is not None and r[2] >= TOKEN_MIN_VOL]
+    in_bot = {r[0] for r in _CAT["rows"]}
     top_b = sorted(raw, key=lambda r: -r[1])[:5]; top_m = sorted([r for r in _CAT["rows"] if r[1] is not None], key=lambda r: -r[1])[:5]
-    L.append("\nBitget top gainers: " + ", ".join(f"{b} {p:+.0f}%" + (" ✗" if w else "") for b, p, v, w in top_b))
+    L.append("\nBitget top gainers: " + ", ".join(f"{b} {p:+.0f}%" + (f" ✗{_WHY_SHORT.get(w, w)}" if w else ("" if b in in_bot else " ⚠missing")) for b, p, v, w in top_b))
     L.append("Bot top gainers:     " + ", ".join(f"{r[0]} {r[1]:+.0f}%" for r in top_m))
-    L.append("✗ = the bot excludes it (stock, stablecoin, leveraged or refused)")
+    L.append("✗ = the bot excludes it, with the reason. ⚠missing = should be in the bot list but is not")
+    stk = sorted(r[0] for r in _CAT["raw"] if r[3] == "tokenized stock / ETF" and r[2] >= TOKEN_MIN_VOL)
+    if stk: L.append(f"\nStock tokens skipped ({len(stk)}): " + ", ".join(stk[:40]) + (" …" if len(stk) > 40 else "") + "\nWrongly skipped a real coin? Send /allow COIN")
     return "\n".join(L)
 
 _MA_LAST = {}
@@ -4178,6 +4212,16 @@ def handle_command(txt):
     elif cmd == "/stats": send_alert(stats_text())
     elif cmd == "/gates": send_alert(gates_text())
     elif cmd == "/coins": show(coins_text(), _BACK("system"), None)
+    elif cmd in ("/allow", "/block"):
+        coin = (arg or "").strip().upper().split("/")[0]
+        if not re.fullmatch(r"[A-Z0-9]{2,15}", coin): show(f"Use: {cmd} COIN   (example: {cmd} RAVE)", _BACK("system"), None)
+        else:
+            add, drop = ("stock_allow", "stock_block") if cmd == "/allow" else ("stock_block", "stock_allow")
+            a_, d_ = _kv_set_of(add) | {coin}, _kv_set_of(drop) - {coin}
+            kv_set(add, json.dumps(sorted(a_))); kv_set(drop, json.dumps(sorted(d_))); STATE["tok"] = None
+            try: token_universe(True)
+            except Exception: pass
+            show(f"✅ {coin} is now treated as " + ("a real crypto token (the bot may trade it)." if cmd == "/allow" else "a tokenized stock (the bot skips it)."), _BACK("system"), None)
     elif cmd == "/backup":
         show(backup_now(True) + "\n" + backup_status(), inline([[("🖥 System", "m:system"), ("💼 Portfolio", "pf:r")]]), None)
     elif cmd == "/audit": run_audit()
