@@ -314,7 +314,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "48"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "49"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -1558,9 +1558,14 @@ def refresh_us_tickers():
     kv_set("us_tickers", json.dumps({"t": _US_LIVE["t"], "s": sorted(found)}))
     return len(found)
 
+_KVS = {}
 def _kv_set_of(key):
-    try: return set(json.loads(kv_get(key, "[]") or "[]"))
-    except Exception: return set()
+    """A saved set (e.g. /allow list), cached 20 s so classifying thousands of coins does not hit the database each time."""
+    c = _KVS.get(key)
+    if c and time.time() - c[0] < 20: return c[1]
+    try: v = set(json.loads(kv_get(key, "[]") or "[]"))
+    except Exception: v = set()
+    _KVS[key] = (time.time(), v); return v
 
 def _stock_loop():
     time.sleep(20)
@@ -4219,7 +4224,7 @@ def handle_command(txt):
         else:
             add, drop = ("stock_allow", "stock_block") if cmd == "/allow" else ("stock_block", "stock_allow")
             a_, d_ = _kv_set_of(add) | {coin}, _kv_set_of(drop) - {coin}
-            kv_set(add, json.dumps(sorted(a_))); kv_set(drop, json.dumps(sorted(d_))); STATE["tok"] = None
+            kv_set(add, json.dumps(sorted(a_))); kv_set(drop, json.dumps(sorted(d_))); STATE["tok"] = None; _KVS.clear()
             try: token_universe(True)
             except Exception: pass
             show(f"✅ {coin} is now treated as " + ("a real crypto token (the bot may trade it)." if cmd == "/allow" else "a tokenized stock (the bot skips it)."), _BACK("system"), None)
