@@ -43,7 +43,6 @@ STEP_USDT = 5.0
 MIN_ORDER_USDT = 1.02
 RISK_PER_TRADE_PCT = 0.5
 MAX_TRADE_PCT_OF_EQUITY = 20.0
-LIVE_SLIPPAGE_BUFFER_PCT = max(0.0, _efloat("LIVE_SLIPPAGE_BUFFER_PCT", "0.10"))  # estimated round-trip execution cost for risk sizing / net-RR checks
 MAX_PORTFOLIO_EXPOSURE_PCT = max(20.0, min(90.0, _efloat("MAX_PORTFOLIO_EXPOSURE_PCT", "50")))
 MAX_OPEN_POSITIONS = _eint("MAX_OPEN_POSITIONS", 20)      # up to 20 coins at once (Setting > Max open positions changes it)
 STOP_LOSS_PCT = 1.5
@@ -51,15 +50,11 @@ TP1_PCT = 2.5
 TP1_SELL_FRACTION = 0.5
 TRAIL_PCT = 1.0
 DAILY_LOSS_LIMIT_PCT = 2.0
+HARD_STOP_ON_DAILY_LOSS = os.getenv("HARD_STOP_ON_DAILY_LOSS", "1").strip().lower() not in ("0", "false", "no", "off")   # daily loss limit hit = sell every open position
 MIN_24H, MAX_24H = 1.25, 25.0
 MIN_VOLUME_USDT = 4_000_000
 RSI_MIN, RSI_MAX = 42.0, 68.0
 MAX_EXTENSION_PCT = 3.5
-PULLBACK_MIN_ADX = max(10.0, _efloat("PULLBACK_MIN_ADX", "18"))
-PULLBACK_MIN_VOLUME_RATIO = max(1.0, _efloat("PULLBACK_MIN_VOLUME_RATIO", "1.10"))
-MOMENTUM_MIN_ADX = max(10.0, _efloat("MOMENTUM_MIN_ADX", "18"))
-MOMENTUM_MIN_VOLUME_RATIO = max(1.0, _efloat("MOMENTUM_MIN_VOLUME_RATIO", "1.15"))
-MAX_HOURLY_ATR_PCT = max(1.0, _efloat("MAX_HOURLY_ATR_PCT", "5.0"))
 LOOP_SECONDS = 20
 SCAN_SECONDS = max(30, _eint("SCAN_SECONDS", "60"))
 HOURLY_BALANCE = os.getenv("HOURLY_BALANCE", "1") == "1"
@@ -94,6 +89,11 @@ MOMENTUM_MAX_RSI_4H     = 65.0
 MOMENTUM_MAX_24H        = 25.0
 MOMENTUM_AI_GATE        = True
 MOMENTUM_AUTO_BUY       = True
+STRATEGY_BREAKOUT       = os.getenv("STRATEGY_BREAKOUT", "1").strip().lower() not in ("0", "false", "no", "off")   # buys a close above the 24h high on strong volume
+STRATEGY_BOUNCE         = os.getenv("STRATEGY_BOUNCE", "1").strip().lower() not in ("0", "false", "no", "off")     # buys an oversold dip inside a daily uptrend
+NEWSTRAT_MAX_PER_DAY    = _eint("NEWSTRAT_MAX_PER_DAY", "2")      # buys per day, for each of the two
+NEWSTRAT_SCAN_SECONDS   = max(60, _eint("NEWSTRAT_SCAN_SECONDS", "120"))
+NEWSTRAT_CANDIDATES     = _eint("NEWSTRAT_CANDIDATES", "80")      # top coins by volume checked each round
 MOMENTUM_RISK_PCT       = 0.4
 MOMENTUM_ATR_STOP_MULT  = 2.0
 MOMENTUM_ATR_TP1_MULT   = 3.0
@@ -328,7 +328,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "55"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "59"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -383,8 +383,12 @@ def note_error(kind, e=None):
     now = time.time(); msg = str(e or "")
     if "429" in msg or "rate limit" in msg.lower() or "too many" in msg.lower():
         STATE["rl"] = [x for x in STATE["rl"] if now - x < 3600] + [now]; return
-    STATE["errors"] = [x for x in STATE["errors"] if now - x < BREAKER_WINDOW] + [now]
-    if len(STATE["errors"]) >= BREAKER_ERRORS and not STATE["breaker"]:
+    low = msg.lower()
+    fatal = any(k in low for k in ("invalid api", "apikey", "api key", "signature", "passphrase", "40006", "40009", "40012", "40014", "40018", "40037", "permission denied", "ip not", "authenticat", "unauthorized"))
+    transient = any(k in low for k in ("timed out", "timeout", "connection", "502", "503", "504", "network", "temporarily", "reset by peer", "max retries"))
+    STATE["errors"] = [x for x in STATE["errors"] if now - x < BREAKER_WINDOW] + [now] * (BREAKER_ERRORS if fatal else 1)   # a fatal (login/key) error trips at once
+    limit_n = BREAKER_ERRORS * 2 if (transient and not fatal) else BREAKER_ERRORS                                           # network hiccups need twice as many
+    if len(STATE["errors"]) >= limit_n and not STATE["breaker"]:
         STATE["breaker"] = True; global BOT_PAUSED; BOT_PAUSED = True
         try: kv_set("circuit_breaker", "1"); kv_set("bot_paused", "1")
         except Exception as e: log(f"could not persist circuit breaker: {e}")
@@ -1070,7 +1074,12 @@ def _tick5(sym):
     """Ticker cached 5 s, so the daily-loss check (run before every buy) does not call the exchange for every open position each time."""
     c = _TK5.get(sym)
     if c and time.time() - c[0] < 5: return c[1]
-    t = exchange.fetch_ticker(sym); _TK5[sym] = (time.time(), t); return t
+    try: t = exchange.fetch_ticker(sym)
+    except Exception as e:
+        if c and time.time() - c[0] < 120:                      # one failed call: use the last price we saw (at most 2 minutes old) instead of failing the whole valuation
+            log(f"ticker {sym} failed, using last price ({int(time.time() - c[0])}s old): {str(e)[:60]}"); return c[1]
+        raise
+    _TK5[sym] = (time.time(), t); return t
 
 def unrealised_net_pnl():
     """Today's mark-to-market change, with entry fees only for positions opened today."""
@@ -1124,13 +1133,30 @@ def daily_loss_allowed():
             send_alert("⚠️ Daily loss protection cannot value open positions; new buys are blocked until valuation recovers.", layer="alert")
         return False
     limit = start * DAILY_LOSS_LIMIT_PCT / 100
+    if combined > -limit: STATE.pop("dll_first", None)
+    elif HARD_STOP_ON_DAILY_LOSS and time.time() - STATE.setdefault("dll_first", time.time()) < 20:
+        return False                       # first sight of the breach: buys are blocked now, but selling everything waits for a second reading 20 s later, so one bad price cannot trigger it
     if combined <= -limit:
         kv_set(lock_key, "1")
         if STATE.get('daily_loss_alert_day') != today():
             STATE['daily_loss_alert_day'] = today()
-            send_alert(f"🛑 DAILY LOSS LIMIT reached: realised + unrealised net PnL ${combined:+.2f} (limit −${limit:.2f}). New buys locked until tomorrow; open positions remain managed.", layer="alert")
+            send_alert(f"🛑 DAILY LOSS LIMIT reached: realised + unrealised net PnL ${combined:+.2f} (limit −${limit:.2f}). New buys locked until tomorrow." + (" HARD STOP: selling all open positions now." if HARD_STOP_ON_DAILY_LOSS else " Open positions remain managed."), layer="alert")
+        if HARD_STOP_ON_DAILY_LOSS:
+            threading.Thread(target=hard_stop_all, daemon=True).start()
         return False
     return True
+
+def hard_stop_all():
+    """Daily loss limit reached: market-sell every tracked position (stop orders are cancelled by market_sell)."""
+    try:
+        for p in get_positions():
+            try: exit_position(p, 0, "HARD STOP (daily loss limit)")
+            except Exception as e:
+                log(f"hard stop {p.get('symbol')}: {e}")
+                send_alert(f"⚠️ HARD STOP could not sell {p.get('symbol')}: {str(e)[:120]}. Position stays tracked with its stop.", layer="alert")
+        left = len(get_positions())
+        send_alert("🛑 HARD STOP finished." + (f" {left} position(s) could not be sold." if left else " All positions closed."), layer="alert")
+    except Exception as e: log(f"hard_stop_all: {e}")
 
 def trading_allowed():
     return False if (BOT_PAUSED or STATE.get("breaker")) else daily_loss_allowed()
@@ -1192,55 +1218,16 @@ def _obv_slope(ohlcv, n=10):
     den = sum((xs[i] - mx) ** 2 for i in range(n))
     return num / den if den else 0
 
-def _volume_expansion_ratio(ohlcv, recent=3, baseline=12):
-    """Compare recent completed hourly volume with the preceding baseline window."""
-    bars = ohlcv[:-1] if len(ohlcv) > recent + baseline else ohlcv
-    if len(bars) < recent + baseline: return None
-    recent_vol = [float(x[5] or 0) for x in bars[-recent:]]
-    base_vol = [float(x[5] or 0) for x in bars[-recent-baseline:-recent]]
-    avg_recent = sum(recent_vol) / recent
-    avg_base = sum(base_vol) / baseline
-    return avg_recent / avg_base if avg_base > 0 else None
-
-def _market_regime(ohlcv):
-    """Classify a coin's hourly market regime without assuming a trade signal."""
-    if not ohlcv or len(ohlcv) < 50: return "unknown", {}
-    closes = [float(x[4]) for x in ohlcv]
-    price = closes[-2] if len(closes) > 1 else closes[-1]
-    ema20, ema50 = _ema(closes[:-1], 20), _ema(closes[:-1], 50)
-    adx = _adx(ohlcv[:-1], 14)
-    atr = _atr(ohlcv[:-1], 14)
-    atr_pct = (atr / price * 100) if atr and price > 0 else None
-    vol_ratio = _volume_expansion_ratio(ohlcv)
-    if atr_pct is not None and atr_pct >= MAX_HOURLY_ATR_PCT:
-        regime = "volatile"
-    elif ema20 is not None and ema50 is not None and ema20 > ema50 and adx is not None and adx >= PULLBACK_MIN_ADX:
-        regime = "bullish"
-    elif ema20 is not None and ema50 is not None and ema20 < ema50 and adx is not None and adx >= PULLBACK_MIN_ADX:
-        regime = "bearish"
-    else:
-        regime = "ranging"
-    return regime, {"adx": adx, "atr_pct": atr_pct, "vol_ratio": vol_ratio,
-                    "ema20": ema20, "ema50": ema50}
-
 def check_setup(sym):
     try:
-        ohlcv = exchange.fetch_ohlcv(sym, '1h', limit=60)
-        closes = [x[4] for x in ohlcv]
-        if len(closes) < 50: return False, None, None, {}
+        closes = [x[4] for x in exchange.fetch_ohlcv(sym, '1h', limit=60)]
+        if len(closes) < 20: return False, None, None
         price = closes[-1]; ma5 = sum(closes[-5:]) / 5; ma10 = sum(closes[-10:]) / 10
         rsi = rsi_wilder(closes); ext = (price / ma10 - 1) * 100
-        regime, metrics = _market_regime(ohlcv)
-        ema_ok = bool(metrics.get("ema20") and metrics.get("ema50") and metrics["ema20"] > metrics["ema50"])
-        ok = (price > ma5 > ma10 and ema_ok and rsi is not None
-              and RSI_MIN <= rsi <= RSI_MAX and ext <= MAX_EXTENSION_PCT
-              and regime == "bullish"
-              and metrics.get("adx") is not None and metrics["adx"] >= PULLBACK_MIN_ADX
-              and metrics.get("vol_ratio") is not None and metrics["vol_ratio"] >= PULLBACK_MIN_VOLUME_RATIO
-              and metrics.get("atr_pct") is not None and metrics["atr_pct"] < MAX_HOURLY_ATR_PCT)
-        return ok, rsi, ext, metrics
+        ok = price > ma5 > ma10 and rsi is not None and RSI_MIN <= rsi <= RSI_MAX and ext <= MAX_EXTENSION_PCT
+        return ok, rsi, ext
     except Exception as e:
-        log(f"setup err {sym}: {e}"); return False, None, None, {}
+        log(f"setup err {sym}: {e}"); return False, None, None
 
 def btc_ok():
     try:
@@ -1581,45 +1568,29 @@ def _day_loop():
         except Exception as e: log(f"day reset failed: {str(e)[:100]}")
         threading.Event().wait(60)
 
-def _risk_sized_budget(sl_pct, risk_pct, sym=None):
-    """Size from stop-distance risk, then cap by configured allocation, free cash and portfolio exposure.
-    Fees are charged on both sides; LIVE_SLIPPAGE_BUFFER_PCT is a round-trip allowance."""
+def position_size():
     eq = equity()
-    if eq <= 0 or sl_pct is None or float(sl_pct) <= 0: return 0.0
-    try:
-        free = math.floor(float(exchange.fetch_balance()['free'].get('USDT', 0) or 0) * 100) / 100
-    except Exception as e:
-        log(f"position sizing balance error: {str(e)[:100]}"); return 0.0
+    if eq <= 0: return 0.0
+    free = math.floor(float(exchange.fetch_balance()['free'].get('USDT', 0) or 0) * 100) / 100
     if free < MIN_ORDER_USDT: return 0.0
-    # Use the market's actual configured taker fee; fall back conservatively to 0.1% per side.
-    try: fee_pct = 2.0 * _fee_rate(sym) * 100.0 if sym else 0.2
-    except Exception: fee_pct = 0.2
-    costs_pct = fee_pct + LIVE_SLIPPAGE_BUFFER_PCT
-    risk_amount = eq * max(0.0, float(risk_pct)) / 100
-    effective_stop_pct = float(sl_pct) + costs_pct
-    target = risk_amount / (effective_stop_pct / 100) if effective_stop_pct > 0 else 0.0
-    allocation_cap = eq * MAX_TRADE_PCT_OF_EQUITY / 100
-    daily_cap = day_amount()
-    if daily_cap is not None and daily_cap > 0: allocation_cap = min(allocation_cap, daily_cap)
-    budget = min(target, allocation_cap, free, _available_new_exposure(eq))
+    target = day_amount() or min((eq * RISK_PER_TRADE_PCT / 100) / (STOP_LOSS_PCT / 100), eq * MAX_TRADE_PCT_OF_EQUITY / 100)
+    budget = min(target, free, _available_new_exposure(eq))
     if budget < MIN_ORDER_USDT: return 0.0
     spend = math.floor(budget / STEP_USDT) * STEP_USDT if budget >= STEP_USDT else budget
     return round(spend, 2) if spend >= MIN_ORDER_USDT else 0.0
 
-def _net_reward_risk(sym, stop_pct, target_pct):
-    """Estimated reward/risk after round-trip taker fees and slippage allowance."""
-    try: round_trip_cost = 2.0 * _fee_rate(sym) * 100.0 + LIVE_SLIPPAGE_BUFFER_PCT
-    except Exception: round_trip_cost = 0.2 + LIVE_SLIPPAGE_BUFFER_PCT
-    net_reward = float(target_pct) - round_trip_cost
-    net_risk = float(stop_pct) + round_trip_cost
-    return net_reward / net_risk if net_reward > 0 and net_risk > 0 else 0.0
-
-def position_size(sym=None):
-    return _risk_sized_budget(STOP_LOSS_PCT, RISK_PER_TRADE_PCT, sym)
-
-def position_size_momentum(sl_pct, btc_down=False, sym=None):
+def position_size_momentum(sl_pct, btc_down=False):
+    eq = equity()
+    if eq <= 0: return 0.0
+    free = math.floor(float(exchange.fetch_balance()['free'].get('USDT', 0) or 0) * 100) / 100
+    if free < MIN_ORDER_USDT: return 0.0
     risk_pct = MOMENTUM_RISK_PCT_BTC_DOWN if (btc_down and MOMENTUM_BTC_DOWN_SAFETY) else MOMENTUM_RISK_PCT
-    return _risk_sized_budget(sl_pct, risk_pct, sym)
+    risk_amt = eq * risk_pct / 100
+    target = day_amount() or ((risk_amt / (sl_pct / 100) if sl_pct > 0 else 0))
+    cap = eq * MAX_TRADE_PCT_OF_EQUITY / 100
+    budget = min(target, free, _available_new_exposure(eq)) if day_amount() else min(target, cap, free, _available_new_exposure(eq))
+    if budget < MIN_ORDER_USDT: return 0.0
+    return round(budget, 2)
 
 # ---------------- COINS THE BOT'S API CANNOT BUY ----------------
 UNTRADABLE_DAYS = 7
@@ -1801,11 +1772,7 @@ def open_trade(sym, chg, rsi, reason):
         if timing.get("label") == "LATE":
             _scan_note("pb_entry", f"blocked {sym}: late entry ({timing.get('reason', 'overextended')})")
             return False
-        net_rr = _net_reward_risk(sym, STOP_LOSS_PCT, TP1_PCT)
-        if net_rr < 1.2:
-            _scan_note("pb_entry", f"blocked {sym}: net reward/risk {net_rr:.2f} below 1.20 after fees/slippage")
-            return False
-        spend = position_size(sym)
+        spend = position_size()
         if spend < MIN_ORDER_USDT: log("Not enough USDT"); return False
         try: o = place_market_buy(sym, spend)
         except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
@@ -2014,21 +1981,12 @@ def gate_check(sym, t):
             if sp > GATE_MAX_SPREAD_PCT: fails.append(f"spread {sp:.2f}% too wide")
         if cooldown_left(sym) > 0: fails.append("cooling down")
         if not fails:
-            ok, rsi, ext, metrics = check_setup(sym)
+            ok, rsi, ext = check_setup(sym)
             if rsi is None: fails.append("no candle data")
-            else:
+            elif not ok:
                 if not (RSI_MIN <= rsi <= RSI_MAX): fails.append(f"RSI {rsi:.0f} outside {RSI_MIN:.0f}-{RSI_MAX:.0f}")
                 if ext is not None and ext > MAX_EXTENSION_PCT: fails.append(f"stretched {ext:.1f}% above MA10")
-                if metrics.get("ema20") is None or metrics.get("ema50") is None or metrics["ema20"] <= metrics["ema50"]:
-                    fails.append("1h trend not bullish")
-                if metrics.get("adx") is None or metrics["adx"] < PULLBACK_MIN_ADX:
-                    fails.append(f"ADX below {PULLBACK_MIN_ADX:.0f}")
-                if metrics.get("vol_ratio") is None or metrics["vol_ratio"] < PULLBACK_MIN_VOLUME_RATIO:
-                    fails.append(f"volume expansion below {PULLBACK_MIN_VOLUME_RATIO:.2f}x")
-                if metrics.get("atr_pct") is None or metrics["atr_pct"] >= MAX_HOURLY_ATR_PCT:
-                    fails.append(f"hourly volatility too high/unknown")
-                if not ok and not any(("RSI" in f or "stretched" in f or "trend" in f or "ADX" in f or "volume expansion" in f or "volatility" in f) for f in fails):
-                    fails.append("trend gate")
+                if not any("RSI" in f or "stretched" in f for f in fails): fails.append("trend gate")
             g = gain_15m(sym)
             if g is None: fails.append("no 15m data")
             elif g > GATE_MAX_15M_PCT: fails.append(f"vertical spike +{g:.1f}% in 15m")
@@ -2070,7 +2028,7 @@ def scan_and_buy():
     npos = len(get_positions())
     auto_allowed = trading_allowed() and npos < MAX_OPEN_POSITIONS
     btc_clear = btc_ok()   # BTC down only blocks BUYING: the scan below keeps running so Gates and the scanner monitor stay fresh
-    tickers = tickers_cached(ttl=10); cands = []
+    tickers = exchange.fetch_tickers(); cands = []
     held = {p['symbol'] for p in get_positions()}; top15 = top15_marketcap_symbols(); topset = top_token_set()
     for sym, t in tickers.items():
         base = sym.split('/')[0]
@@ -2110,13 +2068,15 @@ def momentum_score(sym, t, o1h, o4h):
     e20, e50 = _ema(closes, 20), _ema(closes, 50)
     trend_ok = bool(e20 and e50 and e20 > e50)
     trend_4h = False
-    if o4h and len(o4h) >= 51:
-        c4 = [c[4] for c in o4h[:-1]]
-        e4_20, e4_50 = _ema(c4, 20), _ema(c4, 50)
-        trend_4h = bool(e4_20 and e4_50 and e4_20 > e4_50 and price > e4_20)
-    regime, regime_metrics = _market_regime(o1h)
-    vol_ratio = regime_metrics.get("vol_ratio")
-    obv_up = (_obv_slope(o1h[:-1], 10) or 0) > 0
+    if o4h and len(o4h) >= 20:
+        e4 = _ema([c[4] for c in o4h], 20)
+        trend_4h = bool(e4 and price > e4)
+    vols = [c[5] for c in o1h[-24:]]
+    vol_ratio = 1.0
+    if len(vols) >= 24:
+        a, b = sum(vols[:12]) / 12, sum(vols[12:]) / 12
+        if a > 0: vol_ratio = b / a
+    obv_up = (_obv_slope(o1h, 10) or 0) > 0
     s = 0
     if trend_ok: s += 20
     if trend_4h: s += 10
@@ -2131,9 +2091,7 @@ def momentum_score(sym, t, o1h, o4h):
     elif vol_ratio >= 1.3: s += 10
     elif vol_ratio >= 1.0: s += 5
     if obv_up: s += 10
-    return min(100, s), {"rsi": rsi, "adx": adx, "trend": trend_ok, "trend_4h": trend_4h,
-                         "vol_ratio": vol_ratio, "obv_up": obv_up, "regime": regime,
-                         "atr_pct": regime_metrics.get("atr_pct")}
+    return min(100, s), {"rsi": rsi, "adx": adx, "trend": trend_ok, "trend_4h": trend_4h, "vol_ratio": vol_ratio, "obv_up": obv_up}
 
 def fake_risk_score(sym, t, o1h):
     flags, risk, hard = [], 0, False
@@ -2158,7 +2116,7 @@ def fake_risk_score(sym, t, o1h):
 
 def momentum_screener():
     # scanning never stops when BTC is down; only buying is gated (see scan_and_buy_momentum)
-    try: tickers = tickers_cached(ttl=10)
+    try: tickers = exchange.fetch_tickers()
     except Exception as e: log(f"momentum tickers err: {e}"); return []
     # Pre-fetch BTC 1h once for relative strength comparison
     btc_1h = None
@@ -2181,24 +2139,15 @@ def momentum_screener():
         sym, t = item
         try:
             o1h = exchange.fetch_ohlcv(sym, '1h', limit=60)
-            o4h = exchange.fetch_ohlcv(sym, '4h', limit=60)
+            o4h = exchange.fetch_ohlcv(sym, '4h', limit=30)
             ms, comp = momentum_score(sym, t, o1h, o4h)
             rsi_1h = comp.get("rsi"); cl = [c[4] for c in o1h] if o1h else []
             m = {"sym": sym, "score": ms, "price": t.get('last') or (cl[-1] if cl else 0), "pct": t.get('percentage') or 0,
                  "rsi": rsi_1h, "rsi_4h": None, "risk": 0, "rs": None, "ai_approved": None, "why": "",
                  "ma5": sum(cl[-5:]) / 5 if len(cl) >= 5 else None, "ma10": sum(cl[-10:]) / 10 if len(cl) >= 10 else None,
                  "ma20": sum(cl[-20:]) / 20 if len(cl) >= 20 else None}
-            m.update({"adx": comp.get("adx"), "vol_ratio": comp.get("vol_ratio"),
-                      "trend_4h": comp.get("trend_4h"), "obv_up": comp.get("obv_up"),
-                      "regime": comp.get("regime"), "atr_pct": comp.get("atr_pct")})
             mon.append(m)
             if ms < 30: m["why"] = f"score {ms}<30"; return
-            if comp.get("regime") != "bullish": m["why"] = f"regime {comp.get('regime')}"; return
-            if comp.get("adx") is None or comp["adx"] < MOMENTUM_MIN_ADX: m["why"] = f"ADX below {MOMENTUM_MIN_ADX:.0f}"; return
-            if comp.get("vol_ratio") is None or comp["vol_ratio"] < MOMENTUM_MIN_VOLUME_RATIO: m["why"] = f"volume below {MOMENTUM_MIN_VOLUME_RATIO:.2f}x"; return
-            if not comp.get("trend_4h"): m["why"] = "4h trend not confirmed"; return
-            if not comp.get("obv_up"): m["why"] = "OBV not rising"; return
-            if comp.get("atr_pct") is None or comp["atr_pct"] >= MAX_HOURLY_ATR_PCT: m["why"] = "hourly volatility too high/unknown"; return
             if rsi_1h is None or rsi_1h > MOMENTUM_MAX_RSI_1H: m["why"] = "no RSI" if rsi_1h is None else f"RSI 1h {rsi_1h:.0f} high"; return
             rsi_4h = rsi_wilder([c[4] for c in o4h]) if o4h and len(o4h) >= 20 else None
             m["rsi_4h"] = rsi_4h
@@ -2221,10 +2170,7 @@ def momentum_screener():
             out.append({"sym": sym, "score": ms, "risk": fr, "pct": t.get('percentage') or 0,
                         "flags": flags, "rsi": rsi_1h, "rsi_4h": rsi_4h,
                         "price": t.get('last') or 0, "vol": t.get('quoteVolume') or 0,
-                        "atr": atr, "rs": rs, "ai_approved": None, "ai_reason": "",
-                        "adx": comp.get("adx"), "vol_ratio": comp.get("vol_ratio"),
-                        "trend_4h": comp.get("trend_4h"), "obv_up": comp.get("obv_up"),
-                        "regime": comp.get("regime"), "atr_pct": comp.get("atr_pct")})
+                        "atr": atr, "rs": rs, "ai_approved": None, "ai_reason": ""})
         except Exception as e: log(f"momentum score {sym}: {e}")
     scan_map(_work, cheap[:MOMENTUM_MAX_CANDIDATES])                       # every candidate scored in parallel
     STATE.setdefault("scanstat", {})["mo"] = {"universe": universe, "n": len(cheap[:MOMENTUM_MAX_CANDIDATES]), "secs": time.time() - t0, "workers": min(SCAN_WORKERS, max(1, len(cheap))), "rps_cap": SCAN_RPS, "candidate_cap": MOMENTUM_MAX_CANDIDATES}
@@ -2269,11 +2215,6 @@ def _is_buy_advice(r):
             and r.get("rsi") is not None and r.get("rsi") <= MOMENTUM_MAX_RSI_1H
             and r.get("rsi_4h") is not None and r.get("rsi_4h") <= MOMENTUM_MAX_RSI_4H
             and r.get("ai_approved") is True
-            and r.get("regime") == "bullish"
-            and (r.get("adx") or 0) >= MOMENTUM_MIN_ADX
-            and (r.get("vol_ratio") or 0) >= MOMENTUM_MIN_VOLUME_RATIO
-            and r.get("trend_4h") is True and r.get("obv_up") is True
-            and r.get("atr_pct") is not None and r.get("atr_pct") < MAX_HOURLY_ATR_PCT
             and (not MOMENTUM_USE_RELATIVE_STRENGTH or (r.get("rs") is not None and r.get("rs") >= MOMENTUM_RS_MIN_PCT)))
 
 def momentum_scan():
@@ -2314,16 +2255,9 @@ def scan_and_buy_momentum():
             current_rsi_1h = rsi_wilder([c[4] for c in o1h])
             if current_rsi_1h is None or current_rsi_1h > MOMENTUM_MAX_RSI_1H: continue
             if abs(current_rsi_1h - r["rsi"]) > MOMENTUM_RSI_DRIFT_MAX: continue
-            o4h = exchange.fetch_ohlcv(sym, '4h', limit=60)
+            o4h = exchange.fetch_ohlcv(sym, '4h', limit=30)
             current_rsi_4h = rsi_wilder([c[4] for c in o4h]) if len(o4h) >= 20 else None
             if current_rsi_4h is None or current_rsi_4h > MOMENTUM_MAX_RSI_4H: continue
-            _, live_comp = momentum_score(sym, t, o1h, o4h)
-            if (live_comp.get("regime") != "bullish"
-                    or (live_comp.get("adx") or 0) < MOMENTUM_MIN_ADX
-                    or (live_comp.get("vol_ratio") or 0) < MOMENTUM_MIN_VOLUME_RATIO
-                    or not live_comp.get("trend_4h") or not live_comp.get("obv_up")
-                    or live_comp.get("atr_pct") is None
-                    or live_comp["atr_pct"] >= MAX_HOURLY_ATR_PCT): continue
             ok, fails, _ = gate_check(sym, t)
             if not ok: continue
             timing = entry_timing(sym, t, force=True)
@@ -2336,10 +2270,10 @@ def scan_and_buy_momentum():
             sl_pct = (price - sl) / price * 100
             tp_pct = (tp1 - price) / price * 100
             if sl_pct <= 0 or sl_pct > MOMENTUM_MAX_STOP_PCT: continue
-            if _net_reward_risk(sym, sl_pct, tp_pct) < MOMENTUM_MIN_RR: continue
+            if tp_pct / sl_pct < MOMENTUM_MIN_RR: continue
             with EXEC_LOCK:
                 if not trading_allowed() or any(p["symbol"] == sym for p in get_positions()) or len(get_positions()) >= MAX_OPEN_POSITIONS: continue
-                spend = position_size_momentum(sl_pct, btc_down=btc_down, sym=sym)
+                spend = position_size_momentum(sl_pct, btc_down=btc_down)
                 if spend < MIN_ORDER_USDT: return False
                 try: o = place_market_buy(sym, spend)
                 except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
@@ -2369,17 +2303,120 @@ def scan_and_buy_momentum():
     _scan_note("mo_buy", f"{len(candidates)} advice coin(s) rejected by live re-check")
     return False
 
+# ---------------- BREAKOUT and OVERSOLD-BOUNCE STRATEGIES ----------------
+def _new_gate(sym, t):
+    """Light safety checks for the two newer strategies (the pullback RSI/trend gates do not fit them)."""
+    base = sym.split('/')[0]
+    if is_untradable(sym): return False
+    _ts = top_token_set()
+    if _ts is not None and base not in _ts: return False
+    vol = t.get('quoteVolume'); bid, ask = t.get('bid'), t.get('ask')
+    if not vol or vol < MIN_VOLUME_USDT: return False
+    if not bid or not ask or float(ask) < float(bid) or (float(ask) - float(bid)) / float(ask) * 100 > GATE_MAX_SPREAD_PCT: return False
+    return cooldown_left(sym) <= 0
+
+def _breakout_signal(o1h):
+    """Last CLOSED 1h candle closed above the highest high of the 24 candles before it, on at least 2x the average volume, RSI 55-72."""
+    if len(o1h) < 40: return None
+    c = o1h[-2]; prev = o1h[-26:-2]; hist = o1h[-46:-2]
+    level = max(float(x[2]) for x in prev); close = float(c[4])
+    avg_v = sum(float(x[5]) for x in hist) / max(1, len(hist))
+    rsi = rsi_wilder([float(x[4]) for x in o1h[:-1]])
+    if close <= level or avg_v <= 0 or float(c[5]) < 2.0 * avg_v or rsi is None or not (55 <= rsi <= 72): return None
+    return {"level": level, "vol_x": float(c[5]) / avg_v, "rsi": rsi}
+
+def _bounce_signal(o1h, sym):
+    """1h RSI at 30 or lower, last closed candle green (the bounce has started), and the DAILY chart still above its MA50."""
+    if len(o1h) < 30: return None
+    closes = [float(x[4]) for x in o1h[:-1]]; rsi = rsi_wilder(closes)
+    if rsi is None: return None
+    recent = [rsi_wilder(closes[:len(closes) - k]) for k in (1, 2, 3)]
+    if not (min([rsi] + [x for x in recent if x is not None]) <= 30 and rsi < 45): return None
+    last = o1h[-2]
+    if float(last[4]) <= float(last[1]): return None
+    d = [float(c[4]) for c in exchange.fetch_ohlcv(sym, '1d', limit=60) if c and c[4] is not None]
+    if len(d) < 50 or d[-1] <= sum(d[-50:]) / 50: return None
+    return {"rsi": rsi, "low": min(float(x[3]) for x in o1h[-7:-1]), "ma10": sum(closes[-10:]) / 10}
+
+def _open_new_kind(sym, price, sl, tp1, trail, kind, count_key, count, head, detail):
+    sl_pct = (price - sl) / price * 100; tp_pct = (tp1 - price) / price * 100
+    btc_down = bool(STATE.get("btc_blocked"))
+    with EXEC_LOCK:
+        if not trading_allowed() or any(p["symbol"] == sym for p in get_positions()) or len(get_positions()) >= MAX_OPEN_POSITIONS: return False
+        spend = position_size_momentum(sl_pct, btc_down=btc_down)
+        if spend < MIN_ORDER_USDT: return False
+        try: o = place_market_buy(sym, spend)
+        except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
+        px, filled, fee = fill_info(o, sym, spend / price)
+        qty = max(0.0, filled - fee)
+        if qty <= 0: return False
+        entry_fee_usdt, fee_estimated = order_fee_usdt(o, sym, px, filled, with_meta=True)
+        add_position(sym, px, qty, sl, tp1_price=tp1, trail_pct=trail, kind=kind, entry_fee_usdt=entry_fee_usdt, entry_fee_estimated=fee_estimated)
+        sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym, qty, sl)
+        kv_set(count_key, count + 1)
+    kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
+    send_alert(f"{head}: {sym}\nSpent ${_spent(o, spend):.2f} (fee included) @ {px:.6g}\n{detail}\n"
+               f"Stop {sl:.6g} (−{sl_pct:.2f}%) | TP1 {tp1:.6g} (+{tp_pct:.2f}%) | Trail {trail}% after TP1 | {'✅ verified' if sid else '⚠️ pending'}", layer="alert")
+    return True
+
+def scan_new_strategies():
+    """One round for Breakout and Oversold-bounce. Runs every NEWSTRAT_SCAN_SECONDS inside the scan cycle."""
+    if not (STRATEGY_BREAKOUT or STRATEGY_BOUNCE): return
+    if time.time() - STATE.get("newstrat_last", 0) < NEWSTRAT_SCAN_SECONDS: return
+    STATE["newstrat_last"] = time.time()
+    if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: _scan_note("ns", "skipped - paused / limit / max positions"); return
+    if not btc_ok(): _scan_note("ns", "skipped - BTC filter blocking"); return
+    kb, kn = f"brk_count:{today()}", f"bnc_count:{today()}"
+    try: cb = int(kv_get(kb, 0) or 0); cn = int(kv_get(kn, 0) or 0)
+    except Exception: cb = cn = 0
+    do_b = STRATEGY_BREAKOUT and cb < NEWSTRAT_MAX_PER_DAY; do_n = STRATEGY_BOUNCE and cn < NEWSTRAT_MAX_PER_DAY
+    if not (do_b or do_n): _scan_note("ns", "daily limit used"); return
+    held = {p["symbol"] for p in get_positions()}
+    uni = sorted([r for r in token_universe() if r[2] >= MIN_VOLUME_USDT and f"{r[0]}/USDT" not in held], key=lambda r: -r[2])[:NEWSTRAT_CANDIDATES]
+    def look(r):
+        sym = f"{r[0]}/USDT"
+        try:
+            o1h = exchange.fetch_ohlcv(sym, '1h', limit=60)
+            b = _breakout_signal(o1h) if do_b else None
+            n = None if b else (_bounce_signal(o1h, sym) if do_n else None)
+            return (sym, o1h, b, n) if (b or n) else None
+        except Exception: return None
+    hits = [x for x in scan_map(look, uni) if x]
+    _scan_note("ns", f"checked {len(uni)} coins · {len(hits)} signal(s)")
+    for sym, o1h, b, n in hits:
+        if (b and cb >= NEWSTRAT_MAX_PER_DAY) or (n and cn >= NEWSTRAT_MAX_PER_DAY): continue
+        try:
+            t = exchange.fetch_ticker(sym); price = float(t.get('last') or 0)
+            if price <= 0 or not _new_gate(sym, t): continue
+            atr = _atr(o1h, 14)
+            if not atr or atr <= 0: continue
+            if b:
+                if price > b["level"] * 1.02 or not (1.0 <= float(t.get('percentage') or 0) <= 18.0): continue       # not chasing a move that already ran
+                sl = min(b["level"] - 0.5 * atr, price - 1.2 * atr); tp1 = price + 2.0 * (price - sl); trail = 2.0
+                kind, ck, cnt, head = "breakout", kb, cb, "💥 BREAKOUT BUY"
+                detail = f"Closed above the 24h high {b['level']:.6g} on {b['vol_x']:.1f}x volume | RSI {b['rsi']:.0f} (1h)"
+            else:
+                if float(t.get('percentage') or 0) < -12.0: continue                                              # a crash, not a dip
+                sl = min(n["low"] - 0.3 * atr, price - 1.0 * atr); tp1 = max(n["ma10"], price + 1.5 * (price - sl)); trail = 1.5
+                kind, ck, cnt, head = "bounce", kn, cn, "↩️ BOUNCE BUY"
+                detail = f"Oversold dip (1h RSI {n['rsi']:.0f}) inside a daily uptrend, first green candle"
+            sl_pct = (price - sl) / price * 100
+            if sl_pct < 0.6 or sl_pct > MOMENTUM_MAX_STOP_PCT: continue
+            if (tp1 - price) / price * 100 / sl_pct < 1.2: continue
+            if _open_new_kind(sym, price, sl, tp1, trail, kind, ck, cnt, head, detail):
+                _scan_note("ns", f"bought {sym} ({kind})")
+                if b: cb += 1
+                else: cn += 1
+                if len(get_positions()) >= MAX_OPEN_POSITIONS: return
+        except Exception as e: log(f"new strategy buy err {sym}: {e}"); note_error("newstrat", e)
+
 # ---------------- EXISTING COINS ----------------
 _TICKS = {"t": 0, "d": {}}
-_TICKS_LOCK = threading.RLock()
 def _is_ui(): return getattr(_L, "ctx", None) in ("out", "chat")
 def tickers_cached(ttl=15, force=False):
-    with _TICKS_LOCK:
-        if force or time.time() - _TICKS["t"] > ttl:
-            fresh = exchange.fetch_tickers()
-            if fresh:
-                _TICKS["d"] = fresh; _TICKS["t"] = time.time()
-        return _TICKS["d"]
+    if force or time.time() - _TICKS["t"] > ttl:
+        _TICKS["d"] = exchange.fetch_tickers(); _TICKS["t"] = time.time()
+    return _TICKS["d"]
 
 def held_coins(bal=None):
     out = []
@@ -3255,7 +3292,7 @@ def system_snapshot():
     bt = STATE.get("btc")
     L.append("BTC FILTER " + (f"RSI {bt[0]:.0f}, 1h {bt[1]:+.1f}%, {'BLOCKING buys' if STATE['btc_blocked'] else 'ok'}" if bt else "no data yet"))
     sc = STATE.get("scan") or {}
-    for k, nm in (("pb", "PULLBACK SCAN"), ("mo", "MOMENTUM SCAN"), ("mo_buy", "MOMENTUM BUY")):
+    for k, nm in (("pb", "PULLBACK SCAN"), ("mo", "MOMENTUM SCAN"), ("mo_buy", "MOMENTUM BUY"), ("ns", "BREAKOUT / BOUNCE")):
         x = sc.get(k); L.append(f"{nm} {_ago(x['t'])}: {x['status']}" if x else f"{nm} none yet")
     g = STATE.get("gates") or []
     if g:
@@ -3659,6 +3696,7 @@ CFG = {   # key: (label, global name, step, min, max, type)
     "conf": ("Min AI confidence", "BUY_MIN_CONF", 5, 50, 90, int), "mdef": ("Manual buy default $", "MANUAL_DEFAULT_USDT", 5.0, 5.0, 100.0, float),
     "mrsi": ("Manual overbought RSI", "MANUAL_OVERBOUGHT_RSI", 1.0, 60.0, 85.0, float),
     "pb": ("Pullback strategy", "STRATEGY_PULLBACK", 0, 0, 1, bool), "mo": ("Momentum strategy", "STRATEGY_MOMENTUM", 0, 0, 1, bool),
+    "bo": ("Breakout strategy", "STRATEGY_BREAKOUT", 0, 0, 1, bool), "bn": ("Oversold-bounce strategy", "STRATEGY_BOUNCE", 0, 0, 1, bool),
     "moauto": ("Momentum auto-buy", "MOMENTUM_AUTO_BUY", 0, 0, 1, bool), "learn": ("AI learns from losses", "LEARN", 0, 0, 1, bool),
     "hourly": ("Hourly balance notice", "HOURLY_BALANCE", 0, 0, 1, bool),
     "mpd": ("Momentum buys per day", "MOMENTUM_MAX_PER_DAY", 1, 1, 6, int), "rs": ("Beat BTC by % (4h)", "MOMENTUM_RS_MIN_PCT", 0.5, 0.0, 5.0, float),
@@ -3688,7 +3726,7 @@ def set_profile(name):
         typ = CFG[k][5]; val = typ(v); globals()[CFG[k][1]] = val; kv_set("cfg:" + k, val)
     log(f"profile -> {name}")
 CFG_GROUPS = {   # menu item: (title, keys, note)
-    "auto": ("🤖 AUTO-TRADING", ["pb", "mo", "moauto"], "Turn each automatic strategy on or off."),
+    "auto": ("🤖 AUTO-TRADING", ["pb", "mo", "moauto", "bo", "bn"], "Turn each automatic strategy on or off."),
     "manual": ("🖐 MANUAL TRADING", ["mdef", "mrsi"], "Default size for /buy and the RSI above which a manual buy is blocked."),
     "risk": ("🛡 RISK MANAGEMENT", ["risk", "maxtrade", "maxpos", "dll"], "How much the bot may risk."),
     "sl": ("🛑 STOP-LOSS", ["sl", "trail"], "Applies to NEW positions; open ones keep their stops."),
@@ -4032,7 +4070,7 @@ def strategy_stats_text():
     c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM trades")]; c.close()
     if not rows: return ""
     L = ["", "BY STRATEGY (net of fees)"]; warn = []
-    for kind in ("pullback", "momentum", "manual"):
+    for kind in ("pullback", "momentum", "breakout", "bounce", "manual"):
         rs = [r for r in rows if (r.get("kind") or "pullback") == kind]
         if not rs: continue
         w = sum(1 for r in rs if r["pnl"] > 0); tot = sum(r["pnl"] for r in rs); exp = tot / len(rs)
@@ -4066,9 +4104,10 @@ QUERY_HELP = ("🧭 ASK THE MARKET (type in the message box)\n"
               "• rsi 40 1,000,000  → coins with RSI under 40 and 24H volume over 1,000,000 USDT\n"
               "• safe rsi 45 2m  (k = thousand, m = million) · add 'above' for RSI over\n"
               "• price > ma5 > ma10  (trend filter; combine: price > ma5 > ma10 rsi 50 1m)\n"
+              "• buy · sell · hold · watch  (or 'verdict' for all four) → coins with that verdict, with price, RSI, MA5, MA10, 24H, volume and short/long term\n"
               "• or a coin name: SOL, PEPE…\nAdd a number for more rows, e.g. gainers 12.")
 _Q_LABEL = {"gainers": "Gainers", "losers": "Losers", "good": "Tokens looking good", "early": "Early entries", "late": "Late entries", "neutral": "Neutral tokens",
-            "overbought": "Overbought tokens", "oversold": "Oversold tokens", "volume": "Most traded", "help": "Market help", "filter": "RSI and volume filter"}
+            "overbought": "Overbought tokens", "oversold": "Oversold tokens", "volume": "Most traded", "help": "Market help", "filter": "RSI and volume filter", "verdict": "Verdict list"}
 
 def parse_filter(text):
     """'rsi 40 + 1,000,000 cap' / 'safe rsi 45 2m' / 'price > ma5 > ma10 rsi 50 1m' -> {'rsi', 'up', 'vol', 'chain'}; None if it is not such a filter."""
@@ -4105,6 +4144,9 @@ def market_intent(text):
     if len(w) == 1 and (is_stock_token(w[0]) or f"{w[0].upper()}/USDT" in exchange.markets): return None
     ws = set(w); nums = [int(x) for x in w if x.isdigit()]; n = max(3, min(15, nums[0])) if nums else 8
     if ws & {"help", "queries", "commands"} and len(w) <= 3: return "help", n
+    vs = [v.upper() for v in ("buy", "sell", "hold", "watch") if v in ws]
+    if ws & {"verdict", "verdicts"} and not vs: vs = ["BUY", "SELL", "HOLD", "WATCH"]
+    if vs and ws <= {"buy", "sell", "hold", "watch", "verdict", "verdicts", "list", "all", "coins", "coin", "tokens", "token", "and"} | {x for x in w if x.isdigit()}: return "verdict", {"v": vs, "n": nums[0] if nums else None}
     if "overbought" in ws or "overheated" in ws or "stretched" in ws: return "overbought", n
     if "oversold" in ws: return "oversold", n
     if "early" in ws: return "early", n
@@ -4254,10 +4296,62 @@ def market_filter(f, mid=None):
         show(f"🧭 <b>FILTER</b> · {len(out)} found\n{cond}\n<pre>{html.escape(head + chr(10) + body)}</pre>\n🟢 early  🟡 neutral  🔴 late  ★ you hold it\nChecked {len(tm)} of the top {len(uni)} Bitget tokens (stocks/ETFs excluded). Type a coin for its full check.", back, "HTML", mid)
     except Exception as e: show(f"🧭 filter: ❌ {str(e)[:120]}", back, None, mid)
 
+def coin_verdict(x, change24):
+    """Rule verdict from the 1h data: (BUY|SELL|HOLD|WATCH, short reason). No AI call, so hundreds of coins can be checked."""
+    rsi, p, m5, m10 = x.get("rsi"), x.get("price"), x.get("ma5"), x.get("ma10")
+    if rsi is None or p is None or m5 is None or m10 is None: return None, "not enough data"
+    if p < m5 < m10 and rsi < 45: return "SELL", "falling: price under MA5 under MA10, weak RSI"
+    if rsi >= 75: return "SELL", "overheated, RSI 75 or more: take profit"
+    if x.get("label") == "EARLY": return "BUY", "uptrend building, not stretched"
+    if x.get("label") == "LATE": return "WATCH", "already stretched: wait for a pullback"
+    if rsi <= 35: return "WATCH", "oversold: wait for a bounce to show"
+    if p > m5 > m10: return "WATCH", "trend up but not confirmed yet"
+    return "HOLD", "no clear signal: keep what you have, do not add"
+
+def coin_term(base):
+    """('LONG'|'SHORT', reason) from the daily chart: LONG only when price > daily MA20 > daily MA50 and daily RSI is not overheated."""
+    try:
+        cl = [float(c[4]) for c in exchange.fetch_ohlcv(f"{base}/USDT", '1d', limit=60) if c and c[4] is not None]
+        if len(cl) < 50: return "SHORT", f"only {len(cl)} days of history"
+        m20 = sum(cl[-20:]) / 20; m50 = sum(cl[-50:]) / 50; r = rsi_wilder(cl)
+        if cl[-1] > m20 > m50 and (r is None or r < 72): return "LONG", "daily uptrend (price > MA20 > MA50)"
+        if cl[-1] > m20 > m50: return "SHORT", "daily uptrend but overheated"
+        return "SHORT", "no daily uptrend"
+    except Exception: return "SHORT", "daily chart unavailable"
+
+def verdict_query(f, mid=None):
+    back = inline([[("🧭 Help", "a:qhelp"), ("🌐 Market", "m:market"), ("💼 Portfolio", "pf:r")]])
+    try:
+        want = f["v"]; n = max(3, min(15, f["n"])) if f.get("n") else (8 if len(want) == 1 else 4)
+        uni = token_universe(True)
+        tm = _timed(sorted(uni, key=lambda r: r[2], reverse=True), QUERY_SCAN)
+        held = {p["symbol"].split("/")[0] for p in get_positions()}
+        groups = {v: [] for v in want}; counts = {"BUY": 0, "SELL": 0, "HOLD": 0, "WATCH": 0}
+        for b, p, c, r, e, lab, v in tm:
+            x = (_MA_LAST.get(b) or (0, {}))[1]
+            d, why = coin_verdict(x, c)
+            if d: counts[d] += 1
+            if d in groups: groups[d].append((b, p, c, r, x, v, why))
+        icon = {"BUY": "🟢", "SELL": "🔴", "HOLD": "🟡", "WATCH": "👀"}
+        out = [f"🧭 VERDICT LIST", f"Checked {len(tm)} of {len(uni)} tokens · BUY {counts['BUY']} · SELL {counts['SELL']} · HOLD {counts['HOLD']} · WATCH {counts['WATCH']}"]
+        for v in want:
+            rows = groups[v][:n]
+            out.append(f"\n{icon[v]} {v} · {len(groups[v])} found" + (f" (top {len(rows)} by volume)" if len(groups[v]) > len(rows) else ""))
+            if not rows: out.append("Nothing right now."); continue
+            for b, p, c, r, x, vol, why in rows:
+                term, tw = coin_term(b)
+                out += ["", f"{'★ ' if b in held else ''}{b} — {v} · {term} TERM", f"Price ${_px(p)}", f"RSI {r:.0f}" + f" · MA5 {_px(x['ma5'])} · MA10 {_px(x['ma10'])}", f"24H {c:+.1f}% · Vol {vol / 1e6:.1f}M", f"Why: {why}", f"Term: {tw}"]
+        out.append("\nVerdict is a rule on the 1h chart (no AI). Term is from the daily chart. ★ you hold it. Advisory only.")
+        txt = "\n".join(out)
+        if len(txt) > 3900: txt = txt[:3850].rsplit("\n", 1)[0] + "\n… (shortened: add a smaller number, e.g. buy 5)"
+        show(txt, back, None, mid)
+    except Exception as e: show(f"🧭 verdict: ❌ {str(e)[:120]}", back, None, mid)
+
 def market_query(kind, n=8, mid=None):
     back = inline([[("🧭 Help", "a:qhelp"), ("🌐 Market", "m:market"), ("💼 Portfolio", "pf:r")]])
     if kind == "help": show(QUERY_HELP, back, None, mid); return
     if kind == "filter": market_filter(n, mid); return
+    if kind == "verdict": verdict_query(n, mid); return
     try:
         base_rows = token_universe(True)
         held = {p["symbol"].split("/")[0] for p in get_positions()}
@@ -4667,6 +4761,7 @@ def _scan_cycle_bg():
         scan_and_buy()
         momentum_scan()
         scan_and_buy_momentum()
+        scan_new_strategies()
     except Exception as e:
         log(f"scan cycle error: {e}"); note_error("scan_cycle", e)
     finally:
