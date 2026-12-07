@@ -362,6 +362,16 @@ def alert_layer(msg, kb=None):
   with _LAYER_LOCK:
     ring = (_ring_get() + [f"{time.strftime('%H:%M', time.gmtime(time.time() + 3600))} {str(msg).strip()[:450]}"])[-ALERT_KEEP:]
     kv_set("alert_ring", json.dumps(ring, ensure_ascii=False))
+    if STATE.get("chat_mode"):                                   # Ask AI is active: alerts wait in the inbox (no sound, no new message) until you open them
+        STATE["unread"] = int(STATE.get("unread", 0) or 0) + 1; lab = alert_label(msg); STATE["last_label"] = lab
+        if not voice_enqueue(msg):                                 # a sound always comes: the spoken alert, or (voice off) a short message that is removed again
+            def _beep():
+                mid_ = raw_send(lab)
+                if mid_: time.sleep(5); tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid_)}, quiet=True)
+            threading.Thread(target=_beep, daemon=True).start()
+        try: chat_layer()
+        except Exception as e: log(f"inbox update: {e}")
+        return
     text, page, n = _alert_text(ring, 0)
     kbd = kb if kb and "keyboard" in kb else alert_kb(page, n)
     old = kv_get("alert_mid")
@@ -398,7 +408,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "74"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "76"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -4024,14 +4034,35 @@ def chat_pages():
         return [("", "", "Ask anything about the bot, the market or a coin (type SOL).\nOr give a command:\n  buy SOL 5 · sell SOL 5 · DCA SOL 5\n  positions · trades · plan · pnl\nOne short answer per AI; ◀ ▶ to read them.")]
     return log_
 
+def alert_label(msg):
+    m = str(msg).lstrip()
+    if m.startswith("🔔 TRADE PROPOSAL"): return "🔔 TRADE ALERT — YES or NO waiting"
+    if m.startswith(("🟢", "🔴", "💸", "✂️", "🧭", "🎯", "✅")): return "💹 Trade update"
+    if m.startswith(("⛔", "🛑", "🩺", "❌", "⚠️", "♻️")): return "⚠️ Warning"
+    return "🔔 Alert"
+
+def chat_notice():
+    try: chat_layer(text="🔒 ASK AI IS ACTIVE\nEvery other command and button is off. Type to the AIs, or press 🚪 Exit (or 💬 Ask AI) to leave.\n" + (f"📥 {STATE.get('unread', 0)} unread alert(s) are waiting in the inbox." if STATE.get("unread") else ""))
+    except Exception as e: log(f"chat notice: {e}")
+
 def chat_view():
+    un = int(STATE.get("unread", 0) or 0)
+    if STATE.get("chat_view") == "inbox":
+        text, page, n = _alert_text(_ring_get(), STATE.get("inbox_page", 0)); STATE["inbox_page"] = page
+        row = []
+        if n > 1: row += [{"text": "◀" if page < n - 1 else "·", "callback_data": f"ip:{min(page + 1, n - 1)}"}, {"text": f"{page + 1}/{n}", "callback_data": f"ip:{page}"}, {"text": "▶" if page > 0 else "·", "callback_data": f"ip:{max(page - 1, 0)}"}]
+        pr = prop_row()
+        return text.replace("🔔 ALERTS", "📥 INBOX", 1), {"inline_keyboard": ([pr] if pr else []) + ([row] if row else []) + [[{"text": "↩ Back to AI", "callback_data": "ci:back"}, {"text": "🚪 Exit", "callback_data": "chat:exit"}]]}
     pg = chat_pages(); n = len(pg); i = min(max(int(STATE.get("chat_page", 0) or 0), 0), n - 1); STATE["chat_page"] = i
     q, name, text = pg[i]
     body = (f"You: {q[:90]}\n\n" if q else "") + (f"{name}\n" if name else "") + text[:900]
     row = []
     if n > 1: row += [{"text": "◀" if i > 0 else "·", "callback_data": f"cp:{max(i - 1, 0)}"}, {"text": f"{i + 1}/{n}", "callback_data": f"cp:{i}"}, {"text": "▶" if i < n - 1 else "·", "callback_data": f"cp:{min(i + 1, n - 1)}"}]
-    kb = {"inline_keyboard": ([row] if row else []) + [[{"text": "🧹 Clear", "callback_data": "chat:new"}, {"text": "🚪 Exit", "callback_data": "chat:exit"}]]}
-    return f"💬 AI ROOM" + (f" · {i + 1}/{n}" if n > 1 else "") + "\n" + body, kb
+    ibtn = {"text": f"📥 Inbox ({un})" if un else "📥 Inbox", "callback_data": "ci:open"}
+    pr = prop_row()
+    kb = {"inline_keyboard": ([pr] if pr else []) + ([row] if row else []) + [[ibtn, {"text": "🧹 Clear", "callback_data": "chat:new"}, {"text": "🚪 Exit", "callback_data": "chat:exit"}]]}
+    pend = " · ⚠️ trade proposal waiting" if prop_pending() else ""
+    return f"💬 AI ROOM" + (f" · {i + 1}/{n}" if n > 1 else "") + (f"\n📥 {un} new · latest: {STATE.get('last_label', '🔔 Alert')}{pend}" if un else "") + "\n" + body, kb
 
 def chat_layer(repost=False, text=None):
     """The third layer: one message at the very bottom, edited in place (or re-sent below the others when they moved)."""
@@ -4053,14 +4084,15 @@ def _repost_chat():
         except Exception as e: log(f"chat repost: {e}")
 
 def chat_enter():
-    STATE["chat_mode"] = True; STATE["chat_page"] = 0
+    STATE["chat_mode"] = True; STATE["chat_page"] = 0; STATE["chat_view"] = "chat"; STATE["unread"] = 0
     chat_layer(repost=True)
 
 def chat_exit():
-    STATE["chat_mode"] = False
+    STATE["chat_mode"] = False; had = int(STATE.get("unread", 0) or 0); STATE["unread"] = 0
     with _LAYER_LOCK:
         old = kv_get("chat_mid"); kv_set("chat_mid", "")
         if str(old or "").isdigit(): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
+        if had: _resend_alerts(); _repost_display()          # the held alerts are on the Alerts layer again, in order
 
 def db_view():
     """What the AIs can see of the bot's database: positions, recent trades, results per strategy, today's plan."""
@@ -5303,6 +5335,16 @@ def handle_callback(data, mid=None):
         try: STATE["chat_page"] = int(data[3:]); chat_layer()
         except Exception as e: log(f"chat page: {e}")
         return
+    if data.startswith("ci:") or data.startswith("ip:"):     # inbox inside the AI room: open / back / page
+        try:
+            if data == "ci:open": STATE["chat_view"] = "inbox"; STATE["inbox_page"] = 0; STATE["unread"] = 0
+            elif data == "ci:back": STATE["chat_view"] = "chat"
+            else: STATE["inbox_page"] = int(data[3:])
+            chat_layer()
+        except Exception as e: log(f"inbox: {e}")
+        return
+    if STATE.get("chat_mode") and not data.startswith("chat:"):     # Ask AI is active: nothing else works
+        chat_notice(); return
     if data.startswith("ap:") and mid:                       # browse the Alerts layer (older / newer)
         try: alert_page(int(data[3:]), mid)
         except Exception as e: log(f"alert page: {e}")
@@ -5372,6 +5414,7 @@ def _run_cmd_bg(text, mid=None):
         if mid:
             _bg(tg_api, "deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, True)   # the typed command vanishes at once (in parallel)
         full = BUTTONS.get(low, low); cmd = full.partition(" ")[0]
+        if STATE.get("chat_mode") and is_cmd and cmd not in ("/chat", "/newchat", "/clearchat"): chat_notice(); return      # Ask AI is active: other commands are off
         bare_coin = (not is_cmd) and (not STATE.get("chat_mode")) and 2 <= len(low) <= 10 and low.isalnum()
         qi = None if (is_cmd or STATE.get("chat_mode")) else market_intent(low)
         if qi and qi[0] != "help": w = work_begin("Scanning Bitget: " + _Q_LABEL[qi[0]].lower())
