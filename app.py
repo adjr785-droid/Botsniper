@@ -1,4 +1,4 @@
-import os, re, json, math, html, time, sqlite3, requests, ccxt, threading, base64
+import os, re, json, math, html, time, sqlite3, requests, ccxt, threading, base64, queue
 
 def _eint(name, default):
     """Number settings from Render: a blank or wrong value falls back to the default instead of crashing the bot at start."""
@@ -91,7 +91,13 @@ MOMENTUM_AI_GATE        = True
 MOMENTUM_AUTO_BUY       = True
 STRATEGY_BREAKOUT       = os.getenv("STRATEGY_BREAKOUT", "1").strip().lower() not in ("0", "false", "no", "off")   # buys a close above the 24h high on strong volume
 STRATEGY_BOUNCE         = os.getenv("STRATEGY_BOUNCE", "1").strip().lower() not in ("0", "false", "no", "off")     # buys an oversold dip inside a daily uptrend
-NEWSTRAT_MAX_PER_DAY    = _eint("NEWSTRAT_MAX_PER_DAY", "2")      # buys per day, for each of the two
+STRATEGY_VERDICT        = os.getenv("STRATEGY_VERDICT", "1").strip().lower() not in ("0", "false", "no", "off")     # auto-buys coins whose verdict is BUY
+VERDICT_BLOCK           = os.getenv("VERDICT_BLOCK", "1").strip().lower() not in ("0", "false", "no", "off")        # no automatic buy of SELL / falling-knife / overbought coins
+VERDICT_EXIT            = os.getenv("VERDICT_EXIT", "1").strip().lower() not in ("0", "false", "no", "off")         # automatic positions with those verdicts are sold
+STRATEGY_COUNCIL        = os.getenv("STRATEGY_COUNCIL", "1").strip().lower() not in ("0", "false", "no", "off")    # each day 3 AIs vote which strategies may auto-buy
+VERDICT_EXIT_MIN_MIN    = _eint("VERDICT_EXIT_MIN_MIN", "20")      # a new position is never verdict-sold in its first minutes
+NEWSTRAT_MAX_PER_DAY    = _eint("NEWSTRAT_MAX_PER_DAY", "0")      # buys per day for each new strategy; 0 = no daily cap (max positions, cash, exposure cap and the daily loss limit still apply)
+def _daycap(n): return NEWSTRAT_MAX_PER_DAY > 0 and n >= NEWSTRAT_MAX_PER_DAY
 NEWSTRAT_SCAN_SECONDS   = max(60, _eint("NEWSTRAT_SCAN_SECONDS", "120"))
 NEWSTRAT_CANDIDATES     = _eint("NEWSTRAT_CANDIDATES", "80")      # top coins by volume checked each round
 MOMENTUM_RISK_PCT       = 0.4
@@ -193,6 +199,10 @@ ALERT_KEEP = 24                                          # alerts remembered (br
 PAGE_CHARS = _eint("PAGE_CHARS", "600")          # one output screen: at most this many characters ...
 PAGE_LINES = _eint("PAGE_LINES", "10")           # ... and this many lines; longer text is paged with ◀ ▶ buttons
 ALERT_PAGE_CHARS = _eint("ALERT_PAGE_CHARS", "260")
+VOICE_ALERTS = os.getenv("VOICE_ALERTS", "1").strip().lower() not in ("0", "false", "no", "off")     # every alert is also spoken as a Telegram voice note
+TEXT_ALERTS = os.getenv("TEXT_ALERTS", "1").strip().lower() not in ("0", "false", "no", "off")     # written alerts; with voice ON and text OFF the alert layer updates silently, in place
+VOICE_LANG = (os.getenv("VOICE_LANG", "en") or "en").strip()
+VOICE_MAX_CHARS = _eint("VOICE_MAX_CHARS", "420")
 SILENT_PREFIXES = ("🛡", "🔁", "✅", "🔧", "🧹", "ℹ️")      # routine alerts update the Alerts layer in place (no buzz, nothing moves)
 STARTUP_CLEAN = os.getenv("STARTUP_CLEAN", "1") == "1"
 SWEEP_SPAN = 400
@@ -227,9 +237,63 @@ def _safe_int(x):
     try: return int(x)
     except (ValueError, TypeError): return None
 
-def raw_send(msg, kb=None, mode=None):
+# ---------------- VOICE ALERTS ----------------
+_VQ = queue.Queue()
+def spoken(msg):
+    """Alert text -> what is read aloud: no emojis, symbols or markup, money and percent as words, first VOICE_MAX_CHARS characters."""
+    t = str(msg)
+    t = re.sub(r"https?://\S+", " ", t)
+    t = re.sub(r"\$\s?(\d[\d,]*(?:\.\d+)?)", r"\1 dollars", t); t = re.sub(r"₦\s?(\d[\d,]*(?:\.\d+)?)", r"\1 naira", t)
+    t = t.replace("−", "-"); t = re.sub(r"(?<![\w.])-\s?(?=\d)", " minus ", t)
+    t = t.replace("%", " percent").replace("&", " and ").replace("@", " at ").replace("→", " to ").replace("≥", " at least ").replace("≤", " at most ")
+    t = re.sub(r"([A-Z0-9]{2,10})/USDT", r"\1", t)
+    t = re.sub(r"[^\w\s\.,:;!?'\-\+]", " ", t, flags=re.A)          # emojis, bars, bullets, markup
+    t = re.sub(r"\s*\n\s*", ". ", t); t = re.sub(r"[ \t]+", " ", t); t = re.sub(r"(\.\s*){2,}", ". ", t).strip(" .")
+    return t[:VOICE_MAX_CHARS].rsplit(" ", 1)[0] if len(t) > VOICE_MAX_CHARS else t
+
+def tts_mp3(text):
+    """Spoken audio (MP3) from Google's text-to-speech web endpoint, in pieces of at most 180 characters. Raises if it cannot be fetched."""
+    parts, cur = [], ""
+    for w in text.split():
+        if len(cur) + len(w) + 1 > 180: parts.append(cur); cur = w
+        else: cur = (cur + " " + w).strip()
+    if cur: parts.append(cur)
+    out = b""
+    for p in parts[:6]:
+        r = requests.get("https://translate.google.com/translate_tts", params={"ie": "UTF-8", "q": p, "tl": VOICE_LANG, "client": "tw-ob"}, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
+        if not r.ok or len(r.content) < 200: raise RuntimeError(f"tts HTTP {r.status_code}")
+        out += r.content
+    return out
+
+def send_voice_note(text):
+    mp3 = tts_mp3(text)
+    r = _tg_http().post(f"https://api.telegram.org/bot{TG_TOKEN}/sendVoice", data={"chat_id": TG_CHAT_ID}, files={"voice": ("alert.mp3", mp3, "audio/mpeg")}, timeout=30)
+    ok = False
+    try: ok = r.json().get("ok")
+    except Exception: pass
+    if not ok: raise RuntimeError(f"sendVoice HTTP {r.status_code}: {r.text[:120]}")
+
+def _voice_worker():
+    while True:
+        txt = _VQ.get()
+        try: send_voice_note(txt)
+        except Exception as e:
+            log(f"voice alert failed, sending a short sound: {str(e)[:100]}")
+            tg_api("sendMessage", {"chat_id": TG_CHAT_ID, "text": "🔔 " + txt[:120]}, quiet=True)          # never silent: a short text with sound instead
+
+def voice_enqueue(msg):
+    if not (VOICE_ALERTS and TG_TOKEN and TG_CHAT_ID): return False
+    t = spoken(msg)
+    if not t: return False
+    if not (STATE.get("voice_thread") and STATE["voice_thread"].is_alive()):
+        STATE["voice_thread"] = threading.Thread(target=_voice_worker, daemon=True); STATE["voice_thread"].start()
+    if _VQ.qsize() > 8: return False                  # a storm of alerts: keep the newest sound only
+    _VQ.put(t); return True
+
+def raw_send(msg, kb=None, mode=None, silent=False):
     if not TG_TOKEN or not TG_CHAT_ID: return None
     body = {"chat_id": TG_CHAT_ID, "text": str(msg)[:4000]}
+    if silent: body["disable_notification"] = True
     if kb: body["reply_markup"] = kb
     if mode: body["parse_mode"] = mode
     r = tg_api("sendMessage", body)
@@ -302,7 +366,11 @@ def alert_layer(msg, kb=None):
     if str(msg).lstrip().startswith(SILENT_PREFIXES) and str(old or "").isdigit():
         r = tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(old), "text": text, "reply_markup": kbd}, quiet=True)
         if r.get("ok") or "not modified" in str(r.get("description", "")): return      # layer stayed exactly where it was
-    mid = raw_send(text, kbd)
+    spoke = voice_enqueue(msg)                                   # the alert is read aloud; the written layer then updates without a second sound
+    if spoke and not TEXT_ALERTS and str(old or "").isdigit():       # voice only: the written layer is refreshed in place, no new message, no sound
+        r = tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(old), "text": text, "reply_markup": kbd}, quiet=True)
+        if r.get("ok") or "not modified" in str(r.get("description", "")): return
+    mid = raw_send(text, kbd, silent=bool(spoke))
     if mid:
         kv_set("alert_mid", mid)
         if old:
@@ -328,7 +396,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "64"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "71"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -1566,6 +1634,9 @@ def _day_loop():
     while True:
         try: ensure_day_reset()
         except Exception as e: log(f"day reset failed: {str(e)[:100]}")
+        try:
+            if STRATEGY_COUNCIL and kv_get("day_reset") == today() and not plan_today() and time.time() - STATE.get("plan_try", 0) > 900: build_plan()
+        except Exception as e: log(f"strategy vote failed: {str(e)[:100]}")
         threading.Event().wait(60)
 
 def position_size():
@@ -1815,7 +1886,7 @@ def is_stock_token(base):
     """Tokenized US stocks / ETFs (Ondo '...ON', xStocks '...X'). They are not crypto tokens and are skipped everywhere."""
     b = str(base).upper()
     if b in STOCK_ALLOW or b in _kv_set_of("stock_allow"): return False       # /allow COIN frees a real crypto token that was caught by mistake
-    if b in _rlower() and b not in _REAL_R_COINS: return True                   # raw name 'rXXXX' = Bitget stock token
+    if b in _rlower(): return True                   # raw name 'rXXXX' = Bitget stock token
     if b in STOCK_EXTRA or b in _STOCK_KNOWN or b in _kv_set_of("stock_block") or b in _kv_set_of("stock_auto"): return True      # /block COIN marks a stock the bot missed
     try:
         if b in _stock_live(): return True
@@ -2087,6 +2158,9 @@ def gate_check(sym, t):
             g = gain_15m(sym)
             if g is None: fails.append("no 15m data")
             elif g > GATE_MAX_15M_PCT: fails.append(f"vertical spike +{g:.1f}% in 15m")
+            if not fails:
+                vf = verdict_block(sym, t)
+                if vf: fails.append(f"verdict {vf}")
     except Exception as e:
         fails.append(f"gate error: {str(e)[:60]}"); note_error("gate", e)
     return (not fails), fails, rsi
@@ -2122,6 +2196,7 @@ def _scan_note(kind, status):
 
 def scan_and_buy():
     if not STRATEGY_PULLBACK: _scan_note("pb", "OFF"); return False
+    if not plan_allows("pullback"): _scan_note("pb", "OFF today - AI vote"); return False
     npos = len(get_positions())
     auto_allowed = trading_allowed() and npos < MAX_OPEN_POSITIONS
     btc_clear = btc_ok()   # BTC down only blocks BUYING: the scan below keeps running so Gates and the scanner monitor stay fresh
@@ -2326,6 +2401,7 @@ def momentum_scan():
 
 def scan_and_buy_momentum():
     if not STRATEGY_MOMENTUM or not MOMENTUM_AUTO_BUY: return False
+    if not plan_allows("momentum"): _scan_note("mo_buy", "OFF today - AI vote"); return False
     if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: _scan_note("mo_buy", "no buy - paused / max positions"); return False
     if MOMENTUM_USE_BTC_FILTER and not btc_ok(): _scan_note("mo_buy", "no buy - BTC filter blocking"); return False
     # ensure BTC state known (for reduced size logic) even if pullback is off
@@ -2401,6 +2477,35 @@ def scan_and_buy_momentum():
     return False
 
 # ---------------- BREAKOUT and OVERSOLD-BOUNCE STRATEGIES ----------------
+def verdict_flag(x, c24):
+    """Why a coin must not be bought / held by the bot: 'OVERBOUGHT', 'FALLING KNIFE' or 'SELL'. None = fine (or not enough data)."""
+    rsi, p, m5, m10 = x.get("rsi"), x.get("price"), x.get("ma5"), x.get("ma10")
+    if rsi is None or p is None or m5 is None or m10 is None: return None
+    if rsi >= 75: return "OVERBOUGHT"
+    if c24 is not None and c24 <= -8.0 and p < m5: return "FALLING KNIFE"
+    d, _ = coin_verdict(x, c24)
+    return "SELL" if d == "SELL" else None
+
+def verdict_block(sym, t=None):
+    if not VERDICT_BLOCK: return None
+    try:
+        x = entry_timing(sym, t); return verdict_flag(x, x.get("change24"))
+    except Exception: return None
+
+def verdict_exit_pass():
+    """Sell automatic positions whose verdict turned SELL / FALLING KNIFE / OVERBOUGHT. Manual positions are yours: never sold by this."""
+    if not VERDICT_EXIT or time.time() - STATE.get("vexit_at", 0) < 120: return
+    STATE["vexit_at"] = time.time()
+    for p in get_positions():
+        try:
+            if (p.get("kind") or "pullback") == "manual": continue
+            if time.time() - int(p.get("opened_at") or 0) < VERDICT_EXIT_MIN_MIN * 60: continue
+            x = entry_timing(p["symbol"], None, force=True); fl = verdict_flag(x, x.get("change24"))
+            if fl:
+                send_alert(f"🧭 VERDICT EXIT: {p['symbol']} is now {fl} (RSI {x['rsi']:.0f}, 24H {x['change24']:+.1f}%). Selling.", layer="alert")
+                exit_position(p, 0, f"VERDICT EXIT ({fl})")
+        except Exception as e: log(f"verdict exit {p.get('symbol')}: {str(e)[:80]}")
+
 def _new_gate(sym, t):
     """Light safety checks for the two newer strategies (the pullback RSI/trend gates do not fit them)."""
     base = sym.split('/')[0]
@@ -2410,7 +2515,8 @@ def _new_gate(sym, t):
     vol = t.get('quoteVolume'); bid, ask = t.get('bid'), t.get('ask')
     if not vol or vol < MIN_VOLUME_USDT: return False
     if not bid or not ask or float(ask) < float(bid) or (float(ask) - float(bid)) / float(ask) * 100 > GATE_MAX_SPREAD_PCT: return False
-    return cooldown_left(sym) <= 0
+    if cooldown_left(sym) > 0: return False
+    return not verdict_block(sym, t)
 
 def _breakout_signal(o1h):
     """Last CLOSED 1h candle closed above the highest high of the 24 candles before it, on at least 2x the average volume, RSI 55-72."""
@@ -2458,7 +2564,7 @@ def _open_new_kind(sym, price, sl, tp1, trail, kind, count_key, count, head, det
 
 def scan_new_strategies():
     """One round for Breakout and Oversold-bounce. Runs every NEWSTRAT_SCAN_SECONDS inside the scan cycle."""
-    if not (STRATEGY_BREAKOUT or STRATEGY_BOUNCE): return
+    if not (STRATEGY_BREAKOUT or STRATEGY_BOUNCE or STRATEGY_VERDICT or STRATEGY_COUNCIL): return
     if time.time() - STATE.get("newstrat_last", 0) < NEWSTRAT_SCAN_SECONDS: return
     STATE["newstrat_last"] = time.time()
     if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: _scan_note("ns", "skipped - paused / limit / max positions"); return
@@ -2466,22 +2572,39 @@ def scan_new_strategies():
     kb, kn = f"brk_count:{today()}", f"bnc_count:{today()}"
     try: cb = int(kv_get(kb, 0) or 0); cn = int(kv_get(kn, 0) or 0)
     except Exception: cb = cn = 0
-    do_b = STRATEGY_BREAKOUT and cb < NEWSTRAT_MAX_PER_DAY; do_n = STRATEGY_BOUNCE and cn < NEWSTRAT_MAX_PER_DAY
-    if not (do_b or do_n): _scan_note("ns", "daily limit used"); return
+    kv_, cv = f"vb_count:{today()}", 0
+    try: cv = int(kv_get(kv_, 0) or 0)
+    except Exception: cv = 0
+    do_b = STRATEGY_BREAKOUT and plan_allows("breakout") and (not _daycap(cb)); do_n = STRATEGY_BOUNCE and plan_allows("bounce") and (not _daycap(cn))
+    do_v = STRATEGY_VERDICT and plan_allows("verdict") and (not _daycap(cv))
+    cg = {}
+    for q in plan_gens():
+        try: cg[q["id"]] = int(kv_get(f"g_count:{today()}:{q['id']}", 0) or 0)
+        except Exception: cg[q["id"]] = 0
+    gspecs = [q for q in plan_gens() if not _daycap(cg.get(q["id"], 0))]
+    if not (do_b or do_n or do_v or gspecs): _scan_note("ns", "daily limit used"); return
     held = {p["symbol"] for p in get_positions()}
     uni = sorted([r for r in token_universe() if r[2] >= MIN_VOLUME_USDT and f"{r[0]}/USDT" not in held], key=lambda r: -r[2])[:NEWSTRAT_CANDIDATES]
+    top_vol = uni[min(39, len(uni) - 1)][2] if uni else 0          # the verdict check only looks at the 40 most traded coins
     def look(r):
         sym = f"{r[0]}/USDT"
         try:
             o1h = exchange.fetch_ohlcv(sym, '1h', limit=60)
             b = _breakout_signal(o1h) if do_b else None
             n = None if b else (_bounce_signal(o1h, sym) if do_n else None)
-            return (sym, o1h, b, n) if (b or n) else None
+            v = g = None
+            if not (b or n) and (do_v or gspecs) and r[2] >= top_vol:
+                x = entry_timing(sym, {"last": r[3], "percentage": r[1]})
+                if do_v and coin_verdict(x, r[1])[0] == "BUY" and not verdict_flag(x, r[1]): v = {"rsi": x["rsi"], "ma5": x["ma5"], "ma10": x["ma10"]}
+                elif gspecs and not verdict_flag(x, r[1]):
+                    for q in gspecs:
+                        if spec_match(q, x, o1h, r[1]): g = q; break
+            return (sym, o1h, b, n, v, g) if (b or n or v or g) else None
         except Exception: return None
     hits = [x for x in scan_map(look, uni) if x]
     _scan_note("ns", f"checked {len(uni)} coins · {len(hits)} signal(s)")
-    for sym, o1h, b, n in hits:
-        if (b and cb >= NEWSTRAT_MAX_PER_DAY) or (n and cn >= NEWSTRAT_MAX_PER_DAY): continue
+    for sym, o1h, b, n, v, g in hits:
+        if (b and _daycap(cb)) or (n and _daycap(cn)) or (v and _daycap(cv)) or (g and _daycap(cg.get(g["id"], 0))): continue
         try:
             t = exchange.fetch_ticker(sym); price = float(t.get('last') or 0)
             if price <= 0 or not _new_gate(sym, t): continue
@@ -2492,6 +2615,14 @@ def scan_new_strategies():
                 sl = min(b["level"] - 0.5 * atr, price - 1.2 * atr); tp1 = price + 2.0 * (price - sl); trail = 2.0
                 kind, ck, cnt, head = "breakout", kb, cb, "💥 BREAKOUT BUY"
                 detail = f"Closed above the 24h high {b['level']:.6g} on {b['vol_x']:.1f}x volume | RSI {b['rsi']:.0f} (1h)"
+            elif g:
+                sl = price - g["stop_atr"] * atr; tp1 = price + g["rr"] * (price - sl); trail = g["trail"]
+                kind, ck, cnt, head = "ai", f"g_count:{today()}:{g['id']}", cg.get(g["id"], 0), f"🤖 AI STRATEGY BUY ({g['name']})"
+                detail = "Written by the bot today and approved by the AI vote: " + spec_text(g)
+            elif v:
+                sl = price - max(1.5 * atr, 0.012 * price); tp1 = price + 2.0 * (price - sl); trail = 2.0
+                kind, ck, cnt, head = "verdict", kv_, cv, "🧭 VERDICT BUY"
+                detail = f"Verdict BUY: uptrend building, not stretched | RSI {v['rsi']:.0f} · MA5 {v['ma5']:.6g} · MA10 {v['ma10']:.6g}"
             else:
                 if float(t.get('percentage') or 0) < -12.0: continue                                              # a crash, not a dip
                 sl = min(n["low"] - 0.3 * atr, price - 1.0 * atr); tp1 = max(n["ma10"], price + 1.5 * (price - sl)); trail = 1.5
@@ -2503,9 +2634,130 @@ def scan_new_strategies():
             if _open_new_kind(sym, price, sl, tp1, trail, kind, ck, cnt, head, detail):
                 _scan_note("ns", f"bought {sym} ({kind})")
                 if b: cb += 1
+                elif v: cv += 1
+                elif g: cg[g["id"]] = cg.get(g["id"], 0) + 1
                 else: cn += 1
                 if len(get_positions()) >= MAX_OPEN_POSITIONS: return
         except Exception as e: log(f"new strategy buy err {sym}: {e}"); note_error("newstrat", e)
+
+# ---------------- DAILY AI STRATEGY VOTE ----------------
+STRAT_INFO = {"pullback": "buy a dip inside an uptrend (price > MA5 > MA10, RSI 45-65)", "momentum": "ride a strong trend that beats BTC (score, volume, RSI under 63)",
+              "breakout": "buy a close above the 24h high on 2x volume", "bounce": "buy an oversold dip (RSI<=30) inside a daily uptrend",
+              "verdict": "buy coins whose rule verdict is BUY (early uptrend, not stretched)"}
+def write_strategies():
+    """The bot writes today's own strategies from the market it just read: thresholds are chosen by regime (strong / mixed / weak market). Each is a bounded rule set, not code."""
+    ms = STATE.get("mk_stats") or {}; up = ms.get("up", 0.5); btc_block = bool(STATE.get("btc_blocked")); sel = ms.get("SELL", 0); bu = ms.get("BUY", 0)
+    if up >= 0.55 and not btc_block:
+        sp = [dict(name="Trend rider", rsi=(50, 68), ma="price>ma5>ma10", min24=1.0, max24=15.0, volx=1.3, maxext=3.5, stop_atr=1.5, rr=2.5, trail=2.0),
+              dict(name="Dip in uptrend", rsi=(40, 55), ma="price>ma10", min24=-2.0, max24=8.0, volx=1.0, maxext=2.0, stop_atr=1.3, rr=2.0, trail=1.5)]
+    elif up >= 0.40:
+        sp = [dict(name="Selective strength", rsi=(52, 64), ma="price>ma5>ma10", min24=1.0, max24=10.0, volx=1.5, maxext=2.5, stop_atr=1.3, rr=2.0, trail=1.5),
+              dict(name="Quiet base", rsi=(42, 55), ma="price>ma10", min24=-1.0, max24=5.0, volx=1.2, maxext=1.5, stop_atr=1.2, rr=1.8, trail=1.5)]
+    else:
+        sp = [dict(name="Defensive reversal", rsi=(32, 45), ma="price>ma5", min24=-6.0, max24=3.0, volx=2.0, maxext=0.5, stop_atr=1.2, rr=1.6, trail=1.2)]
+    if sel > 2 * max(1, bu):                                  # many SELL verdicts: tighter and pickier
+        for q in sp: q["volx"] += 0.3; q["stop_atr"] = max(1.0, q["stop_atr"] - 0.2)
+    for i, q in enumerate(sp, 1): q["id"] = f"g{i}"
+    return sp
+
+def spec_text(q):
+    return (f"{q['name']}: RSI {q['rsi'][0]:g}-{q['rsi'][1]:g}, {q['ma']}, 24H {q['min24']:+g}% to {q['max24']:+g}%, volume x{q['volx']:g}, "
+            f"not more than {q['maxext']:g}% above MA20, stop {q['stop_atr']:g} ATR, target {q['rr']:g}x risk, trail {q['trail']:g}%")
+
+def spec_match(q, x, o1h, c24):
+    rsi, p, m5, m10, ext = x.get("rsi"), x.get("price"), x.get("ma5"), x.get("ma10"), x.get("extension")
+    if None in (rsi, p, m5, m10) or not (q["rsi"][0] <= rsi <= q["rsi"][1]) or not (q["min24"] <= c24 <= q["max24"]): return False
+    if q["ma"] == "price>ma5>ma10" and not (p > m5 > m10): return False
+    if q["ma"] == "price>ma10" and not (p > m10): return False
+    if q["ma"] == "price>ma5" and not (p > m5): return False
+    if ext is not None and ext > q["maxext"]: return False
+    v = [float(c[5]) for c in o1h[:-1] if c and c[5] is not None]
+    if len(v) < 24: return False
+    base = sum(v[-23:-3]) / 20
+    return base > 0 and (sum(v[-3:]) / 3) / base >= q["volx"]
+
+def benched_kinds():
+    """A strategy kind whose last 5+ closed trades are a net loss is benched for the day, whatever the AIs vote. Results beat opinions."""
+    out = {}
+    try:
+        c = conn()
+        for k in ("pullback", "momentum", "breakout", "bounce", "verdict", "ai"):
+            rows = [r[0] for r in c.execute("SELECT pnl FROM trades WHERE kind=? ORDER BY ts DESC LIMIT 10", (k,)).fetchall()]
+            if len(rows) >= 5 and sum(rows) < 0: out[k] = round(sum(rows), 2)
+        c.close()
+    except Exception: pass
+    return out
+
+def plan_gens():
+    p = plan_today() if STRATEGY_COUNCIL else None
+    return list(((p or {}).get("gen") or {}).values())
+
+def plan_today():
+    try: return json.loads(kv_get("plan:" + today(), "") or "null")
+    except Exception: return None
+
+def plan_allows(kind):
+    """False only when today's AI vote exists and the strategy did not get 2 of 3 BUY votes."""
+    if not STRATEGY_COUNCIL: return True
+    p = plan_today()
+    return True if not p else kind in (p.get("on") or [])
+
+def market_summary():
+    uni = token_universe() or []; up = sum(1 for r in uni if r[1] > 0); pcts = sorted(r[1] for r in uni)
+    L = [f"Coins tracked {len(uni)}; {up} up / {len(uni) - up} down in 24h; median 24H {pcts[len(pcts) // 2]:+.1f}%" if pcts else "no coin data"]
+    ms = {"up": (up / len(uni)) if uni else 0.5, "med": pcts[len(pcts) // 2] if pcts else 0.0}; STATE["mk_stats"] = ms
+    try:
+        tm = _timed(sorted(uni, key=lambda r: -r[2]), 80, 40); cnt = {"BUY": 0, "SELL": 0, "HOLD": 0, "WATCH": 0}
+        for b, p, c, r, e, lab, v in tm:
+            d, _ = coin_verdict((_MA_LAST.get(b) or (0, {}))[1], c)
+            if d: cnt[d] += 1
+        ms.update(cnt); L.append(f"Verdicts on the 80 most traded coins: " + ", ".join(f"{k} {v}" for k, v in cnt.items()))
+    except Exception: pass
+    bt = STATE.get("btc"); L.append("BTC: " + (f"RSI {bt[0]:.0f}, 1h {bt[1]:+.1f}%, filter {'BLOCKING' if STATE.get('btc_blocked') else 'ok'}" if bt else "no data"))
+    L.append("Bot track record: " + performance_brief()); L.append("Lessons: " + lessons_brief())
+    return "\n".join(L)
+
+def build_plan():
+    """The bot reads the market, lists its strategies, and 3 AIs each vote BUY (use today) or NO. 2 of 3 BUY votes switch a strategy on for the day."""
+    STATE["plan_try"] = time.time()
+    voices = chat_voices()
+    if len(voices) < 2: log("strategy vote: fewer than 2 AIs available"); return None
+    summary = market_summary(); gens = write_strategies()
+    allk = dict(STRAT_INFO); allk.update({q["id"]: "NEW today, written by the bot for this market: " + spec_text(q) for q in gens})
+    prompt = ("You advise a small long-only spot crypto bot (no leverage). Below is today's market and the bot's strategies. For EACH strategy answer BUY if the bot should use it for automatic buying TODAY, "
+              "otherwise NO. Judge from the market data and the bot's own track record; be selective, a wrong strategy loses money.\n"
+              "Reply with ONLY JSON: {" + ", ".join(f'"{k}":"BUY|NO"' for k in allk) + ', "reason":"max 25 words"}\n\nMARKET\n' + summary + "\n\nSTRATEGIES\n" + "\n".join(f"- {k}: {v}" for k, v in allk.items()))
+    msgs = [{"role": "system", "content": "You are a careful quantitative trading risk advisor. Answer only with the JSON asked for."}, {"role": "user", "content": prompt}]
+    res = {}
+    def ask(nm, f):
+        try: d = _json_obj(f(msgs)); res[nm] = d if isinstance(d, dict) else None
+        except Exception as e: log(f"strategy vote {nm}: {str(e)[:70]}"); res[nm] = None
+    ths = [threading.Thread(target=ask, args=(nm, f), daemon=True) for nm, f in voices]
+    for t in ths: t.start()
+    for t in ths: t.join(60)
+    got = {k: v for k, v in res.items() if v}
+    if len(got) < 2: log(f"strategy vote: only {len(got)} AI(s) answered"); return None
+    on, tally = [], {}
+    for k in allk:
+        yes = sum(1 for d in got.values() if str(d.get(k, "")).upper().startswith("BUY")); tally[k] = yes
+        if yes * 2 > len(got): on.append(k)                       # 2 of 3 (or 2 of 2)
+    bench = benched_kinds()
+    on = [k for k in on if k not in bench and not (k.startswith("g") and k[1:].isdigit() and "ai" in bench)]
+    gen = {q["id"]: q for q in gens if q["id"] in on}
+    plan = {"day": today(), "on": [k for k in on if k in STRAT_INFO], "gen": gen, "all_gen": gens, "tally": tally, "n": len(got), "bench": bench, "why": {nm.split(" ", 1)[-1][:14]: str(d.get("reason", ""))[:90] for nm, d in got.items()}, "t": time.time()}
+    kv_set("plan:" + today(), json.dumps(plan)); send_alert(plan_text(plan), layer="alert"); return plan
+
+def plan_text(p=None):
+    p = p or plan_today()
+    if not STRATEGY_COUNCIL: return "🗳 Daily AI strategy vote is OFF (Settings). Every strategy that is switched on may buy."
+    if not p: return "🗳 No strategy vote for today yet. It runs after the daily reset (needs 2 AIs)."
+    L = [f"🗳 TODAY'S STRATEGIES ({p['day']}) — {p['n']} AIs voted, 2 BUY votes needed", "━━━━━━━━━━"]
+    for k in STRAT_INFO: L.append(f"{'✅ ON ' if k in p['on'] else '⛔ OFF'} {k.capitalize()} — {p['tally'].get(k, 0)}/{p['n']} BUY")
+    for q in p.get("all_gen") or []: L.append(f"{'✅ ON ' if q['id'] in (p.get('gen') or {}) else '⛔ OFF'} 🤖 {spec_text(q)} — {p['tally'].get(q['id'], 0)}/{p['n']} BUY")
+    for k, v in (p.get("bench") or {}).items(): L.append(f"🪑 {k.capitalize()} benched today: its last trades lost ${abs(v):.2f} net, whatever the AIs voted")
+    for nm, r in (p.get("why") or {}).items(): L.append(f"• {nm}: {r}")
+    L.append("Strategies also need their own switch ON in Settings. The vote is renewed every day.")
+    return "\n".join(L)
 
 # ---------------- EXISTING COINS ----------------
 _TICKS = {"t": 0, "d": {}}
@@ -3389,7 +3641,7 @@ def system_snapshot():
     bt = STATE.get("btc")
     L.append("BTC FILTER " + (f"RSI {bt[0]:.0f}, 1h {bt[1]:+.1f}%, {'BLOCKING buys' if STATE['btc_blocked'] else 'ok'}" if bt else "no data yet"))
     sc = STATE.get("scan") or {}
-    for k, nm in (("pb", "PULLBACK SCAN"), ("mo", "MOMENTUM SCAN"), ("mo_buy", "MOMENTUM BUY"), ("ns", "BREAKOUT / BOUNCE")):
+    for k, nm in (("pb", "PULLBACK SCAN"), ("mo", "MOMENTUM SCAN"), ("mo_buy", "MOMENTUM BUY"), ("ns", "BREAKOUT / BOUNCE / VERDICT")):
         x = sc.get(k); L.append(f"{nm} {_ago(x['t'])}: {x['status']}" if x else f"{nm} none yet")
     g = STATE.get("gates") or []
     if g:
@@ -3794,7 +4046,10 @@ CFG = {   # key: (label, global name, step, min, max, type)
     "mrsi": ("Manual overbought RSI", "MANUAL_OVERBOUGHT_RSI", 1.0, 60.0, 85.0, float),
     "pb": ("Pullback strategy", "STRATEGY_PULLBACK", 0, 0, 1, bool), "mo": ("Momentum strategy", "STRATEGY_MOMENTUM", 0, 0, 1, bool),
     "bo": ("Breakout strategy", "STRATEGY_BREAKOUT", 0, 0, 1, bool), "bn": ("Oversold-bounce strategy", "STRATEGY_BOUNCE", 0, 0, 1, bool),
+    "vb": ("Verdict-BUY strategy", "STRATEGY_VERDICT", 0, 0, 1, bool), "council": ("Daily AI strategy vote (2 of 3)", "STRATEGY_COUNCIL", 0, 0, 1, bool),
+    "vblock": ("Block SELL / falling knife / overbought", "VERDICT_BLOCK", 0, 0, 1, bool), "vexit": ("Sell auto positions on those verdicts", "VERDICT_EXIT", 0, 0, 1, bool),
     "moauto": ("Momentum auto-buy", "MOMENTUM_AUTO_BUY", 0, 0, 1, bool), "learn": ("AI learns from losses", "LEARN", 0, 0, 1, bool),
+    "voice": ("Voice alerts (spoken)", "VOICE_ALERTS", 0, 0, 1, bool), "textal": ("Text alerts (written)", "TEXT_ALERTS", 0, 0, 1, bool),
     "hourly": ("Hourly balance notice", "HOURLY_BALANCE", 0, 0, 1, bool),
     "mpd": ("Momentum buys per day", "MOMENTUM_MAX_PER_DAY", 1, 1, 6, int), "rs": ("Beat BTC by % (4h)", "MOMENTUM_RS_MIN_PCT", 0.5, 0.0, 5.0, float),
     "mscore": ("Momentum min score", "MOMENTUM_MIN_SCORE", 5, 50, 80, int), "min24": ("Min 24h gain %", "MIN_24H", 0.25, 0.5, 3.0, float),
@@ -3823,7 +4078,7 @@ def set_profile(name):
         typ = CFG[k][5]; val = typ(v); globals()[CFG[k][1]] = val; kv_set("cfg:" + k, val)
     log(f"profile -> {name}")
 CFG_GROUPS = {   # menu item: (title, keys, note)
-    "auto": ("🤖 AUTO-TRADING", ["pb", "mo", "moauto", "bo", "bn"], "Turn each automatic strategy on or off."),
+    "auto": ("🤖 AUTO-TRADING", ["pb", "mo", "moauto", "bo", "bn", "vb", "council", "vblock", "vexit"], "Turn each automatic strategy on or off."),
     "manual": ("🖐 MANUAL TRADING", ["mdef", "mrsi"], "Default size for /buy and the RSI above which a manual buy is blocked."),
     "risk": ("🛡 RISK MANAGEMENT", ["risk", "maxtrade", "maxpos", "dll"], "How much the bot may risk."),
     "sl": ("🛑 STOP-LOSS", ["sl", "trail"], "Applies to NEW positions; open ones keep their stops."),
@@ -3831,7 +4086,7 @@ CFG_GROUPS = {   # menu item: (title, keys, note)
     "limits": ("📏 POSITION LIMITS", ["maxpos", "daypct", "maxtrade"], "Cap on open positions and size per trade."),
     "dll": ("📉 DAILY LOSS LIMIT", ["dll"], "New buys lock for the day when realised + unrealised loss reaches this."),
     "ai": ("🧠 AI CONFIGURATION", ["conf", "learn"], "Buy advice below the confidence is skipped."),
-    "notif": ("🔔 NOTIFICATIONS", ["hourly", "nn"], ""),
+    "notif": ("🔔 NOTIFICATIONS", ["voice", "textal", "hourly", "nn"], ""),
     "newtok": ("🆕 NEW TOKENS", ["nn", "nab", "nusd", "npd", "nmax", "nsl", "ntp", "nts", "ntr", "nvol", "nsp", "nwait", "nrun", "nage"],
                "Own rules for newly listed tokens (no RSI or history exists yet). Auto-buy is OFF until you turn it on; alerts always carry Buy buttons. Applies to NEW buys."),
     "freq": ("🎚 TRADE FREQUENCY", ["mpd", "rs", "mscore", "min24", "rsimin", "rsimax", "ext", "vol", "cool"], "Looser = more trades but weaker setups. Risk per trade, stops, the position cap and the daily loss lock stay as set."),
@@ -4167,7 +4422,7 @@ def strategy_stats_text():
     c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM trades")]; c.close()
     if not rows: return ""
     L = ["", "BY STRATEGY (net of fees)"]; warn = []
-    for kind in ("pullback", "momentum", "breakout", "bounce", "manual"):
+    for kind in ("pullback", "momentum", "breakout", "bounce", "verdict", "ai", "manual"):
         rs = [r for r in rows if (r.get("kind") or "pullback") == kind]
         if not rs: continue
         w = sum(1 for r in rs if r["pnl"] > 0); tot = sum(r["pnl"] for r in rs); exp = tot / len(rs)
@@ -4197,12 +4452,9 @@ def _find_base(q):
 # ---------------- TYPE-A-QUESTION MARKET QUERIES ----------------
 # Type "gainers", "losers", "looking good", "early entry", "late entry", "overbought", "oversold", "neutral", "volume" (add a number for more rows, e.g. "gainers 12").
 QUERY_HELP = ("🧭 ASK THE MARKET (type in the message box)\n"
-              "• gainers\n• losers\n• early entry\n• late entry\n• looking good\n"
-              "• rsi 40 1,000,000  → coins with RSI under 40 and 24H volume over 1,000,000 USDT\n"
-              "• safe rsi 45 2m  (k = thousand, m = million) · add 'above' for RSI over\n"
-              "• price > ma5 > ma10  (trend filter; combine: price > ma5 > ma10 rsi 50 1m)\n"
+              "• gainers\n• losers\n"
               "• buy · sell · hold · watch  (or 'verdict' for all four) → coins with that verdict, with price, RSI, MA5, MA10, 24H, volume and short/long term\n"
-              "• or a coin name: SOL, PEPE…\nAdd a number for more rows, e.g. gainers 12.")
+              "• or a coin name: SOL, PEPE…\n• /plan → today's strategies chosen by the AI vote\nAdd a number for more rows, e.g. gainers 12 or buy 5.")
 _Q_LABEL = {"gainers": "Gainers", "losers": "Losers", "good": "Tokens looking good", "early": "Early entries", "late": "Late entries", "neutral": "Neutral tokens",
             "overbought": "Overbought tokens", "oversold": "Oversold tokens", "volume": "Most traded", "help": "Market help", "filter": "RSI and volume filter", "verdict": "Verdict list"}
 
@@ -4233,26 +4485,18 @@ def parse_filter(text):
     return {"rsi": rsi, "up": up, "vol": vol, "chain": chain}
 
 def market_intent(text):
-    f = parse_filter(text)
-    if f: return "filter", f
-    """Map a typed phrase to (kind, rows) or None. A single word that is a real Bitget coin is a coin search, not a question."""
+    """Map a typed phrase to (kind, arg) or None. Words: gainers, losers, buy/sell/hold/watch/verdict. A single word that is a real coin is a coin search, except the verdict words."""
     t = re.sub(r"[^a-z0-9 ]", " ", str(text).lower()).strip(); w = t.split()
     if not w or len(w) > 6: return None
-    if len(w) == 1 and (is_stock_token(w[0]) or f"{w[0].upper()}/USDT" in exchange.markets): return None
     ws = set(w); nums = [int(x) for x in w if x.isdigit()]; n = max(3, min(15, nums[0])) if nums else 8
-    if ws & {"help", "queries", "commands"} and len(w) <= 3: return "help", n
     vs = [v.upper() for v in ("buy", "sell", "hold", "watch") if v in ws]
     if ws & {"verdict", "verdicts"} and not vs: vs = ["BUY", "SELL", "HOLD", "WATCH"]
-    if vs and ws <= {"buy", "sell", "hold", "watch", "verdict", "verdicts", "list", "all", "coins", "coin", "tokens", "token", "and"} | {x for x in w if x.isdigit()}: return "verdict", {"v": vs, "n": nums[0] if nums else None}
-    if "overbought" in ws or "overheated" in ws or "stretched" in ws: return "overbought", n
-    if "oversold" in ws: return "oversold", n
-    if "early" in ws: return "early", n
-    if "late" in ws: return "late", n
-    if "neutral" in ws: return "neutral", n
+    if vs and ws <= {"buy", "sell", "hold", "watch", "verdict", "verdicts", "list", "all", "coins", "coin", "tokens", "token", "and"} | {x for x in w if x.isdigit()}:
+        return "verdict", {"v": vs, "n": nums[0] if nums else None}          # checked BEFORE the coin search, because HOLD and others are also real coin names
+    if len(w) == 1 and (is_stock_token(w[0]) or f"{w[0].upper()}/USDT" in exchange.markets): return None
+    if ws & {"help", "queries", "commands"} and len(w) <= 3: return "help", n
     if ws & {"gainers", "gainer", "pumping", "pumps", "movers"}: return "gainers", n
     if ws & {"losers", "loser", "dumping", "dropping", "dips"}: return "losers", n
-    if "looking good" in t or ("good" in ws and ws & {"tokens", "coins", "token", "coin", "setups", "buys"}) or ws & {"best", "promising", "picks", "strongest"}: return "good", n
-    if ws & {"volume", "liquid"} or "most traded" in t: return "volume", n
     return None
 
 def _query_rows(rows_t):
@@ -4646,6 +4890,7 @@ def handle_command(txt):
             try: token_universe(True)
             except Exception: pass
             show(f"✅ {coin} is now treated as " + ("a real crypto token (the bot may trade it)." if cmd == "/allow" else "a tokenized stock (the bot skips it)."), _BACK("system"), None)
+    elif cmd == "/plan": show(plan_text(), _BACK("system"), None)
     elif cmd == "/why":
         coin = (arg or "").strip()
         show(why_text(coin) if coin else "Send /why COIN, for example /why RCB", _BACK("system"), None)
@@ -5079,6 +5324,8 @@ def run_bot():
             with LOCK:
                 if PAPER["on"]: paper_tick()
                 manage_positions(); verify_stops()
+                try: verdict_exit_pass()
+                except Exception as e: log(f"verdict exit pass: {str(e)[:80]}")
                 if time.time() - STATE.get("manual_ai_review_at", 0) >= 900:
                     threading.Thread(target=review_manual_positions, daemon=True).start()
                 if STATE.pop("force_scan", False): last_scan = 0; STATE["momentum_last_scan"] = 0
