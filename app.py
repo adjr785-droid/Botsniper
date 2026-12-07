@@ -266,12 +266,22 @@ def tts_mp3(text):
     return out
 
 def send_voice_note(text):
+    """Send a voice alert, then remove it after its reported playback duration.
+    Telegram provides no playback-finished callback, so duration-based deletion is the closest supported behaviour.
+    """
     mp3 = tts_mp3(text)
     r = _tg_http().post(f"https://api.telegram.org/bot{TG_TOKEN}/sendVoice", data={"chat_id": TG_CHAT_ID}, files={"voice": ("alert.mp3", mp3, "audio/mpeg")}, timeout=30)
-    ok = False
-    try: ok = r.json().get("ok")
-    except Exception: pass
-    if not ok: raise RuntimeError(f"sendVoice HTTP {r.status_code}: {r.text[:120]}")
+    try: data = r.json()
+    except Exception: data = {}
+    if not data.get("ok"): raise RuntimeError(f"sendVoice HTTP {r.status_code}: {r.text[:120]}")
+    result = data.get("result") or {}; mid = result.get("message_id")
+    duration = max(1, int((result.get("voice") or {}).get("duration", 1) or 1))
+    if mid:
+        def _remove_played_voice():
+            time.sleep(duration + 1)
+            tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, quiet=True)
+        threading.Thread(target=_remove_played_voice, daemon=True).start()
+    return mid
 
 def _voice_worker():
     while True:
@@ -362,13 +372,9 @@ def alert_layer(msg, kb=None):
   with _LAYER_LOCK:
     ring = (_ring_get() + [f"{time.strftime('%H:%M', time.gmtime(time.time() + 3600))} {str(msg).strip()[:450]}"])[-ALERT_KEEP:]
     kv_set("alert_ring", json.dumps(ring, ensure_ascii=False))
-    if STATE.get("chat_mode"):                                   # Ask AI is active: alerts wait in the inbox (no sound, no new message) until you open them
-        STATE["unread"] = int(STATE.get("unread", 0) or 0) + 1; lab = alert_label(msg); STATE["last_label"] = lab
-        if not voice_enqueue(msg):                                 # a sound always comes: the spoken alert, or (voice off) a short message that is removed again
-            def _beep():
-                mid_ = raw_send(lab)
-                if mid_: time.sleep(5); tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid_)}, quiet=True)
-            threading.Thread(target=_beep, daemon=True).start()
+    if STATE.get("chat_mode"):                                   # Ask AI active: notifications are inbox-only until exit
+        STATE["unread"] = int(STATE.get("unread", 0) or 0) + 1
+        STATE["last_label"] = alert_label(msg)
         try: chat_layer()
         except Exception as e: log(f"inbox update: {e}")
         return
@@ -2510,7 +2516,7 @@ def scan_and_buy_momentum():
 
 
 # ---------------- APPROVAL MODE: the bot finds the trade, the AIs check it, YOU press YES or NO ----------------
-APPROVAL_MODE = os.getenv("APPROVAL_MODE", "1").strip().lower() not in ("0", "false", "no", "off")
+APPROVAL_MODE = False  # automatic trading never waits for user approval
 PROPOSAL_TTL_MIN = _eint("PROPOSAL_TTL_MIN", "20"); PROPOSAL_MAX_PENDING = _eint("PROPOSAL_MAX_PENDING", "3")
 PROPOSAL_COOLDOWN_H = _efloat("PROPOSAL_COOLDOWN_H", "4"); KNIFE_COOLDOWN_MIN = _efloat("KNIFE_COOLDOWN_MIN", "30"); PROPOSAL_CHECKS_PER_SCAN = _eint("PROPOSAL_CHECKS_PER_SCAN", "4")
 PROP = {}
@@ -2545,8 +2551,7 @@ def trend_check(sym, x):
     for t in ths: t.join(40)
     got = [str(d.get("call", "")).upper() for d in res.values() if d]
     if not got:
-        up = x.get("price") and x.get("ma5") and x.get("ma10") and x["price"] > x["ma5"] > x["ma10"]
-        return ("UPTREND" if up else "UNCLEAR"), "AIs unavailable: checked by rules only (price > MA5 > MA10)" if up else "AIs unavailable and rules unclear", 0
+        return "UNCLEAR", "AI screening unavailable; automatic buy held until an AI result is available", 0
     n = len(got); knife = sum(1 for g in got if g.startswith("KNIFE")); up = sum(1 for g in got if g.startswith("UP"))
     why = next((str(d.get("reason", ""))[:90] for d in res.values() if d and str(d.get("call", "")).upper().startswith("UP")), "")
     if knife * 2 >= n: return "KNIFE", f"{knife} of {n} AIs say falling knife", n
@@ -2554,32 +2559,23 @@ def trend_check(sym, x):
     return "UNCLEAR", f"AIs not convinced ({up} of {n} see an uptrend)", n
 
 def gate_auto(kind, sym, info=""):
-    """Called right before an automatic buy. True = buy now (approval mode off, or you already said YES). False = not now:
-    knife -> dropped, uptrend -> proposal sent to you with YES / NO, anything else -> dropped for a while."""
-    if not APPROVAL_MODE or getattr(_L, "approved", False): return True
-    only = getattr(_L, "only", None)
-    if only and only != sym: return False
-    now = time.time(); ap = STATE.setdefault("approved", {})
-    if ap.get(sym, 0) > now: ap.pop(sym, None); return True
-    cd = STATE.setdefault("prop_cd", {})
-    if cd.get(sym, 0) > now or len(prop_pending()) >= PROPOSAL_MAX_PENDING: return False
+    """AI screens every automatic candidate; the bot executes qualifying trades without user approval."""
     base = sym.split("/")[0]
-    if kind == "new": verdict, note, n = "UPTREND", "new token: no history to check, high risk", 0
-    else:
-        win = STATE.setdefault("prop_win", {"t": 0, "n": 0})
-        if now - win["t"] > 120: win.update(t=now, n=0)
-        if win["n"] >= PROPOSAL_CHECKS_PER_SCAN: return False          # limit AI calls per scan round
-        win["n"] += 1
-        x = entry_timing(sym, None, force=True); verdict, note, n = trend_check(sym, x)
+    now = time.time(); cd = STATE.setdefault("ai_screen_cd", {})
+    if cd.get(sym, 0) > now: return False
+    try:
+        x = entry_timing(sym, None, force=True)
+        verdict, note, n = trend_check(sym, x)
+    except Exception as e:
+        verdict, note = "UNCLEAR", f"AI/trend check failed: {str(e)[:100]}"
     if verdict != "UPTREND":
         cd[sym] = now + KNIFE_COOLDOWN_MIN * 60
-        _scan_note("prop", f"dropped {base} ({KIND_NAME.get(kind, kind)}): {note}"); log(f"approval: dropped {sym} {kind}: {note}")
+        _scan_note("ai", f"blocked {base} ({KIND_NAME.get(kind, kind)}): {note}")
+        log(f"AI trade screen blocked {sym} {kind}: {note}")
         return False
-    _PROP_N[0] += 1; pid = f"{int(now) % 100000}{_PROP_N[0]}"
-    PROP[pid] = {"id": pid, "sym": sym, "coin": base, "kind": kind, "t": now, "state": "pending"}; cd[sym] = now + PROPOSAL_COOLDOWN_H * 3600
-    for k_ in [k for k, v in PROP.items() if now - v["t"] > 6 * 3600]: PROP.pop(k_, None)
-    send_alert(f"🔔 TRADE PROPOSAL: {base}/USDT\nStrategy: {KIND_NAME.get(kind, kind)}\n{info}\nAI check: {note}\nThe bot sets size and stop itself. Press YES to buy or NO to skip (valid {PROPOSAL_TTL_MIN} min).", layer="alert")
-    return False
+    _scan_note("ai", f"passed {base} ({KIND_NAME.get(kind, kind)}): {note}; bot strategy proceeding")
+    log(f"AI trade screen passed {sym} {kind}: {note}; bot strategy proceeds automatically")
+    return True
 
 def _bought(sym): return any(p["symbol"] == sym for p in get_positions())
 
@@ -4176,7 +4172,7 @@ def chat_room(text):
     system = ("You are one of three AIs in the owner's crypto trading control room. You can SEE the bot live (snapshot and database view below) and the coins named. "
               f"Answer ALONE in at most {CHAT_WORDS} words, one short paragraph, with real numbers. Do not talk to or about the other AIs. For buy/sell/hold give: lean, one reason, one risk. "
               "Buying is blocked by the bot when a coin's verdict is FALLING KNIFE, SELL or OVERBOUGHT; a BUY verdict needs 1H and 4H both up with normal volume. "
-              "The bot finds trades itself and asks the owner YES/NO; the owner may only DCA into held coins by typing 'DCA COIN 5' (manual sell is off; a buy of the owner's own find, typed as 'buy COIN 5', is checked by the AIs first and blocked unless it is an uptrend); you advise only. Never promise profit. "
+              "The bot finds and executes qualifying trades automatically after its AI falling-knife/uptrend screen; no owner approval is required. You advise only in this room; trading commands are locked while Ask AI is active. Never promise profit. "
               "If a safe system fix would help, end with a line 'ACTION: NAME' using only: " + ", ".join(SAFE_ACTIONS) + ". Otherwise add no ACTION line.\n"
               f"{ARCH_KNOWLEDGE}\nLIVE SNAPSHOT:\n{snapshot_cached()}\n{db_view()}" + (f"\nCOINS ASKED ABOUT (live):\n{facts}" if facts else ""))
     try: tg_api("sendChatAction", {"chat_id": TG_CHAT_ID, "action": "typing"})
@@ -4276,6 +4272,21 @@ def execute_manual_buy(sym, amount_usdt=None):
                        f"Price: {price:.8g}\nAI view: {advice} — {advice_reason}\n"
                        "Wait for RSI to cool and reassess before buying.", layer="alert")
             return False
+        # Fresh manual BUYs require a live consensus from the three AIs before an order is placed.
+        # Explicitly requested DCA into an existing position remains under the owner's command and
+        # keeps the existing bot-side technical/risk checks; it is not an automatic DCA operation.
+        if not cur:
+            try:
+                ai_verdict, ai_reason, ai_count = trend_check(sym, timing)
+            except Exception as e:
+                ai_verdict, ai_reason, ai_count = "UNCLEAR", f"AI screening failed: {str(e)[:100]}", 0
+            if ai_verdict != "UPTREND":
+                send_alert(f"⛔ MANUAL BUY BLOCKED BY AI: {sym}\n"
+                           f"Verdict: {ai_verdict} · {ai_count}/3 AI responses\n{ai_reason}\n"
+                           "No order was placed. Reassess when the AIs confirm an uptrend.", layer="alert")
+                return False
+            send_alert(f"✅ AI pre-buy check passed: {sym}\n{ai_count}/3 AI responses confirm an uptrend.\n"
+                       f"{ai_reason}\nThe bot's existing order-size, balance, stop and risk rules now apply.", layer="alert")
         free = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
         requested = float(amount_usdt) if amount_usdt is not None else float(day_amount() or MANUAL_DEFAULT_USDT)
         if not math.isfinite(requested) or requested <= 0:
@@ -4309,7 +4320,7 @@ def execute_manual_buy(sym, amount_usdt=None):
         try:
             place_stop(sym, qty, sl); time.sleep(1); stop_ok = bool(stop_open(sym, qty, sl))
         except Exception as e: log(f"manual stop placement {sym}: {e}")
-    # The order and portfolio sync complete before AI is contacted; AI cannot delay or veto execution.
+    # Post-order AI commentary is informational; fresh manual buys have already passed the AI gate.
     advice, advice_reason = manual_ai_comment(sym, t, force=True)
     head = (f"🟢 {'MANUAL ' if cur.get('kind') == 'manual' else 'AUTO POSITION '}DCA ADDED: {sym}\nAdded ${_spent(order, spend):.2f} (fee included) @ {px:.8g}\nPosition now {qty:.6g} coins, average entry {avg:.8g} (was {old_entry:.8g})\n" if cur
             else f"🟢 MANUAL BUY SYNCED: {sym}\nSpent ${_spent(order, spend):.2f} (fee included) @ {px:.8g}\nPortfolio position created and included in automatic monitoring.\n")
@@ -4358,7 +4369,6 @@ def keyboard():
 # ---- editable settings (saved in the database, applied live, always inside safe limits) ----
 CFG = {   # key: (label, global name, step, min, max, type)
     "sl": ("Stop-loss %", "STOP_LOSS_PCT", 0.5, 0.5, 10.0, float), "tp1": ("Take-profit 1 %", "TP1_PCT", 0.5, 1.0, 20.0, float),
-    "approve": ("Ask me YES/NO before auto-buys (manual buy/sell off, DCA only)", "APPROVAL_MODE", 0, 0, 1, bool),
     "tps": ("TP1 sell share", "TP1_SELL_FRACTION", 0.1, 0.1, 1.0, float), "trail": ("Trailing stop %", "TRAIL_PCT", 0.5, 0.3, 8.0, float),
     "risk": ("Risk per trade %", "RISK_PER_TRADE_PCT", 0.1, 0.1, 2.0, float), "maxtrade": ("Max trade % of equity", "MAX_TRADE_PCT_OF_EQUITY", 5.0, 5.0, 40.0, float), "daypct": ("Amount per trade % of day-start portfolio", "DAY_TRADE_PCT", 1.0, 1.0, 50.0, float),
     "maxpos": ("Max open positions", "MAX_OPEN_POSITIONS", 1, 1, 20, int), "dll": ("Daily loss limit %", "DAILY_LOSS_LIMIT_PCT", 0.5, 0.5, 5.0, float),
@@ -4398,7 +4408,7 @@ def set_profile(name):
         typ = CFG[k][5]; val = typ(v); globals()[CFG[k][1]] = val; kv_set("cfg:" + k, val)
     log(f"profile -> {name}")
 CFG_GROUPS = {   # menu item: (title, keys, note)
-    "auto": ("🤖 AUTO-TRADING", ["approve", "pb", "mo", "moauto", "bo", "bn", "vb", "council", "vblock", "vexit"], "Turn each automatic strategy on or off."),
+    "auto": ("🤖 AUTO-TRADING", ["pb", "mo", "moauto", "bo", "bn", "vb", "council", "vblock", "vexit"], "Turn each automatic strategy on or off."),
     "manual": ("🖐 MANUAL TRADING", ["mdef", "mrsi"], "Default size for /buy and the RSI above which a manual buy is blocked."),
     "risk": ("🛡 RISK MANAGEMENT", ["risk", "maxtrade", "maxpos", "dll"], "How much the bot may risk."),
     "sl": ("🛑 STOP-LOSS", ["sl", "trail"], "Applies to NEW positions; open ones keep their stops."),
@@ -4669,7 +4679,7 @@ def buy_menu(mid=None):
     cands = [r["sym"].split("/")[0] for r in (STATE.get("momentum") or []) if _is_buy_advice(r) and r["sym"] not in held][:5]
     rows = [[(f"🛒 {b}", f"bz:{b}") for b in cands[i:i + 3]] for i in range(0, len(cands), 3)] + [[("🔙 Tool", "m:tool")]]
     show("🛒 MANUAL BUY\n" + ("Coins the scanner currently likes:" if cands else "No coin has buy advice right now.") +
-         "\nFor any other coin type /buy COIN AMOUNT (e.g. /buy SOL 10).\nBlocked when 1h RSI is overbought." + ("\n🔒 Approval mode: type buy COIN 5 in the box (or Ask AI). The AIs check it: uptrend = bought, otherwise blocked. The bot also proposes trades for YES/NO." if APPROVAL_MODE else ""), inline(rows), None, mid)
+         "\nFor any other coin type /buy COIN AMOUNT (e.g. /buy SOL 10).\nBlocked when 1h RSI is overbought." , inline(rows), None, mid)
 
 def buy_amount(base, mid=None):
     amts = sorted({float(day_amount() or MANUAL_DEFAULT_USDT), 5.0, 10.0, 20.0})
@@ -5327,7 +5337,9 @@ def _claim_display(mid):
     return None
 
 def handle_callback(data, mid=None):
-    if data.startswith("pa:"):                               # YES / NO on a trade proposal
+    if STATE.get("chat_mode") and not (data.startswith(("chat:", "cp:", "ci:", "ip:"))):
+        chat_notice(); return
+    if data.startswith("pa:"):                               # legacy proposal buttons are ignored while normal mode is active only
         try: _, a_, pid = data.split(":"); prop_answer(a_ == "y", pid)
         except Exception as e: log(f"proposal answer: {e}")
         return
@@ -5343,8 +5355,6 @@ def handle_callback(data, mid=None):
             chat_layer()
         except Exception as e: log(f"inbox: {e}")
         return
-    if STATE.get("chat_mode") and not data.startswith("chat:"):     # Ask AI is active: nothing else works
-        chat_notice(); return
     if data.startswith("ap:") and mid:                       # browse the Alerts layer (older / newer)
         try: alert_page(int(data[3:]), mid)
         except Exception as e: log(f"alert page: {e}")
@@ -5414,7 +5424,8 @@ def _run_cmd_bg(text, mid=None):
         if mid:
             _bg(tg_api, "deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, True)   # the typed command vanishes at once (in parallel)
         full = BUTTONS.get(low, low); cmd = full.partition(" ")[0]
-        if STATE.get("chat_mode") and is_cmd and cmd not in ("/chat", "/newchat", "/clearchat"): chat_notice(); return      # Ask AI is active: other commands are off
+        if STATE.get("chat_mode") and ((is_cmd and cmd != "/chat") or (not is_cmd and parse_trade_text(low))):
+            chat_notice(); return      # AI room accepts chat text only; all trading/system commands stay locked until exit
         bare_coin = (not is_cmd) and (not STATE.get("chat_mode")) and 2 <= len(low) <= 10 and low.isalnum()
         qi = None if (is_cmd or STATE.get("chat_mode")) else market_intent(low)
         if qi and qi[0] != "help": w = work_begin("Scanning Bitget: " + _Q_LABEL[qi[0]].lower())
