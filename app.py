@@ -45,10 +45,10 @@ RISK_PER_TRADE_PCT = 0.5
 MAX_TRADE_PCT_OF_EQUITY = 20.0
 MAX_PORTFOLIO_EXPOSURE_PCT = max(20.0, min(90.0, _efloat("MAX_PORTFOLIO_EXPOSURE_PCT", "50")))
 MAX_OPEN_POSITIONS = _eint("MAX_OPEN_POSITIONS", 20)      # up to 20 coins at once (Setting > Max open positions changes it)
-STOP_LOSS_PCT = 1.5
-TP1_PCT = 2.5
+STOP_LOSS_PCT = 4.0          # was 1.5: knocked good trades out on normal dips
+TP1_PCT = 5.0
 TP1_SELL_FRACTION = 0.5
-TRAIL_PCT = 1.0
+TRAIL_PCT = 2.5
 DAILY_LOSS_LIMIT_PCT = 2.0
 HARD_STOP_ON_DAILY_LOSS = os.getenv("HARD_STOP_ON_DAILY_LOSS", "1").strip().lower() not in ("0", "false", "no", "off")   # daily loss limit hit = sell every open position
 MIN_24H, MAX_24H = 1.25, 25.0
@@ -95,7 +95,7 @@ STRATEGY_VERDICT        = os.getenv("STRATEGY_VERDICT", "1").strip().lower() not
 VERDICT_BLOCK           = os.getenv("VERDICT_BLOCK", "1").strip().lower() not in ("0", "false", "no", "off")        # no automatic buy of SELL / falling-knife / overbought coins
 VERDICT_EXIT            = os.getenv("VERDICT_EXIT", "1").strip().lower() not in ("0", "false", "no", "off")         # automatic positions with those verdicts are sold
 STRATEGY_COUNCIL        = os.getenv("STRATEGY_COUNCIL", "1").strip().lower() not in ("0", "false", "no", "off")    # each day 3 AIs vote which strategies may auto-buy
-VERDICT_EXIT_MIN_MIN    = _eint("VERDICT_EXIT_MIN_MIN", "20")      # a new position is never verdict-sold in its first minutes
+VERDICT_EXIT_MIN_MIN    = _eint("VERDICT_EXIT_MIN_MIN", "45")      # a new position is never verdict-sold in its first minutes
 NEWSTRAT_MAX_PER_DAY    = _eint("NEWSTRAT_MAX_PER_DAY", "0")      # buys per day for each new strategy; 0 = no daily cap (max positions, cash, exposure cap and the daily loss limit still apply)
 def _daycap(n): return NEWSTRAT_MAX_PER_DAY > 0 and n >= NEWSTRAT_MAX_PER_DAY
 NEWSTRAT_SCAN_SECONDS   = max(60, _eint("NEWSTRAT_SCAN_SECONDS", "120"))
@@ -306,7 +306,8 @@ def alert_kb(page=0, n=1):
     if n > 1: row += [{"text": "◀" if page < n - 1 else "·", "callback_data": f"ap:{min(page + 1, n - 1)}"}, {"text": f"{page + 1}/{n}", "callback_data": f"ap:{page}"},
                       {"text": "▶" if page > 0 else "·", "callback_data": f"ap:{max(page - 1, 0)}"}]
     row.append({"text": "🗑 Clear", "callback_data": "al:clear"})
-    return {"inline_keyboard": [row]}
+    pr = prop_row()
+    return {"inline_keyboard": ([pr] if pr else []) + [row]}
 
 def _repost_display():
     """Rebuild lower Telegram layers after a fresh alert: Alerts first, then Menu, then command/dashboard output."""
@@ -320,6 +321,7 @@ def _repost_display():
     if r.get("ok"):
         kv_set("disp_mid", r["result"]["message_id"])
         tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
+        _repost_chat()
 
 def _alert_pages(ring):
     pages, cur, n = [], [], 0                        # page 0 = newest
@@ -396,7 +398,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "71"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "74"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -504,7 +506,7 @@ def track_chat(mid):
         ids = _ids_get("chat_ids"); ids.append(int(mid)); kv_set("chat_ids", json.dumps(ids[-600:]))
 
 def _layer_ids():
-    return {int(x) for x in (kv_get("disp_mid"), kv_get("alert_mid"), kv_get("kb_mid")) if str(x or "").isdigit()}
+    return {int(x) for x in (kv_get("disp_mid"), kv_get("alert_mid"), kv_get("kb_mid"), kv_get("chat_mid")) if str(x or "").isdigit()}
 
 def _del_many(ids):
     ids = sorted({int(i) for i in ids if i}); n = 0
@@ -545,13 +547,12 @@ def janitor(delay=1.5):
     threading.Thread(target=go, daemon=True).start()
 
 def clear_chat():
-    n_mem = len(STATE.get("chat") or []); STATE["chat"] = []
+    """Empty the AI room: its pages and the AIs' memory. You stay in the room."""
+    n_mem = len(STATE.get("chat") or []); STATE["chat"] = []; STATE["chat_h"] = {}; STATE["chat_log"] = []; STATE["chat_page"] = 0
     with _IDLOCK:
         ids = _ids_get("chat_ids"); kv_set("chat_ids", "[]")
-    keep = _layer_ids(); ids = [i for i in ids if i not in keep]
-    _del_many(ids); sweep_chat(); restore_layers()
-    show(f"🧹 Chat cleared — {len(ids)} chat messages deleted, AI memory reset ({n_mem}).\n(Telegram only lets bots delete messages from the last 48h.)",
-         inline([[("⚙️ System", "sys:panel"), ("💼 Portfolio", "pf:r"), ("🛒 Buy", "m:buy")]]))
+    _del_many([i for i in ids if i not in _layer_ids()]); sweep_chat(); restore_layers()
+    if STATE.get("chat_mode"): chat_layer()
 
 def split_pages(text, size=None, lines=None, html_mode=False):
     """Split into screens of at most `size` chars / `lines` lines. In HTML mode an open <pre> block is closed and re-opened across pages."""
@@ -583,7 +584,7 @@ def _display_write(text, kb, mode, mid=None):
     body = {"chat_id": TG_CHAT_ID, "text": text[:4000]}
     if kb: body["reply_markup"] = kb
     if mode: body["parse_mode"] = mode
-    if mid and int(mid) in {int(x) for x in (kv_get("alert_mid"), kv_get("kb_mid")) if str(x or "").isdigit()}:
+    if mid and int(mid) in {int(x) for x in (kv_get("alert_mid"), kv_get("kb_mid"), kv_get("chat_mid")) if str(x or "").isdigit()}:
         mid = None   # never draw the output layer on top of the alert/menu layer
     if mid:
         r = tg_api("editMessageText", {**body, "message_id": int(mid)}, quiet=True)
@@ -593,6 +594,7 @@ def _display_write(text, kb, mode, mid=None):
     if r.get("ok"):
         kv_set("disp_mid", r["result"]["message_id"])
         if mid: tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, quiet=True)
+        _repost_chat()                                   # the chat layer always stays the lowest of the three
 
 def show(text, kb=None, mode=None, mid=None, page=None):
   with _LAYER_LOCK:
@@ -622,7 +624,7 @@ WORK_LABELS = {"/portfolio": "Portfolio", "/holdings": "Portfolio", "/status": "
                "/history": "Trade history", "/audit": "Audit", "/health": "AI health", "/doctor": "AI Doctor", "/fixai": "AI repair", "/momentum": "Momentum scan", "/gates": "Market gates",
                "/stats": "Statistics", "/buy": "Buy menu", "/sell": "Sell menu", "/start": "Start", "/pause": "Pause", "/resume": "Resume", "/break": "Emergency break", "/search": "Coin search"}
 FAST_CMDS = ("/menu", "/next", "/prev", "/chat", "/newchat", "/clearchat", "/sell", "/pause", "/resume")
-FAST_CB = ("m:", "cg:", "cf:", "sc:", "pr:", "pg:", "bz:", "sl:", "ap:", "al:", "chat:", "pp:off", "pp:reset", "sys:pause", "sys:resume")
+FAST_CB = ("m:", "cg:", "cf:", "sc:", "pr:", "pg:", "bz:", "sl:", "ap:", "al:", "chat:", "cp:", "pp:off", "pp:reset", "sys:pause", "sys:resume")
 CB_LABELS = {"pf:r": "Portfolio", "sys:status": "Portfolio", "sys:panel": "System panel", "sys:audit": "Audit", "sys:health": "AI health", "sys:doctor": "AI Doctor", "sys:fixai": "AI repair",
              "sys:stats": "Statistics", "sys:gates": "Market gates", "sys:break": "Emergency break", "moms": "Momentum list", "m:paper": "Paper mode", "cx:go": "Cancelling orders"}
 
@@ -710,8 +712,8 @@ GH_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 GH_REPO = (os.getenv("GITHUB_REPO") or os.getenv("RENDER_GIT_REPO_SLUG") or "").strip().strip("/")
 if GH_REPO.startswith("http"): GH_REPO = "/".join(GH_REPO.rstrip("/").removesuffix(".git").split("/")[-2:])
 GH_BRANCH = os.getenv("GITHUB_BACKUP_BRANCH", "bot-backup").strip() or "bot-backup"
-BACKUP_MIN = max(2, _eint("BACKUP_MINUTES", "10"))
-_BK = {"hash": {}, "ok": None, "t": 0.0, "err": "", "restored": ""}
+BACKUP_MIN = max(2, _eint("BACKUP_MINUTES", "3"))
+_BK = {"hash": {}, "ok": None, "t": 0.0, "err": "", "restored": "", "checked": {}}
 
 def gh_on(): return bool(GH_TOKEN and GH_REPO)
 
@@ -800,6 +802,7 @@ def backup_now(force=False):
         for name, path in _db_files().items():
             ok, n = _db_rows(path)
             if not ok or not os.path.exists(path): continue
+            if not _BK["checked"].get(name): return "backup waiting: restore from GitHub was not confirmed yet (the good copy is kept)"
             data, hsh = _snapshot(path)
             if not force and _BK["hash"].get(name) == hsh: continue
             _gh_put(name, data, f"bot backup {time.strftime('%Y-%m-%d %H:%M', time.gmtime())} UTC"); _BK["hash"][name] = hsh; done += 1
@@ -823,8 +826,15 @@ def db_boot():
                     try: os.remove(path + ext)
                     except Exception: pass
                 exists = False
+            if exists and n > 3: _BK["checked"][name] = True            # a real, healthy local database
             if (not exists or n <= 3) and gh_on():
-                raw = _gh_get(name)
+                raw = None
+                for _try in range(4):                                       # GitHub hiccup at boot: wait and try again instead of starting with an empty database
+                    try: raw = _gh_get(name); _BK["checked"][name] = True; break
+                    except Exception as e:
+                        log(f"restore try {_try + 1}: {str(e)[:80]}"); time.sleep(4 * (_try + 1))
+                if not _BK["checked"].get(name): raise RuntimeError("GitHub unreachable at start; uploads stay blocked so the good backup is not overwritten")
+                _BK["checked"][name] = True           # GitHub answered (a backup, or "none yet"); if it raised, this stays unset and uploads stay blocked
                 if raw:
                     tmp = tempfile.mktemp(suffix=".db"); open(tmp, "wb").write(gzip.decompress(raw)); ok2, n2 = _db_rows(tmp)
                     if ok2 and n2 > n:
@@ -863,6 +873,19 @@ def kv_get(k, d=None):
     c = conn(True); r = c.execute("SELECT v FROM kv WHERE k=?", (_kvk(k),)).fetchone(); c.close(); return r['v'] if r else d
 def kv_set(k, v):
     c = conn(True); c.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (_kvk(k), str(v))); c.commit(); c.close()
+    if str(k).startswith(("cfg:", "stock_allow", "stock_block", "bot_paused", "paper_", "shortcuts")): backup_soon()
+
+def backup_soon(delay=6):
+    """A setting just changed: push the database to GitHub within seconds, so a restart can never bring back an older copy of your settings."""
+    try:
+        if not gh_on() or STATE.get("bk_pending"): return
+        STATE["bk_pending"] = True
+        def go():
+            try: time.sleep(delay); backup_now(True)
+            except Exception as e: log(f"backup_soon: {str(e)[:80]}")
+            finally: STATE["bk_pending"] = False
+        threading.Thread(target=go, daemon=True).start()
+    except Exception: pass
 # ---------------- PAPER MODE (virtual money, real prices, same strategy code) ----------------
 PAPER_START_USDT = max(10.0, _efloat("PAPER_START_USDT", "100"))
 PAPER_SLIPPAGE_PCT = max(0.0, _efloat("PAPER_SLIPPAGE_PCT", "0.05"))   # every simulated market fill is this much worse than the quote
@@ -1772,9 +1795,6 @@ def _stock_loop():
             if time.time() - _CUR["t"] > 6 * 3600: log(f"coin network list refreshed: {refresh_currencies()} coins without any chain")
         except Exception as e: log(f"coin network list postponed: {str(e)[:100]}")
         try:
-            if time.time() - _OTHER["t"] > 12 * 3600: log(f"other-exchange coin list refreshed: {refresh_other_exchanges()} coins")
-        except Exception as e: log(f"other-exchange list postponed: {str(e)[:100]}")
-        try:
             _stock_live()
             if time.time() - _STOCK_LIVE["t"] > 12 * 3600: log(f"stock-token list refreshed: {refresh_stock_tokens()} symbols")
         except Exception as e: log(f"stock-token refresh postponed: {str(e)[:100]}")
@@ -2223,6 +2243,7 @@ def scan_and_buy():
         if decision == "BUY":
             try:
                 if any(p["symbol"] == sym for p in get_positions()): continue
+                if not gate_auto("pullback", sym, f"Price {t.get('last')} · 24H {chg:+.1f}% · 1H RSI {rsi:.0f}\nBot reason: {reason}"): continue
                 if open_trade(sym, chg, rsi, reason): _scan_note("pb", f"bought {sym}"); return True
             except Exception as e: log(f"Buy error {sym}: {e}"); note_error("buy", e)
     g = STATE["gates"]; npass = sum(1 for x in g if x[1])
@@ -2444,6 +2465,7 @@ def scan_and_buy_momentum():
             tp_pct = (tp1 - price) / price * 100
             if sl_pct <= 0 or sl_pct > MOMENTUM_MAX_STOP_PCT: continue
             if tp_pct / sl_pct < MOMENTUM_MIN_RR: continue
+            if not gate_auto("momentum", sym, f"Price {price:.6g} · 24H {current_pct:+.1f}% · 1H RSI {current_rsi_1h:.0f} · 4H RSI {current_rsi_4h:.0f}\nStop {sl_pct:.1f}% below · target +{tp_pct:.1f}%"): continue
             with EXEC_LOCK:
                 if not trading_allowed() or any(p["symbol"] == sym for p in get_positions()) or len(get_positions()) >= MAX_OPEN_POSITIONS: continue
                 spend = position_size_momentum(sl_pct, btc_down=btc_down)
@@ -2476,6 +2498,118 @@ def scan_and_buy_momentum():
     _scan_note("mo_buy", f"{len(candidates)} advice coin(s) rejected by live re-check")
     return False
 
+
+# ---------------- APPROVAL MODE: the bot finds the trade, the AIs check it, YOU press YES or NO ----------------
+APPROVAL_MODE = os.getenv("APPROVAL_MODE", "1").strip().lower() not in ("0", "false", "no", "off")
+PROPOSAL_TTL_MIN = _eint("PROPOSAL_TTL_MIN", "20"); PROPOSAL_MAX_PENDING = _eint("PROPOSAL_MAX_PENDING", "3")
+PROPOSAL_COOLDOWN_H = _efloat("PROPOSAL_COOLDOWN_H", "4"); KNIFE_COOLDOWN_MIN = _efloat("KNIFE_COOLDOWN_MIN", "30"); PROPOSAL_CHECKS_PER_SCAN = _eint("PROPOSAL_CHECKS_PER_SCAN", "4")
+PROP = {}
+_PROP_N = [0]
+KIND_NAME = {"pullback": "Pullback", "momentum": "Momentum", "breakout": "Breakout", "bounce": "Oversold bounce", "verdict": "Verdict BUY", "ai": "Bot-written strategy", "new": "New token"}
+
+def prop_pending():
+    now = time.time(); return sorted([p for p in PROP.values() if p["state"] == "pending" and now - p["t"] < PROPOSAL_TTL_MIN * 60], key=lambda p: p["t"])
+
+def prop_row():
+    pend = prop_pending()
+    if not pend: return None
+    p = pend[0]; more = f" (+{len(pend) - 1})" if len(pend) > 1 else ""
+    return [{"text": f"✅ YES {p['coin']}{more}", "callback_data": f"pa:y:{p['id']}"}, {"text": "❌ NO", "callback_data": f"pa:n:{p['id']}"}]
+
+def trend_check(sym, x):
+    """Is it a falling knife or an uptrend? Rules first (instant), then the AIs vote. Returns (UPTREND|KNIFE|UNCLEAR, note, ai_count)."""
+    fl = verdict_flag(x, x.get("change24"))
+    if fl: return "KNIFE", f"verdict {fl}", 0
+    voices = chat_voices(); res = {}
+    base = sym.split("/")[0]; facts = ""
+    try: facts = coin_facts(base)
+    except Exception: pass
+    prompt = ("You check a spot-crypto buy candidate for a long-only bot. Decide: UPTREND (price is rising with support, buying now is reasonable), KNIFE (falling knife: dropping, weak or about to fall further) or UNCLEAR. "
+              'Reply ONLY JSON: {"call":"UPTREND|KNIFE|UNCLEAR","reason":"max 18 words"}\n\nCOIN DATA\n' + (facts or f"{base}: price {x.get('price')}, 1H RSI {x.get('rsi')}, MA5 {x.get('ma5')}, MA10 {x.get('ma10')}, 24H {x.get('change24')}%"))
+    msgs = [{"role": "system", "content": "You are a careful trading risk checker. Answer only with the JSON asked for."}, {"role": "user", "content": prompt}]
+    def ask(nm, f):
+        try: d = _json_obj(f(msgs)); res[nm] = d if isinstance(d, dict) else None
+        except Exception as e: log(f"trend check {nm}: {str(e)[:60]}"); res[nm] = None
+    ths = [threading.Thread(target=ask, args=(nm, f), daemon=True) for nm, f in voices]
+    for t in ths: t.start()
+    for t in ths: t.join(40)
+    got = [str(d.get("call", "")).upper() for d in res.values() if d]
+    if not got:
+        up = x.get("price") and x.get("ma5") and x.get("ma10") and x["price"] > x["ma5"] > x["ma10"]
+        return ("UPTREND" if up else "UNCLEAR"), "AIs unavailable: checked by rules only (price > MA5 > MA10)" if up else "AIs unavailable and rules unclear", 0
+    n = len(got); knife = sum(1 for g in got if g.startswith("KNIFE")); up = sum(1 for g in got if g.startswith("UP"))
+    why = next((str(d.get("reason", ""))[:90] for d in res.values() if d and str(d.get("call", "")).upper().startswith("UP")), "")
+    if knife * 2 >= n: return "KNIFE", f"{knife} of {n} AIs say falling knife", n
+    if up * 2 > n: return "UPTREND", f"{up} of {n} AIs see an uptrend" + (f": {why}" if why else ""), n
+    return "UNCLEAR", f"AIs not convinced ({up} of {n} see an uptrend)", n
+
+def gate_auto(kind, sym, info=""):
+    """Called right before an automatic buy. True = buy now (approval mode off, or you already said YES). False = not now:
+    knife -> dropped, uptrend -> proposal sent to you with YES / NO, anything else -> dropped for a while."""
+    if not APPROVAL_MODE or getattr(_L, "approved", False): return True
+    only = getattr(_L, "only", None)
+    if only and only != sym: return False
+    now = time.time(); ap = STATE.setdefault("approved", {})
+    if ap.get(sym, 0) > now: ap.pop(sym, None); return True
+    cd = STATE.setdefault("prop_cd", {})
+    if cd.get(sym, 0) > now or len(prop_pending()) >= PROPOSAL_MAX_PENDING: return False
+    base = sym.split("/")[0]
+    if kind == "new": verdict, note, n = "UPTREND", "new token: no history to check, high risk", 0
+    else:
+        win = STATE.setdefault("prop_win", {"t": 0, "n": 0})
+        if now - win["t"] > 120: win.update(t=now, n=0)
+        if win["n"] >= PROPOSAL_CHECKS_PER_SCAN: return False          # limit AI calls per scan round
+        win["n"] += 1
+        x = entry_timing(sym, None, force=True); verdict, note, n = trend_check(sym, x)
+    if verdict != "UPTREND":
+        cd[sym] = now + KNIFE_COOLDOWN_MIN * 60
+        _scan_note("prop", f"dropped {base} ({KIND_NAME.get(kind, kind)}): {note}"); log(f"approval: dropped {sym} {kind}: {note}")
+        return False
+    _PROP_N[0] += 1; pid = f"{int(now) % 100000}{_PROP_N[0]}"
+    PROP[pid] = {"id": pid, "sym": sym, "coin": base, "kind": kind, "t": now, "state": "pending"}; cd[sym] = now + PROPOSAL_COOLDOWN_H * 3600
+    for k_ in [k for k, v in PROP.items() if now - v["t"] > 6 * 3600]: PROP.pop(k_, None)
+    send_alert(f"🔔 TRADE PROPOSAL: {base}/USDT\nStrategy: {KIND_NAME.get(kind, kind)}\n{info}\nAI check: {note}\nThe bot sets size and stop itself. Press YES to buy or NO to skip (valid {PROPOSAL_TTL_MIN} min).", layer="alert")
+    return False
+
+def _bought(sym): return any(p["symbol"] == sym for p in get_positions())
+
+def prop_answer(yes, pid):
+    p = PROP.get(pid)
+    if not p or p["state"] != "pending": send_alert("That proposal is no longer open.", layer="alert"); return
+    coin, sym = p["coin"], p["sym"]
+    if time.time() - p["t"] > PROPOSAL_TTL_MIN * 60: p["state"] = "expired"; send_alert(f"⌛ Proposal for {coin} expired. Nothing bought.", layer="alert"); return
+    if not yes: p["state"] = "no"; send_alert(f"❌ NO: {coin} skipped. Nothing bought.", layer="alert"); return
+    p["state"] = "yes"
+    if not p["kind"] == "new":
+        try:
+            x = entry_timing(sym, None, force=True); fl = verdict_flag(x, x.get("change24"))
+            if fl: send_alert(f"⛔ {coin} dropped: it is now {fl}. Nothing bought.", layer="alert"); return
+        except Exception: pass
+    send_alert(f"✅ YES: buying {coin} now…", layer="alert")
+    _L.ctx = "scan"; _L.only = sym
+    try:
+        if p["kind"] == "new": open_new_token(sym, NEW_BUY_USDT, auto=True)
+        else:
+            STATE.setdefault("approved", {})[sym] = time.time() + 300; STATE["newstrat_last"] = 0
+            for fn in ((scan_and_buy,) if p["kind"] == "pullback" else (scan_and_buy_momentum,) if p["kind"] == "momentum" else (scan_new_strategies,)):
+                try: fn()
+                except Exception as e: log(f"approved buy {sym}: {str(e)[:80]}")
+            if not _bought(sym):
+                for fn in (scan_and_buy, scan_and_buy_momentum, scan_new_strategies):      # the exact strategy may not fire again: let any strategy take the approved coin
+                    try: STATE["newstrat_last"] = 0; fn()
+                    except Exception: pass
+                    if _bought(sym): break
+            STATE.get("approved", {}).pop(sym, None)
+        if not _bought(sym): send_alert(f"⚠️ {coin}: approved, but it no longer meets the buying rules (or funds / limits stop it). Nothing bought.", layer="alert")
+    except Exception as e: send_alert(f"❌ {coin} approved but not bought: {str(e)[:150]}", layer="alert")
+    finally: _L.only = None; _L.ctx = "out"
+
+def manual_off(what):
+    """Approval mode: you do not place manual buys or sells (the bot proposes, you approve). DCA into a held position stays open."""
+    if not APPROVAL_MODE: return False
+    send_alert(f"🔒 Manual {what} is off while approval mode is on. The bot finds trades and asks you YES/NO; you can DCA into a position you hold (dca COIN 5). "
+               "Emergency: /break sells everything. Settings ▸ Auto-trading ▸ Ask me YES/NO turns approval mode off.", layer="out"); return True
+
 # ---------------- BREAKOUT and OVERSOLD-BOUNCE STRATEGIES ----------------
 def verdict_flag(x, c24):
     """Why a coin must not be bought / held by the bot: 'OVERBOUGHT', 'FALLING KNIFE' or 'SELL'. None = fine (or not enough data)."""
@@ -2501,7 +2635,7 @@ def verdict_exit_pass():
             if (p.get("kind") or "pullback") == "manual": continue
             if time.time() - int(p.get("opened_at") or 0) < VERDICT_EXIT_MIN_MIN * 60: continue
             x = entry_timing(p["symbol"], None, force=True); fl = verdict_flag(x, x.get("change24"))
-            if fl:
+            if fl and fl != "OVERBOUGHT":        # overbought = a winner running hot: the trailing stop handles it, it is not sold early
                 send_alert(f"🧭 VERDICT EXIT: {p['symbol']} is now {fl} (RSI {x['rsi']:.0f}, 24H {x['change24']:+.1f}%). Selling.", layer="alert")
                 exit_position(p, 0, f"VERDICT EXIT ({fl})")
         except Exception as e: log(f"verdict exit {p.get('symbol')}: {str(e)[:80]}")
@@ -2631,6 +2765,7 @@ def scan_new_strategies():
             sl_pct = (price - sl) / price * 100
             if sl_pct < 0.6 or sl_pct > MOMENTUM_MAX_STOP_PCT: continue
             if (tp1 - price) / price * 100 / sl_pct < 1.2: continue
+            if not gate_auto(kind, sym, f"Price {price:.6g} · stop {sl_pct:.1f}% below · target +{(tp1 - price) / price * 100:.1f}%\n{detail}"): continue
             if _open_new_kind(sym, price, sl, tp1, trail, kind, ck, cnt, head, detail):
                 _scan_note("ns", f"bought {sym} ({kind})")
                 if b: cb += 1
@@ -2717,9 +2852,18 @@ def market_summary():
     L.append("Bot track record: " + performance_brief()); L.append("Lessons: " + lessons_brief())
     return "\n".join(L)
 
+PREVOTE_FIX_WAIT = _eint("PREVOTE_FIX_WAIT", "90")
 def build_plan():
     """The bot reads the market, lists its strategies, and 3 AIs each vote BUY (use today) or NO. 2 of 3 BUY votes switch a strategy on for the day."""
     STATE["plan_try"] = time.time()
+    try:                                                     # every AI is repaired to its best state BEFORE it is asked to vote
+        box = {}
+        def _fix():
+            try: box["r"] = repair_all(True)
+            except Exception as e: log(f"pre-vote repair: {str(e)[:80]}")
+        th = threading.Thread(target=_fix, daemon=True); th.start(); th.join(PREVOTE_FIX_WAIT)
+        if box.get("r"): _report_repairs(box["r"]); STATE["last_fixai"] = time.time()
+    except Exception as e: log(f"pre-vote repair: {str(e)[:80]}")
     voices = chat_voices()
     if len(voices) < 2: log("strategy vote: fewer than 2 AIs available"); return None
     summary = market_summary(); gens = write_strategies()
@@ -2924,8 +3068,11 @@ def entry_timing(sym, ticker=None, force=False):
         t = ticker or exchange.fetch_ticker(sym)
         candles = exchange.fetch_ohlcv(sym, '1h', limit=35)
         closes = [float(c[4]) for c in candles if c and c[4] is not None]
+        vols = [float(c[5] or 0) for c in candles if c and c[4] is not None and len(c) > 5]
         if len(closes) < 21:
             raise ValueError("insufficient 1h candles")
+        volx = None                                      # recent hourly volume (last 3 candles) against the 20 before them
+        if len(vols) >= 23 and sum(vols[-23:-3]) > 0: volx = (sum(vols[-3:]) / 3) / (sum(vols[-23:-3]) / 20)
         price = float(t.get('last') or closes[-1])
         ma5 = sum(closes[-5:]) / 5
         ma10 = sum(closes[-10:]) / 10
@@ -2945,7 +3092,7 @@ def entry_timing(sym, ticker=None, force=False):
         else:
             label = "NEUTRAL"
             reason = "trend or confirmation incomplete"
-        result = {"label": label, "reason": reason, "rsi": rsi, "extension": extension,
+        result = {"label": label, "reason": reason, "rsi": rsi, "extension": extension, "volx": volx, "sym": sym,
                   "impulse": impulse, "change24": change24, "price": price, "ma5": ma5, "ma10": ma10, "ma20": ma20}
         _ENTRY_TIMING_CACHE[sym] = (time.time(), result)
         return result
@@ -3862,19 +4009,151 @@ def chat_voices():
     if GROQ_KEY: v.append(("⚡ Groq · GPT-OSS", groq_voice(lambda: model_for("gpt", "openai/gpt-oss-20b"), "⚡ Groq · GPT-OSS")))
     return v
 
+CHAT_WORDS = _eint("CHAT_WORDS", "40")
+def _short(ans, words=None):
+    """One short paragraph: markdown and headings removed, cut at ~40 words."""
+    words = words or CHAT_WORDS
+    t = re.sub(r"[*_#`>]+", "", str(ans or "")); t = re.sub(r"\s+", " ", t).strip()
+    w = t.split(" ")
+    return t if len(w) <= words else " ".join(w[:words]).rstrip(",;:") + " …"
+
+def chat_pages():
+    """Pages of the AI layer: page 0 is the welcome/help page, then one page per AI answer."""
+    log_ = STATE.get("chat_log") or []
+    if not log_:
+        return [("", "", "Ask anything about the bot, the market or a coin (type SOL).\nOr give a command:\n  buy SOL 5 · sell SOL 5 · DCA SOL 5\n  positions · trades · plan · pnl\nOne short answer per AI; ◀ ▶ to read them.")]
+    return log_
+
+def chat_view():
+    pg = chat_pages(); n = len(pg); i = min(max(int(STATE.get("chat_page", 0) or 0), 0), n - 1); STATE["chat_page"] = i
+    q, name, text = pg[i]
+    body = (f"You: {q[:90]}\n\n" if q else "") + (f"{name}\n" if name else "") + text[:900]
+    row = []
+    if n > 1: row += [{"text": "◀" if i > 0 else "·", "callback_data": f"cp:{max(i - 1, 0)}"}, {"text": f"{i + 1}/{n}", "callback_data": f"cp:{i}"}, {"text": "▶" if i < n - 1 else "·", "callback_data": f"cp:{min(i + 1, n - 1)}"}]
+    kb = {"inline_keyboard": ([row] if row else []) + [[{"text": "🧹 Clear", "callback_data": "chat:new"}, {"text": "🚪 Exit", "callback_data": "chat:exit"}]]}
+    return f"💬 AI ROOM" + (f" · {i + 1}/{n}" if n > 1 else "") + "\n" + body, kb
+
+def chat_layer(repost=False, text=None):
+    """The third layer: one message at the very bottom, edited in place (or re-sent below the others when they moved)."""
+    with _LAYER_LOCK:
+        t, kb = chat_view()
+        if text: t = text
+        old = kv_get("chat_mid")
+        if str(old or "").isdigit() and not repost:
+            r = tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(old), "text": t[:4000], "reply_markup": kb}, quiet=True)
+            if r.get("ok") or "not modified" in str(r.get("description", "")): return
+        mid = raw_send(t, kb, silent=True)
+        if mid:
+            kv_set("chat_mid", mid)
+            if str(old or "").isdigit(): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
+
+def _repost_chat():
+    if STATE.get("chat_mode"):
+        try: chat_layer(repost=True)
+        except Exception as e: log(f"chat repost: {e}")
+
+def chat_enter():
+    STATE["chat_mode"] = True; STATE["chat_page"] = 0
+    chat_layer(repost=True)
+
+def chat_exit():
+    STATE["chat_mode"] = False
+    with _LAYER_LOCK:
+        old = kv_get("chat_mid"); kv_set("chat_mid", "")
+        if str(old or "").isdigit(): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
+
+def db_view():
+    """What the AIs can see of the bot's database: positions, recent trades, results per strategy, today's plan."""
+    L = []
+    try:
+        pos = get_positions(); L.append("DB positions: " + ("; ".join(f"{p['symbol']} {p.get('kind') or 'pullback'} qty {float(p['quantity']):.6g} entry {float(p['entry_price']):.6g} stop {float(p['stop_loss']):.6g}" for p in pos) or "none"))
+        c = conn()
+        tr = [dict(r) for r in c.execute("SELECT * FROM trades ORDER BY ts DESC LIMIT 8")]
+        L.append("DB last trades: " + ("; ".join(f"{r['symbol'].split('/')[0]} {r['pnl']:+.2f} ({str(r['reason'])[:14]})" for r in tr) or "none"))
+        st = []
+        for k in ("pullback", "momentum", "breakout", "bounce", "verdict", "ai"):
+            rr = [r[0] for r in c.execute("SELECT pnl FROM trades WHERE kind=? ORDER BY ts DESC LIMIT 20", (k,)).fetchall()]
+            if rr: st.append(f"{k} {len(rr)} trades net {sum(rr):+.2f} wins {sum(1 for x in rr if x > 0)}")
+        c.close(); L.append("DB results by strategy: " + ("; ".join(st) or "no closed trades yet"))
+    except Exception as e: L.append(f"DB read problem: {str(e)[:60]}")
+    try: L.append("Today's strategies: " + " ".join(plan_text().split("\n")[:1])[:200])
+    except Exception: pass
+    ms = STATE.get("mk_stats")
+    if ms: L.append(f"Market: {str(ms)[:300]}")
+    return "\n".join(L)
+
+def coin_facts(text):
+    """Live facts for coins named in a chat message (max 2): price, 1H and 4H picture, verdict and block flag."""
+    out = []
+    for w in dict.fromkeys(re.findall(r"[A-Za-z0-9]{2,10}", str(text))):
+        b = w.upper()
+        if b in STABLES or len(out) >= 2: continue
+        sym = f"{b}/USDT"
+        try:
+            if sym not in exchange.markets or is_stock_token(b): continue
+            x = entry_timing(sym, None, force=True); d, why = coin_verdict(x, x.get("change24")); fl = verdict_flag(x, x.get("change24")); t4 = x.get("tf4")
+            out.append(f"{b}: price {x['price']:.6g}, 1H RSI {x['rsi']:.0f} MA5 {x['ma5']:.6g} MA10 {x['ma10']:.6g}, 24H {x['change24']:+.1f}%, volume x{(x.get('volx') or 0):.1f}"
+                       + (f", 4H RSI {t4['rsi4']:.0f}" if t4 and t4.get("rsi4") is not None else "") + f", verdict {d} ({why})" + (f", BUYING BLOCKED: {fl}" if fl else ""))
+        except Exception: continue
+    return "\n".join(out)
+
+_TRADE_RE = re.compile(r"^\s*(buy|sell|dca|add)\s+\$?([a-z][a-z0-9]{1,9})(?:\s*/\s*usdt)?(?:\s+\$?([0-9][0-9.,]*%?|all|max))?\s*$", re.I)
+_TRADE_SKIP = {"LIST", "ALL", "COINS", "COIN", "TOKENS", "TOKEN", "AND", "VERDICT", "VERDICTS", "WATCH", "HOLD", "SELL", "BUY"}
+def parse_trade_text(raw):
+    """'buy SOL 5' / 'sell SOL 5' / 'sell SOL all' / 'DCA SOL 5' typed in the box -> (action, COIN, amount text or None); None for anything else."""
+    m = _TRADE_RE.match(str(raw or ""))
+    if not m or m.group(2).upper() in _TRADE_SKIP: return None
+    a = m.group(1).lower(); return ("buy" if a == "add" else a), m.group(2).upper(), (m.group(3) or "").lower().replace(",", "") or None
+
+def trade_text(tc, raw=""):
+    """Run a typed trade command. Goes through the same checks as the buttons: blocked when the verdict is falling knife / SELL / overbought."""
+    act, coin, amt = tc; sym = f"{coin}/USDT"; note = ""
+    try:
+        if act in ("buy", "dca"):
+            if not amt: note = f"Add the amount, for example: {act} {coin} 5"
+            else:
+                v = float(amt)
+                if not math.isfinite(v) or v <= 0: raise ValueError("Amount must be a positive USDT value")
+                held = any(p["symbol"] == sym for p in get_positions())
+                if act == "dca" and not held: note = f"You hold no {coin} position, so there is nothing to DCA into. Use: buy {coin} {amt}"
+                else:
+                    if APPROVAL_MODE and not held:                      # your own find: the AIs check it first. Uptrend = the bot buys, anything else = blocked
+                        if STATE.get("chat_mode"): chat_layer(text=f"💬 AI ROOM\nYou: {coin}\n\n⏳ AIs are checking {coin}…")
+                        x = entry_timing(sym, None, force=True); verdict, why, n_ = trend_check(sym, x)
+                        if verdict != "UPTREND":
+                            send_alert(f"⛔ BUY BLOCKED by the AI check: {coin}/USDT is {verdict.replace('KNIFE', 'a falling knife')}.\n{why}\nNothing bought.", layer="alert")
+                            raise StopIteration(f"⛔ Blocked: {why}")
+                        send_alert(f"✅ AI check passed for {coin}/USDT: {why}. Buying ${v:g}.", layer="alert"); _L.approved = True
+                    try: note = ("✅ Order sent. Result is in the Alerts layer." if execute_manual_buy(sym, v) else "⛔ Not bought. Reason is in the Alerts layer.")
+                    finally: _L.approved = False
+        else:
+            if not any(p["symbol"] == sym for p in get_positions()): note = f"You hold no {coin} position."
+            else: sell_command(f"{coin} {amt}" if amt else coin); note = "Sell request sent. Result is in the Alerts layer." if amt else "Pick the amount on the Output layer."
+    except StopIteration as e: note = str(e)
+    except Exception as e:
+        note = f"❌ {act.upper()} {coin} not executed: {str(e)[:160]}"; send_alert(note, layer="out")
+    if STATE.get("chat_mode"):
+        STATE.setdefault("chat_log", []).append((raw or f"{act} {coin} {amt or ''}".strip(), "🛠 Command", note)); del STATE["chat_log"][:-30]; STATE["chat_page"] = len(STATE["chat_log"]) - 1; chat_layer()
+    elif note.startswith(("Add the", "You hold")): send_alert(note, layer="out")
+
 def chat_room(text):
     voices = chat_voices()
-    if not voices: send_alert("No AI key set."); return
-    system = ("You are one of three AIs in the owner's crypto trading control room. You can SEE the whole bot live (snapshot below): account, positions, scans, audit, errors, AI health. "
-              "Answer briefly and use the real numbers. For buy/sell/hold use: My lean, For, Against. Never promise profit; advisory only. You cannot trade or edit code. "
+    if not voices: STATE["chat_log"] = (STATE.get("chat_log") or []) + [(text, "", "No AI key set.")]; chat_layer(); return
+    chat_layer(text=f"💬 AI ROOM\nYou: {text[:90]}\n\n⏳ asking {len(voices)} AIs…")
+    facts = coin_facts(text)
+    system = ("You are one of three AIs in the owner's crypto trading control room. You can SEE the bot live (snapshot and database view below) and the coins named. "
+              f"Answer ALONE in at most {CHAT_WORDS} words, one short paragraph, with real numbers. Do not talk to or about the other AIs. For buy/sell/hold give: lean, one reason, one risk. "
+              "Buying is blocked by the bot when a coin's verdict is FALLING KNIFE, SELL or OVERBOUGHT; a BUY verdict needs 1H and 4H both up with normal volume. "
+              "The bot finds trades itself and asks the owner YES/NO; the owner may only DCA into held coins by typing 'DCA COIN 5' (manual sell is off; a buy of the owner's own find, typed as 'buy COIN 5', is checked by the AIs first and blocked unless it is an uptrend); you advise only. Never promise profit. "
               "If a safe system fix would help, end with a line 'ACTION: NAME' using only: " + ", ".join(SAFE_ACTIONS) + ". Otherwise add no ACTION line.\n"
-              f"{ARCH_KNOWLEDGE}\nLIVE SNAPSHOT:\n{snapshot_cached()}")
+              f"{ARCH_KNOWLEDGE}\nLIVE SNAPSHOT:\n{snapshot_cached()}\n{db_view()}" + (f"\nCOINS ASKED ABOUT (live):\n{facts}" if facts else ""))
     try: tg_api("sendChatAction", {"chat_id": TG_CHAT_ID, "action": "typing"})
     except Exception: pass
+    hist = STATE.setdefault("chat_h", {})
     def ask(name, fn):
         t0 = time.time()
         try:
-            msgs = [{"role": "system", "content": system}] + STATE["chat"][-10:] + [{"role": "user", "content": text}]
+            msgs = [{"role": "system", "content": system}] + hist.get(name, [])[-6:] + [{"role": "user", "content": text}]     # each AI sees only its own earlier answers
             r = fn(msgs) or None; ai_note(name, bool(r), (time.time() - t0) * 1000, None if r else "empty reply")
             return (name, r, None)
         except Exception as e: ai_note(name, False, err=e); return (name, None, _friendly_err(e)[:120])
@@ -3882,18 +4161,19 @@ def chat_room(text):
     with CtxPool(max_workers=len(voices)) as ex:
         futures = [ex.submit(ask, name, fn) for name, fn in voices]
         for i, f in enumerate(futures): results[i] = f.result()
-    new = [{"role": "user", "content": text}]; votes = []
-    for i, (name, ans, err) in enumerate(results):
-        if err: note_error("chat", err); send_alert(f"💬 {name}\n⚠️ {err}")
+    votes = []; first = len(STATE.get("chat_log") or [])
+    for name, ans, err in results:
+        if err: note_error("chat", err); STATE.setdefault("chat_log", []).append((text, name, "⚠️ " + err))
         else:
             acts = [x.upper() for x in re.findall(r"ACTION:\s*\**\s*([A-Za-z_]+)", ans, re.I)]; votes.append(acts)
-            ans = re.sub(r"ACTION:\s*\**\s*[A-Za-z_]+\**", "", ans, flags=re.I).strip()
-            kb = inline([[("🧹 Clear", "chat:new")]]) if i == len(voices) - 1 else None
-            send_alert(f"💬 {name}\n{ans[:3500]}", kb)
-            new.append({"role": "assistant", "content": f"[{name}] {ans[:1200]}"})
-    STATE["chat"] = (STATE["chat"] + new)[-12:]
+            ans = _short(re.sub(r"ACTION:\s*\**\s*[A-Za-z_]+\**", "", ans, flags=re.I))
+            STATE.setdefault("chat_log", []).append((text, name, ans))
+            h = hist.setdefault(name, []); h += [{"role": "user", "content": text}, {"role": "assistant", "content": ans}]; del h[:-8]
+    cut = max(0, len(STATE["chat_log"]) - 30); del STATE["chat_log"][:cut]
+    STATE["chat_page"] = min(max(0, first - cut), len(STATE["chat_log"]) - 1) if STATE["chat_log"] else 0      # opens on the first answer to this question
+    chat_layer()
     acts = _vote_actions(votes)
-    if acts: send_alert("🔧 AIs agreed on a safe fix:\n" + "\n".join(do_action(a) for a in acts))
+    if acts: send_alert("🔧 AIs agreed on a safe fix:\n" + "\n".join(do_action(a) for a in acts), layer="alert")
 
 # ---------------- MANUAL TRADE ADVISORY + EXECUTION ----------------
 ADVICE_TTL = _eint("ADVICE_TTL", "900")
@@ -3940,6 +4220,7 @@ def execute_manual_buy(sym, amount_usdt=None):
         if sym not in exchange.markets or not exchange.markets[sym].get("active", True):
             raise ValueError(f"{sym} is not an active exchange market")
         cur = next((p for p in get_positions() if p["symbol"] == sym), None)
+        if APPROVAL_MODE and not cur and not getattr(_L, "approved", False): raise ValueError("buying here is off in approval mode. Type: buy COIN 5 (the AIs check it first), or wait for the bot's YES/NO proposals. DCA into a held coin works directly")
         if not cur and len(get_positions()) >= MAX_OPEN_POSITIONS:
             raise ValueError(f"Maximum open positions reached ({MAX_OPEN_POSITIONS})")
         t = exchange.fetch_ticker(sym); price = float(t.get("last") or 0)
@@ -3947,6 +4228,12 @@ def execute_manual_buy(sym, amount_usdt=None):
         # A manual order is blocked only when 1h RSI confirms overbought conditions.
         # Missing/insufficient candle data is not treated as proof of overbought.
         timing = entry_timing(sym, t, force=True)
+        flag = verdict_flag(timing, timing.get("change24"))
+        if flag:
+            advice, advice_reason = manual_ai_comment(sym, t)
+            send_alert(f"⛔ BUY BLOCKED: {sym} verdict is {flag}\nRSI {float(timing['rsi']):.0f} · 24H {float(timing.get('change24') or 0):+.1f}% · price {price:.8g}\n"
+                       f"AI view: {advice} — {advice_reason}\nThis block also applies to DCA. Wait until the verdict is no longer {flag}.", layer="alert")
+            return False
         rsi_value = timing.get("rsi")
         if rsi_value is not None and float(rsi_value) >= MANUAL_OVERBOUGHT_RSI:
             advice, advice_reason = manual_ai_comment(sym, t)
@@ -4038,8 +4325,9 @@ def keyboard():
 
 # ---- editable settings (saved in the database, applied live, always inside safe limits) ----
 CFG = {   # key: (label, global name, step, min, max, type)
-    "sl": ("Stop-loss %", "STOP_LOSS_PCT", 0.25, 0.5, 5.0, float), "tp1": ("Take-profit 1 %", "TP1_PCT", 0.25, 1.0, 10.0, float),
-    "tps": ("TP1 sell share", "TP1_SELL_FRACTION", 0.1, 0.1, 1.0, float), "trail": ("Trailing stop %", "TRAIL_PCT", 0.25, 0.3, 5.0, float),
+    "sl": ("Stop-loss %", "STOP_LOSS_PCT", 0.5, 0.5, 10.0, float), "tp1": ("Take-profit 1 %", "TP1_PCT", 0.5, 1.0, 20.0, float),
+    "approve": ("Ask me YES/NO before auto-buys (manual buy/sell off, DCA only)", "APPROVAL_MODE", 0, 0, 1, bool),
+    "tps": ("TP1 sell share", "TP1_SELL_FRACTION", 0.1, 0.1, 1.0, float), "trail": ("Trailing stop %", "TRAIL_PCT", 0.5, 0.3, 8.0, float),
     "risk": ("Risk per trade %", "RISK_PER_TRADE_PCT", 0.1, 0.1, 2.0, float), "maxtrade": ("Max trade % of equity", "MAX_TRADE_PCT_OF_EQUITY", 5.0, 5.0, 40.0, float), "daypct": ("Amount per trade % of day-start portfolio", "DAY_TRADE_PCT", 1.0, 1.0, 50.0, float),
     "maxpos": ("Max open positions", "MAX_OPEN_POSITIONS", 1, 1, 20, int), "dll": ("Daily loss limit %", "DAILY_LOSS_LIMIT_PCT", 0.5, 0.5, 5.0, float),
     "conf": ("Min AI confidence", "BUY_MIN_CONF", 5, 50, 90, int), "mdef": ("Manual buy default $", "MANUAL_DEFAULT_USDT", 5.0, 5.0, 100.0, float),
@@ -4078,7 +4366,7 @@ def set_profile(name):
         typ = CFG[k][5]; val = typ(v); globals()[CFG[k][1]] = val; kv_set("cfg:" + k, val)
     log(f"profile -> {name}")
 CFG_GROUPS = {   # menu item: (title, keys, note)
-    "auto": ("🤖 AUTO-TRADING", ["pb", "mo", "moauto", "bo", "bn", "vb", "council", "vblock", "vexit"], "Turn each automatic strategy on or off."),
+    "auto": ("🤖 AUTO-TRADING", ["approve", "pb", "mo", "moauto", "bo", "bn", "vb", "council", "vblock", "vexit"], "Turn each automatic strategy on or off."),
     "manual": ("🖐 MANUAL TRADING", ["mdef", "mrsi"], "Default size for /buy and the RSI above which a manual buy is blocked."),
     "risk": ("🛡 RISK MANAGEMENT", ["risk", "maxtrade", "maxpos", "dll"], "How much the bot may risk."),
     "sl": ("🛑 STOP-LOSS", ["sl", "trail"], "Applies to NEW positions; open ones keep their stops."),
@@ -4101,6 +4389,12 @@ def _cfg_fmt(k):
     return f"{v}" if CFG[k][5] is int else f"{float(v):g}"
 
 def apply_settings():
+    try:
+        if kv_get("mig_v73") != "1":               # one-time: the old 1.5% stop / 2.5% target / 1% trail only if you had never changed them
+            for k_, old_, new_ in (("sl", "1.5", "4"), ("tp1", "2.5", "5"), ("trail", "1.0", "2.5")):
+                if kv_get("cfg:" + k_) in (None, old_, str(float(old_)), "1"): kv_set("cfg:" + k_, new_)
+            kv_set("mig_v73", "1")
+    except Exception: pass
     try:
         if kv_get("mig_maxpos20") != "1":          # one-time: raise the saved limit to 20 (you can lower it again in Setting > Position Limits)
             kv_set("cfg:maxpos", "20"); kv_set("mig_maxpos20", "1")
@@ -4282,12 +4576,14 @@ def cancel_orphans():
     return n
 
 def sell_menu(mid=None):
+    if manual_off("selling"): return
     pos = get_positions()
     if not pos: show("💸 SELL\nNo open positions to sell.", inline([[("🔙 Tool", "m:tool")]]), None, mid); return
     rows = [[(f"💸 {p['symbol'].split('/')[0]}", f"sl:{p['symbol'].split('/')[0]}")] for p in pos] + [[("🔙 Tool", "m:tool")]]
     show("💸 SELL\nPick a position to sell at market (its stop order is cancelled first).", inline(rows), None, mid)
 
 def sell_confirm(base, mid=None):
+    if manual_off("selling"): return
     p = next((x for x in get_positions() if x["symbol"] == f"{base}/USDT"), None)
     if not p: show("💸 SELL\nThat position is no longer open.", inline([[("🔙 Sell", "m:sell")]]), None, mid); return
     try: val = float(p['quantity']) * float(exchange.fetch_ticker(p["symbol"])["last"])
@@ -4301,6 +4597,7 @@ def sell_confirm(base, mid=None):
 
 def sell_do(base, pct=100.0, usdt=None):
     """Sell all or part of a tracked position at market. The part that stays keeps its stop-loss (re-placed for the smaller size)."""
+    if manual_off("selling"): return
     p = next((x for x in get_positions() if x["symbol"] == f"{base}/USDT"), None)
     if not p: send_alert("Position is no longer open.", layer="alert"); return
     try:
@@ -4340,7 +4637,7 @@ def buy_menu(mid=None):
     cands = [r["sym"].split("/")[0] for r in (STATE.get("momentum") or []) if _is_buy_advice(r) and r["sym"] not in held][:5]
     rows = [[(f"🛒 {b}", f"bz:{b}") for b in cands[i:i + 3]] for i in range(0, len(cands), 3)] + [[("🔙 Tool", "m:tool")]]
     show("🛒 MANUAL BUY\n" + ("Coins the scanner currently likes:" if cands else "No coin has buy advice right now.") +
-         "\nFor any other coin type /buy COIN AMOUNT (e.g. /buy SOL 10).\nBlocked when 1h RSI is overbought.", inline(rows), None, mid)
+         "\nFor any other coin type /buy COIN AMOUNT (e.g. /buy SOL 10).\nBlocked when 1h RSI is overbought." + ("\n🔒 Approval mode: type buy COIN 5 in the box (or Ask AI). The AIs check it: uptrend = bought, otherwise blocked. The bot also proposes trades for YES/NO." if APPROVAL_MODE else ""), inline(rows), None, mid)
 
 def buy_amount(base, mid=None):
     amts = sorted({float(day_amount() or MANUAL_DEFAULT_USDT), 5.0, 10.0, 20.0})
@@ -4651,13 +4948,41 @@ def market_filter(f, mid=None):
         show(f"🧭 <b>FILTER</b> · {len(out)} found\n{cond}\n<pre>{html.escape(head + chr(10) + body)}</pre>\n🟢 early  🟡 neutral  🔴 late  ★ you hold it\nChecked {len(tm)} of the top {len(uni)} Bitget tokens (stocks/ETFs excluded). Type a coin for its full check.", back, "HTML", mid)
     except Exception as e: show(f"🧭 filter: ❌ {str(e)[:120]}", back, None, mid)
 
+VERDICT_MIN_VOLX = _efloat("VERDICT_MIN_VOLX", "1.0")
+_TF4 = {}
+def tf4_data(sym):
+    """4-hour picture of a coin: price, MA5, MA10 and RSI on 4H candles (cached 5 min). None when it cannot be read."""
+    c = _TF4.get(sym)
+    if c and time.time() - c[0] < 300: return c[1]
+    try:
+        cl = [float(k[4]) for k in exchange.fetch_ohlcv(sym, '4h', limit=30) if k and k[4] is not None]
+        d = {"p4": cl[-1], "m5_4": sum(cl[-5:]) / 5, "m10_4": sum(cl[-10:]) / 10, "rsi4": rsi_wilder(cl)} if len(cl) >= 15 else None
+    except Exception: d = None
+    _TF4[sym] = (time.time(), d); return d
+
+def buy_confirm(x):
+    """STRICT BUY test, all must hold: 1H (price > MA5 > MA10 > MA20, RSI 48-62, not stretched), volume at least average, and 4H agrees (price > MA5 > MA10, RSI 45-68).
+    Returns (ok, why). x["tf4"] is filled in for display."""
+    if x.get("label") != "EARLY": return False, "1H not an early uptrend"
+    vx = x.get("volx")
+    if vx is None or round(vx, 2) < VERDICT_MIN_VOLX: return False, f"volume too thin (x{vx:.1f} of normal)" if vx is not None else "no volume data"
+    t4 = tf4_data(x.get("sym") or "") if x.get("sym") else None
+    if t4: x["tf4"] = t4
+    if not t4: return False, "4H chart not available"
+    r4 = t4.get("rsi4")
+    if r4 is None or not (45 <= r4 <= 68): return False, f"4H RSI {r4:.0f} outside 45-68" if r4 is not None else "4H RSI unknown"
+    if not (t4["p4"] > t4["m5_4"] > t4["m10_4"]): return False, "4H trend not up (price > MA5 > MA10 needed)"
+    return True, f"1H and 4H both up, RSI {x.get('rsi', 0):.0f}/{r4:.0f}, volume x{vx:.1f}"
+
 def coin_verdict(x, change24):
     """Rule verdict from the 1h data: (BUY|SELL|HOLD|WATCH, short reason). No AI call, so hundreds of coins can be checked."""
     rsi, p, m5, m10 = x.get("rsi"), x.get("price"), x.get("ma5"), x.get("ma10")
     if rsi is None or p is None or m5 is None or m10 is None: return None, "not enough data"
     if p < m5 < m10 and rsi < 45: return "SELL", "falling: price under MA5 under MA10, weak RSI"
     if rsi >= 75: return "SELL", "overheated, RSI 75 or more: take profit"
-    if x.get("label") == "EARLY": return "BUY", "uptrend building, not stretched"
+    if x.get("label") == "EARLY":
+        ok, why = buy_confirm(x)
+        return ("BUY", why) if ok else ("WATCH", "1H looks early but not confirmed: " + why)
     if x.get("label") == "LATE": return "WATCH", "already stretched: wait for a pullback"
     if rsi <= 35: return "WATCH", "oversold: wait for a bounce to show"
     if p > m5 > m10: return "WATCH", "trend up but not confirmed yet"
@@ -4695,8 +5020,9 @@ def verdict_query(f, mid=None):
             if not rows: out.append("Nothing right now."); continue
             for b, p, c, r, x, vol, why in rows:
                 term, tw = coin_term(b)
-                out += ["", f"{'★ ' if b in held else ''}{b} — {v} · {term} TERM", f"Price ${_px(p)}", f"RSI {r:.0f}" + f" · MA5 {_px(x['ma5'])} · MA10 {_px(x['ma10'])}", f"24H {c:+.1f}% · Vol {vol / 1e6:.1f}M", f"Why: {why}", f"Term: {tw}"]
-        out.append("\nVerdict is a rule on the 1h chart (no AI). Term is from the daily chart. ★ you hold it. Advisory only.")
+                out += ["", f"{'★ ' if b in held else ''}{b} — {v} · {term} TERM", f"Price ${_px(p)}", f"1H RSI {r:.0f}" + f" · MA5 {_px(x['ma5'])} · MA10 {_px(x['ma10'])}", *([f"4H RSI {x['tf4']['rsi4']:.0f} · MA5 {_px(x['tf4']['m5_4'])} · MA10 {_px(x['tf4']['m10_4'])}"] if x.get("tf4") and x["tf4"].get("rsi4") is not None else []),
+                                                                       f"24H {c:+.1f}% · Vol {vol / 1e6:.1f}M" + (f" · now x{x['volx']:.1f} of normal" if x.get("volx") is not None else ""), f"Why: {why}", f"Term: {tw}"]
+        out.append("\nBUY needs 1H + 4H both up, RSI in range and normal volume (no AI). Term is from the daily chart. ★ you hold it. Advisory only.")
         txt = "\n".join(out)
         if len(txt) > 3900: txt = txt[:3850].rsplit("\n", 1)[0] + "\n… (shortened: add a smaller number, e.g. buy 5)"
         show(txt, back, None, mid)
@@ -4874,8 +5200,7 @@ def handle_command(txt):
     elif cmd == "/sell": sell_command(arg.strip())
     elif cmd == "/momentum": show(momentum_text(), momentum_kb())
     elif cmd == "/chat":
-        if STATE.get("chat_mode"): STATE["chat_mode"] = False; send_alert("🚪 Left chat room.")
-        else: STATE["chat_mode"] = True; send_alert("💬 CHAT ROOM — you're in.\nPress 💬 Chat again to leave.")
+        chat_exit() if STATE.get("chat_mode") else chat_enter()
     elif cmd in ("/newchat", "/clearchat"): clear_chat()
     elif cmd == "/stats": send_alert(stats_text())
     elif cmd == "/gates": send_alert(gates_text())
@@ -4942,6 +5267,8 @@ def handle_command(txt):
         t = exchange.fetch_ticker(sym); decision, reason = manual_ai_comment(sym, t)
         send_alert(f"🧠 AI ADVICE: {sym} — {decision}\n{reason}\nAdvisory only; no trade was placed.")
     elif not raw.startswith("/") and len(raw) >= 2:
+        tc = parse_trade_text(raw)
+        if tc: trade_text(tc, raw); return
         if STATE.get("chat_mode"):
             _L.ctx = "chat"; chat_room(raw)
         else:
@@ -4960,7 +5287,7 @@ def _claim_display(mid):
     # only a tap on the real output-layer message may edit it; stale older ones are deleted
     if not mid: return None
     mid = int(mid)
-    if str(mid) in (str(kv_get("alert_mid")), str(kv_get("kb_mid"))) or mid in set(_ids_get("chat_ids")): return None
+    if str(mid) in (str(kv_get("alert_mid")), str(kv_get("kb_mid")), str(kv_get("chat_mid"))) or mid in set(_ids_get("chat_ids")): return None
     cur = kv_get("disp_mid")
     if not cur: kv_set("disp_mid", mid); return mid
     if str(mid) == str(cur): return mid
@@ -4968,6 +5295,14 @@ def _claim_display(mid):
     return None
 
 def handle_callback(data, mid=None):
+    if data.startswith("pa:"):                               # YES / NO on a trade proposal
+        try: _, a_, pid = data.split(":"); prop_answer(a_ == "y", pid)
+        except Exception as e: log(f"proposal answer: {e}")
+        return
+    if data.startswith("cp:"):                               # browse the AI chat layer
+        try: STATE["chat_page"] = int(data[3:]); chat_layer()
+        except Exception as e: log(f"chat page: {e}")
+        return
     if data.startswith("ap:") and mid:                       # browse the Alerts layer (older / newer)
         try: alert_page(int(data[3:]), mid)
         except Exception as e: log(f"alert page: {e}")
@@ -5020,6 +5355,7 @@ def _handle_callback(data, mid, use):
             show(analyze_coin(sym), inline([[("🔙 Buy", "m:buy"), ("💼 Portfolio", "pf:r")]]), None, use)
     elif data == "moms": show(momentum_text(), momentum_kb(), None, use)
     elif data == "chat:new": clear_chat()
+    elif data == "chat:exit": chat_exit()
     elif data == "al:clear":
         kv_set("alert_ring", "[]")
         if mid: tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": "🔔 ALERTS\nCleared.", "reply_markup": alert_kb()}, quiet=True)
@@ -5034,8 +5370,7 @@ def _run_cmd_bg(text, mid=None):
     try:
         low = text.strip().lower(); is_cmd = low.startswith("/") or low in BUTTONS or low in ("next", "prev")
         if mid:
-            if STATE.get("chat_mode") and not is_cmd and len(low) >= 2: track_chat(mid)   # your chat text: deleted by Clear chat
-            else: _bg(tg_api, "deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, True)   # the typed command vanishes at once (in parallel)
+            _bg(tg_api, "deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, True)   # the typed command vanishes at once (in parallel)
         full = BUTTONS.get(low, low); cmd = full.partition(" ")[0]
         bare_coin = (not is_cmd) and (not STATE.get("chat_mode")) and 2 <= len(low) <= 10 and low.isalnum()
         qi = None if (is_cmd or STATE.get("chat_mode")) else market_intent(low)
@@ -5256,6 +5591,7 @@ def newtok_poll():
             fails = newtok_gate(b, x, d); d["skip"] = "; ".join(fails)[:160]
             if not fails:
                 d["bought"] = 1
+                if not gate_auto("new", f"{b}/USDT", f"Price {float(x['last']):.8g} · 24h volume ${float(x.get('quoteVolume') or 0):,.0f}"): continue
                 try: open_new_token(f"{b}/USDT", NEW_BUY_USDT, auto=True)
                 except UntradableError as e: send_alert(f"🚫 NEW TOKEN SKIPPED {b}/USDT: {e}", layer="alert")
                 except Exception as e: send_alert(f"❌ NEW-TOKEN AUTO-BUY FAILED {b}/USDT: {str(e)[:160]}", layer="alert")
@@ -5315,6 +5651,8 @@ def run_bot():
         STATE["day_thread"] = threading.Thread(target=_day_loop, daemon=True); STATE["day_thread"].start()
     if not (STATE.get("newtok_thread") and STATE["newtok_thread"].is_alive()):
         STATE["newtok_thread"] = threading.Thread(target=_newtok_loop, daemon=True); STATE["newtok_thread"].start()
+    if STATE.get("boot_recent", 0) >= 3 or STATE.get("boot_why", "").startswith("it was killed"):
+        send_alert(f"♻️ RESTART NOTICE: started {STATE.get('boot_recent', 1)} time(s) in the last hour" + (f"; the last stop: {STATE['boot_why']}" if STATE.get("boot_why") else "") + f". Memory now {_mem_mb()} MB. Your settings and positions are restored from the latest backup.", layer="alert")
     ensure_keyboard(); send_alert(f"🚀 Bot started (v{BOT_VERSION})" + (" in 📝 PAPER MODE (virtual money)" if PAPER["on"] else "") + ". Continuous scanner enabled; top 15 market-cap coins excluded.", layer="alert"); last_scan = 0
     STATE["scan_continuous"] = True
     last_audit = time.time() - AUDIT_SECONDS + min(60, AUDIT_SECONDS); last_doc = time.time() - DOCTOR_SECONDS + min(120, DOCTOR_SECONDS)   # first self-audit one minute after start
@@ -5324,8 +5662,13 @@ def run_bot():
             with LOCK:
                 if PAPER["on"]: paper_tick()
                 manage_positions(); verify_stops()
-                try: verdict_exit_pass()
-                except Exception as e: log(f"verdict exit pass: {str(e)[:80]}")
+                if VERDICT_EXIT and time.time() - STATE.get("vexit_at", 0) >= 120 and not STATE.get("vexit_busy"):
+                    STATE["vexit_busy"] = True
+                    def _vx():
+                        try: verdict_exit_pass()
+                        except Exception as e: log(f"verdict exit pass: {str(e)[:80]}")
+                        finally: STATE["vexit_busy"] = False
+                    threading.Thread(target=_vx, daemon=True).start()
                 if time.time() - STATE.get("manual_ai_review_at", 0) >= 900:
                     threading.Thread(target=review_manual_positions, daemon=True).start()
                 if STATE.pop("force_scan", False): last_scan = 0; STATE["momentum_last_scan"] = 0
@@ -5357,7 +5700,25 @@ def supervisor():
             except Exception as e: log(f"keyboard check err: {e}")
         if HANG_RESTART and time.time() - STATE["hb_engine"] > 600:
             send_alert("🩺 Trading loop hung 10 min; restarting service.")
+            try: kv_set("last_exit", "hang"); backup_now(True)
+            except Exception: pass
             time.sleep(2); os._exit(1)
+
+def _mem_mb():
+    try:
+        for ln in open("/proc/self/status"):
+            if ln.startswith("VmRSS:"): return int(ln.split()[1]) // 1024
+    except Exception: pass
+    return 0
+
+def boot_check():
+    """Tells you WHY the service restarted: normal stop (deploy / Render sleep), crash or memory kill, or a hung loop. Also counts restarts in the last hour."""
+    prev = kv_get("run_flag"); why = kv_get("last_exit") or ""
+    boots = [float(x) for x in (kv_get("boots", "") or "").split(",") if x][-11:] + [time.time()]
+    kv_set("boots", ",".join(f"{x:.0f}" for x in boots)); kv_set("run_flag", "1"); kv_set("last_exit", "")
+    recent = sum(1 for x in boots if time.time() - x < 3600)
+    reason = {"hang": "the trading loop hung", "term": "a normal stop (deploy or Render restart)"}.get(why) or ("it was killed without warning (crash or out of memory)" if prev == "1" else "")
+    return recent, reason
 
 def _note_ping():
     STATE["last_ping"] = time.time(); STATE["pings"] = STATE.get("pings", 0) + 1
@@ -5370,16 +5731,20 @@ def home():
 
 @app.route('/health')
 def health_route():
-    _note_ping(); return {"engine_beat_s": int(time.time() - STATE["hb_engine"]), "telegram_beat_s": int(time.time() - STATE["hb_tg"]), "paused": BOT_PAUSED, "breaker": STATE["breaker"]}
+    _note_ping(); return {"mem_mb": _mem_mb(), "engine_beat_s": int(time.time() - STATE["hb_engine"]), "telegram_beat_s": int(time.time() - STATE["hb_tg"]), "paused": BOT_PAUSED, "breaker": STATE["breaker"]}
 
 if __name__ == "__main__":
     log("=== STARTING APP ===")
     try: db_boot()
     except Exception as e: log(f"db_boot error: {e}")
+    try: STATE["boot_recent"], STATE["boot_why"] = boot_check()
+    except Exception as e: log(f"boot_check: {e}")
     try:
         import signal
         _old_term = signal.getsignal(signal.SIGTERM)
         def _on_term(sig, frm):
+            try: kv_set("run_flag", "0"); kv_set("last_exit", "term")
+            except Exception: pass
             try: log("SIGTERM: final backup"); backup_now(True)
             except Exception: pass
             if callable(_old_term): _old_term(sig, frm)
