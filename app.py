@@ -87,14 +87,14 @@ MOMENTUM_MAX_CANDIDATES = max(30, _eint("MOMENTUM_MAX_CANDIDATES", "200"))
 MOMENTUM_MAX_RSI_1H     = 63.0
 MOMENTUM_MAX_RSI_4H     = 65.0
 MOMENTUM_MAX_24H        = 25.0
-MOMENTUM_AI_GATE        = True
+MOMENTUM_AI_GATE        = False  # AI is not an automatic-trade gate; reserved for manual buys
 MOMENTUM_AUTO_BUY       = True
 STRATEGY_BREAKOUT       = os.getenv("STRATEGY_BREAKOUT", "1").strip().lower() not in ("0", "false", "no", "off")   # buys a close above the 24h high on strong volume
 STRATEGY_BOUNCE         = os.getenv("STRATEGY_BOUNCE", "1").strip().lower() not in ("0", "false", "no", "off")     # buys an oversold dip inside a daily uptrend
 STRATEGY_VERDICT        = os.getenv("STRATEGY_VERDICT", "1").strip().lower() not in ("0", "false", "no", "off")     # auto-buys coins whose verdict is BUY
 VERDICT_BLOCK           = os.getenv("VERDICT_BLOCK", "1").strip().lower() not in ("0", "false", "no", "off")        # no automatic buy of SELL / falling-knife / overbought coins
 VERDICT_EXIT            = os.getenv("VERDICT_EXIT", "1").strip().lower() not in ("0", "false", "no", "off")         # automatic positions with those verdicts are sold
-STRATEGY_COUNCIL        = os.getenv("STRATEGY_COUNCIL", "1").strip().lower() not in ("0", "false", "no", "off")    # each day 3 AIs vote which strategies may auto-buy
+STRATEGY_COUNCIL        = False  # automatic strategy selection belongs to the bot, not the AIs
 VERDICT_EXIT_MIN_MIN    = _eint("VERDICT_EXIT_MIN_MIN", "45")      # a new position is never verdict-sold in its first minutes
 NEWSTRAT_MAX_PER_DAY    = _eint("NEWSTRAT_MAX_PER_DAY", "0")      # buys per day for each new strategy; 0 = no daily cap (max positions, cash, exposure cap and the daily loss limit still apply)
 def _daycap(n): return NEWSTRAT_MAX_PER_DAY > 0 and n >= NEWSTRAT_MAX_PER_DAY
@@ -2255,7 +2255,7 @@ def scan_and_buy():
         chg, vol = t['percentage'], t['quoteVolume']
         STATE["best"] = (sym, chg, rsi, time.time())
         if not auto_allowed or not btc_clear: continue
-        decision, reason = ask_ai(sym, chg, vol, rsi, t)
+        decision, reason = "BUY", "Bot technical strategy and risk filters passed; AI is reserved for manual-buy screening"
         if decision == "BUY":
             try:
                 if any(p["symbol"] == sym for p in get_positions()): continue
@@ -2533,48 +2533,56 @@ def prop_row():
     return [{"text": f"✅ YES {p['coin']}{more}", "callback_data": f"pa:y:{p['id']}"}, {"text": "❌ NO", "callback_data": f"pa:n:{p['id']}"}]
 
 def trend_check(sym, x):
-    """Is it a falling knife or an uptrend? Rules first (instant), then the AIs vote. Returns (UPTREND|KNIFE|UNCLEAR, note, ai_count)."""
+    """Three-AI 10-point screen for a fresh USER-REQUESTED manual buy only."""
     fl = verdict_flag(x, x.get("change24"))
-    if fl: return "KNIFE", f"verdict {fl}", 0
+    if fl: return "KNIFE", f"Bot technical safety verdict: {fl}", 0
     voices = chat_voices(); res = {}
     base = sym.split("/")[0]; facts = ""
     try: facts = coin_facts(base)
     except Exception: pass
-    prompt = ("You check a spot-crypto buy candidate for a long-only bot. Decide: UPTREND (price is rising with support, buying now is reasonable), KNIFE (falling knife: dropping, weak or about to fall further) or UNCLEAR. "
-              'Reply ONLY JSON: {"call":"UPTREND|KNIFE|UNCLEAR","reason":"max 18 words"}\n\nCOIN DATA\n' + (facts or f"{base}: price {x.get('price')}, 1H RSI {x.get('rsi')}, MA5 {x.get('ma5')}, MA10 {x.get('ma10')}, 24H {x.get('change24')}%"))
-    msgs = [{"role": "system", "content": "You are a careful trading risk checker. Answer only with the JSON asked for."}, {"role": "user", "content": prompt}]
+    indicators = (f"LIVE INDICATORS: price={x.get('price')}; RSI 1H={x.get('rsi')}; "
+                  f"MA5={x.get('ma5')}; MA10={x.get('ma10')}; 24H change={x.get('change24')}%; "
+                  f"timing={x.get('label')}; timing reason={x.get('reason')}")
+    prompt = ("Assess this user's requested spot-crypto MANUAL BUY using exactly 10 criteria. Score each 1 (pass) or 0 (fail), with evidence: "
+              "1 RSI 1H healthy 42-68; 2 RSI 4H healthy 45-70; 3 price above MA5 and MA10; "
+              "4 MA5 above MA10 and MA20/EMA20 trend supportive; 5 quote volume meets the bot's existing liquidity threshold; "
+              "6 recent volume confirms the move versus its average; 7 price structure has higher highs/higher lows or a confirmed breakout; "
+              "8 spread/depth are liquid and within the bot's existing spread limit; 9 BTC regime and relative strength are supportive; "
+              "10 volatility, distance from MAs and nearby resistance do not make entry excessively risky. "
+              "Do not invent missing indicator values: score unavailable evidence as 0 and state missing data. Identify a FALLING KNIFE explicitly. "
+              "A score of 7-10 is a MANUAL BUY candidate; below 7 is not. Do not label any result AUTO: this screen is manual-buy analysis only. "
+              'Reply ONLY JSON: {"call":"UPTREND|KNIFE|UNCLEAR","score":0,"checks":["1:pass/fail ..."],"reason":"max 30 words"}.\n\n'
+              + indicators + "\n\nCOIN DATA\n" + (facts or f"{base}: technical detail unavailable"))
+    msgs = [{"role": "system", "content": "You are a conservative technical analyst. Use only supplied live evidence. Return valid JSON only."}, {"role": "user", "content": prompt}]
     def ask(nm, f):
-        try: d = _json_obj(f(msgs)); res[nm] = d if isinstance(d, dict) else None
-        except Exception as e: log(f"trend check {nm}: {str(e)[:60]}"); res[nm] = None
+        try:
+            d = _json_obj(f(msgs)); res[nm] = d if isinstance(d, dict) else None
+        except Exception as e: log(f"manual buy AI screen {nm}: {str(e)[:60]}"); res[nm] = None
     ths = [threading.Thread(target=ask, args=(nm, f), daemon=True) for nm, f in voices]
     for t in ths: t.start()
     for t in ths: t.join(40)
-    got = [str(d.get("call", "")).upper() for d in res.values() if d]
-    if not got:
-        return "UNCLEAR", "AI screening unavailable; automatic buy held until an AI result is available", 0
-    n = len(got); knife = sum(1 for g in got if g.startswith("KNIFE")); up = sum(1 for g in got if g.startswith("UP"))
-    why = next((str(d.get("reason", ""))[:90] for d in res.values() if d and str(d.get("call", "")).upper().startswith("UP")), "")
-    if knife * 2 >= n: return "KNIFE", f"{knife} of {n} AIs say falling knife", n
-    if up * 2 > n: return "UPTREND", f"{up} of {n} AIs see an uptrend" + (f": {why}" if why else ""), n
-    return "UNCLEAR", f"AIs not convinced ({up} of {n} see an uptrend)", n
+    valid = []
+    for nm, d in res.items():
+        if not isinstance(d, dict): continue
+        call = str(d.get("call", "UNCLEAR")).upper()
+        try: score = max(0, min(10, int(d.get("score", 0))))
+        except Exception: score = 0
+        valid.append((call, score, str(d.get("reason", ""))[:100]))
+    if len(valid) < 2:
+        return "UNCLEAR", f"Only {len(valid)}/3 AIs returned usable screening results; at least 2 are required", len(valid)
+    knives = sum(1 for call, _, _ in valid if call == "KNIFE")
+    passes = sum(1 for call, score, _ in valid if call == "UPTREND" and score >= 7)
+    why = next((f"{score}/10: {reason}" for call, score, reason in valid if call == "UPTREND" and score >= 7 and reason), "")
+    scores = ", ".join(f"{score}/10" for _, score, _ in valid)
+    if knives >= 2: return "KNIFE", f"{knives}/{len(valid)} AIs identify a falling knife; scores {scores}", len(valid)
+    if passes >= 2: return "UPTREND", f"{passes}/{len(valid)} AIs passed the 7/10 manual threshold; scores {scores}" + (f"; {why}" if why else ""), len(valid)
+    return "UNCLEAR", f"AI consensus not achieved; {passes}/{len(valid)} passed 7/10; scores {scores}", len(valid)
 
 def gate_auto(kind, sym, info=""):
-    """AI screens every automatic candidate; the bot executes qualifying trades without user approval."""
-    base = sym.split("/")[0]
-    now = time.time(); cd = STATE.setdefault("ai_screen_cd", {})
-    if cd.get(sym, 0) > now: return False
-    try:
-        x = entry_timing(sym, None, force=True)
-        verdict, note, n = trend_check(sym, x)
-    except Exception as e:
-        verdict, note = "UNCLEAR", f"AI/trend check failed: {str(e)[:100]}"
-    if verdict != "UPTREND":
-        cd[sym] = now + KNIFE_COOLDOWN_MIN * 60
-        _scan_note("ai", f"blocked {base} ({KIND_NAME.get(kind, kind)}): {note}")
-        log(f"AI trade screen blocked {sym} {kind}: {note}")
+    """Automatic strategies are bot-owned; AIs are reserved for user-requested manual buys."""
+    if STATE.get("bot_health_hold"):
+        _scan_note("health", f"automatic entry held: bot health below 90% ({STATE.get('bot_health_score', 0)}%)")
         return False
-    _scan_note("ai", f"passed {base} ({KIND_NAME.get(kind, kind)}): {note}; bot strategy proceeding")
-    log(f"AI trade screen passed {sym} {kind}: {note}; bot strategy proceeds automatically")
     return True
 
 def _bought(sym): return any(p["symbol"] == sym for p in get_positions())
@@ -3476,7 +3484,7 @@ ARCH_KNOWLEDGE = (
  "- Inside app.py: Flask thread; supervisor thread (restarts dead engine/Telegram threads, exits the process if the engine hangs >10 min so Render restarts it); engine heartbeat manages positions/stops every 20s; a separate rate-limited background scan cycle runs pullback + momentum discovery without blocking position management; self-audit/heal and AI doctor run periodically; Telegram thread long-polls getUpdates.\n"
  "- Data: SQLite at DB_PATH (positions, fee-aware trades, daily equity/PnL and kv safety state). Configure a Render persistent disk and RENDER_DISK_PATH=/var/data (or DB_PATH=/var/data/sniper.db); ephemeral storage loses position and safety history on restart. Pause and circuit-breaker states are restored from SQLite.\n"
  "- Exchange: Bitget spot via ccxt, three clients (engine, Telegram UI, scan workers behind a shared rate limiter). Real stop-losses are exchange-side trigger orders that survive a bot crash.\n"
- "- AIs: buy advice uses ONE AI at a time: the primary is Groq GPT-OSS; if it is down, Groq Qwen, Gemini or Groq GPT-OSS (chat) take over automatically, so buying only stops if ALL AIs are down. Chat and doctor use Qwen, Gemini and GPT-OSS. Providers retire models; the AI self-repair lists the provider's live models, tests them and switches a failing AI to a working one.\n"
+ "- AIs: the three trading AIs are used for 10-point screening of user-requested fresh manual buys only. They do not choose automatic strategies, approve automatic buys, or trigger DCA. Bot rules own automatic scans and entries; DCA happens only on the owner's explicit command. AI services also support system health checks and safe model self-repair.\n"
  "- Typical faults: Telegram 409 = a second process polls the same token (old GitHub Actions bot, overlapping deploy); no UptimeRobot pings = Render sleeping; DB reset = no persistent disk; 429 = rate limit (self-throttles); 404 model gone = AI self-repair switches model; 401/403 from an AI = bad key (owner must replace it in Render); breaker tripped = 5 errors in 10 min; messages older than 48h cannot be deleted by the bot.")
 
 def runtime_facts():
@@ -3872,7 +3880,7 @@ DOCTOR_SYSTEM = ("You are the system doctor of a Bitget spot trading bot (Python
     "actions may only contain these names: " + ", ".join(SAFE_ACTIONS) + " - include one only if it would really fix a problem you see; otherwise []. "
     + ARCH_KNOWLEDGE + "\n"
     "You cannot trade, change code or settings; anything else goes in advice. A BTC filter blocking buys, or no buy-advice coins, is normal, not a fault. "
-    "Buy advice needs only ONE working AI: the primary serves it and any backup AI takes over automatically. One or two AIs down is at most a short problem line, NOT a WARN, as long as buy advice is still being served. It is a real fault (CRIT) only if ALL AIs are down.")
+    "The three AIs are used for fresh manual-buy screening only; at least 90% AI health is required and the manual-buy screen requires at least two usable AI responses with a 7/10 or better consensus. Automatic trade strategies and DCA are not AI-controlled. Any AI service below the 90% health target should trigger safe model repair.")
 
 def _parse_doctor(text):
     m = re.search(r"\{.*\}", text or "", re.S)
@@ -3940,8 +3948,75 @@ def _doctor_bg():
         else: STATE["doctor"] = {"t": time.time(), "status": "OK", "summary": "no anomalies (rule check)"}
     except Exception as e: log(f"doctor err {e}")
 
+HEALTH_TARGET = 90
+HEALTH_CHECK_SECONDS = _eint("HEALTH_CHECK_SECONDS", "300")
+HEALTH_REPAIR_COOLDOWN = _eint("HEALTH_REPAIR_COOLDOWN", "600")
+
+def health_scores():
+    """Deterministic 0-100 scores; unknown/stale components do not count as healthy."""
+    now = time.time(); bot = 0; details = []
+    if now - STATE.get("hb_engine", 0) < 120: bot += 20
+    else: details.append("engine heartbeat stale")
+    if now - STATE.get("hb_tg", 0) < 120: bot += 15
+    else: details.append("Telegram heartbeat stale")
+    try:
+        ok, _ = _db_rows(_db_path())
+        if ok: bot += 20
+        else: details.append("database integrity check failed")
+    except Exception: details.append("database health unknown")
+    scan_limit = max(900, SCAN_SECONDS * 3)
+    if STATE.get("scan_running") or (STATE.get("scan_finished") and now - STATE.get("scan_finished", 0) <= scan_limit): bot += 15
+    else: details.append("scanner overdue")
+    if not STATE.get("breaker") and len([t for t in STATE.get("errors", []) if now - t < 600]) < max(3, BREAKER_ERRORS // 2): bot += 15
+    else: details.append("error rate or circuit breaker elevated")
+    au = STATE.get("audit") or {}
+    if au and now - au.get("t", 0) <= max(1800, AUDIT_SECONDS * 2) and not au.get("open"): bot += 10
+    elif not au and now - STARTED < max(900, AUDIT_SECONDS * 2): bot += 10
+    else: details.append("audit stale or unresolved issues")
+    if getattr(exchange, "markets", None): bot += 5
+    else: details.append("exchange markets not loaded")
+    ai_ok = 0
+    for name in AI_NAMES:
+        d = (STATE.get("ai") or {}).get(name) or {}
+        if d.get("last_ok", 0) and now - d.get("last_ok", 0) <= 1800 and not d.get("streak", 0): ai_ok += 1
+    ai_score = round(ai_ok / max(1, len(AI_NAMES)) * 100)
+    STATE.update(bot_health_score=bot, ai_health_score=ai_score,
+                 bot_health_details=details, bot_health_hold=bot < HEALTH_TARGET,
+                 ai_health_hold=ai_score < HEALTH_TARGET)
+    return bot, ai_score, details
+
+def health_watchdog():
+    """Below 90%, trigger safe repairs; never edits code, trades, or changes DCA/token filters."""
+    now = time.time(); bot, ai, details = health_scores()
+    if bot >= HEALTH_TARGET and ai >= HEALTH_TARGET: return
+    if now - STATE.get("health_repair_t", 0) < HEALTH_REPAIR_COOLDOWN: return
+    STATE["health_repair_t"] = now; repairs = []
+    if ai < HEALTH_TARGET:
+        try:
+            ai_probe(); repairs.extend(_report_repairs(repair_all(False)) or [])
+        except Exception as e: log(f"AI health repair failed: {str(e)[:100]}")
+    if bot < HEALTH_TARGET:
+        try:
+            audit_and_heal(False)
+        except Exception as e: log(f"bot health audit repair failed: {str(e)[:100]}")
+        try:
+            _TICKS["t"] = 0; _VC.clear(); STATE["mk"] = None
+            _ENGINE_EX.load_markets(True); _UI_EX.set_markets(list(_ENGINE_EX.markets.values()))
+        except Exception as e: log(f"bot market refresh repair failed: {str(e)[:100]}")
+    msg = (f"🩺 HEALTH AUTO-HEAL: Bot {bot}/100 · AIs {ai}/100 (target {HEALTH_TARGET}%).\n"
+           + ("Issues: " + "; ".join(details[:5]) + "\n" if details else "")
+           + ("Automatic bot entries are paused until bot health recovers to 90%.\n" if bot < HEALTH_TARGET else "")
+           + ("Fresh manual buys are held until AI health recovers to 90%; manually requested DCA remains separate.\n" if ai < HEALTH_TARGET else "")
+           + "Safe audit/model/cache/market recovery was triggered. Existing positions and protective management continue.")
+    if msg != STATE.get("health_last_msg") or now - STATE.get("health_last_alert", 0) > 3600:
+        send_alert(msg, layer="alert"); STATE["health_last_msg"] = msg; STATE["health_last_alert"] = now
+
 def health_text():
     now = time.time(); L = ["🩺 HEALTH", "━━━━━━━━━━"]
+    bot_score, ai_score, health_issues = health_scores()
+    L.append(f"HEALTH SCORE · Bot {bot_score}/100 · AIs {ai_score}/100 · required {HEALTH_TARGET}%")
+    if bot_score < HEALTH_TARGET: L.append("⛔ Automatic entries held until bot health recovers")
+    if ai_score < HEALTH_TARGET: L.append("⚠️ Fresh manual buys held until AI health recovers; DCA remains manual")
     L.append(f"Engine {'🟢' if now - STATE['hb_engine'] < 120 else '🔴'} beat {int(now - STATE['hb_engine'])}s ago · Telegram {'🟢' if now - STATE['hb_tg'] < 120 else '🔴'} {int(now - STATE['hb_tg'])}s")
     try:
         t0 = time.time(); exchange.fetch_ticker('BTC/USDT'); L.append(f"Bitget API 🟢 {int((time.time()-t0)*1000)}ms")
@@ -4172,7 +4247,7 @@ def chat_room(text):
     system = ("You are one of three AIs in the owner's crypto trading control room. You can SEE the bot live (snapshot and database view below) and the coins named. "
               f"Answer ALONE in at most {CHAT_WORDS} words, one short paragraph, with real numbers. Do not talk to or about the other AIs. For buy/sell/hold give: lean, one reason, one risk. "
               "Buying is blocked by the bot when a coin's verdict is FALLING KNIFE, SELL or OVERBOUGHT; a BUY verdict needs 1H and 4H both up with normal volume. "
-              "The bot finds and executes qualifying trades automatically after its AI falling-knife/uptrend screen; no owner approval is required. You advise only in this room; trading commands are locked while Ask AI is active. Never promise profit. "
+              "The AIs are used for user-requested manual-buy screening only. Automatic trade scanning and strategy decisions belong to the bot, not the AIs. DCA is never automatic and occurs only when the owner explicitly requests it. Never promise profit. "
               "If a safe system fix would help, end with a line 'ACTION: NAME' using only: " + ", ".join(SAFE_ACTIONS) + ". Otherwise add no ACTION line.\n"
               f"{ARCH_KNOWLEDGE}\nLIVE SNAPSHOT:\n{snapshot_cached()}\n{db_view()}" + (f"\nCOINS ASKED ABOUT (live):\n{facts}" if facts else ""))
     try: tg_api("sendChatAction", {"chat_id": TG_CHAT_ID, "action": "typing"})
@@ -4276,6 +4351,10 @@ def execute_manual_buy(sym, amount_usdt=None):
         # Explicitly requested DCA into an existing position remains under the owner's command and
         # keeps the existing bot-side technical/risk checks; it is not an automatic DCA operation.
         if not cur:
+            _, ai_health, _ = health_scores()
+            if ai_health < HEALTH_TARGET:
+                send_alert(f"⛔ MANUAL BUY HELD: AI health is {ai_health}/100; the required minimum is {HEALTH_TARGET}%. No order was placed. Try again after AI recovery.", layer="alert")
+                return False
             try:
                 ai_verdict, ai_reason, ai_count = trend_check(sym, timing)
             except Exception as e:
@@ -4324,7 +4403,7 @@ def execute_manual_buy(sym, amount_usdt=None):
     advice, advice_reason = manual_ai_comment(sym, t, force=True)
     head = (f"🟢 {'MANUAL ' if cur.get('kind') == 'manual' else 'AUTO POSITION '}DCA ADDED: {sym}\nAdded ${_spent(order, spend):.2f} (fee included) @ {px:.8g}\nPosition now {qty:.6g} coins, average entry {avg:.8g} (was {old_entry:.8g})\n" if cur
             else f"🟢 MANUAL BUY SYNCED: {sym}\nSpent ${_spent(order, spend):.2f} (fee included) @ {px:.8g}\nPortfolio position created and included in automatic monitoring.\n")
-    send_alert(head + f"Exchange stop {'✅ verified' if stop_ok else '⚠️ verification pending'} @ {sl:.8g}\n🧠 AI view: {advice} — {advice_reason}\nAI advice is informational; it did not block this manual order.", layer="alert")
+    send_alert(head + f"Exchange stop {'✅ verified' if stop_ok else '⚠️ verification pending'} @ {sl:.8g}\n🧠 AI view: {advice} — {advice_reason}\nAI review completed before the fresh manual order; it did not control DCA.", layer="alert")
     return True
 
 def review_manual_positions():
@@ -4449,8 +4528,13 @@ def apply_settings():
             if typ is not bool and not (lo <= v <= hi): continue
             globals()[name] = v
         except Exception: pass
+    # AIs are only trade-screeners for user-requested fresh manual buys.
+    globals()["STRATEGY_COUNCIL"] = False
+    globals()["MOMENTUM_AI_GATE"] = False
+    globals()["LEARN"] = False
 
 def cfg_change(k, op):
+    if k == "council" or k == "learn": return  # AI is not used to govern/learn from automated trades
     lab, name, step, lo, hi, typ = CFG[k]; cur = globals()[name]
     if typ is bool: new = not cur
     else:
@@ -5682,6 +5766,7 @@ def run_bot():
     if os.getenv("PAPER_MODE") == "1" or kv_get("paper_mode", "0") == "1":
         PAPER["on"] = True; init_db(); log("PAPER MODE ON: virtual account, no real orders")
     exchange.load_markets()
+    health_scores()
     daily_row()  # capture the UTC-day baseline before adoption or automated trading
     if not DB_PERSISTENT and not gh_on():
         send_alert("⚠️ DATABASE STORAGE WARNING: configure a Render persistent disk and set RENDER_DISK_PATH=/var/data (or DB_PATH=/var/data/sniper.db); otherwise deploy/restart can erase positions, PnL and safety state.", layer="alert")
@@ -5709,7 +5794,8 @@ def run_bot():
         send_alert(f"♻️ RESTART NOTICE: started {STATE.get('boot_recent', 1)} time(s) in the last hour" + (f"; the last stop: {STATE['boot_why']}" if STATE.get("boot_why") else "") + f". Memory now {_mem_mb()} MB. Your settings and positions are restored from the latest backup.", layer="alert")
     ensure_keyboard(); send_alert(f"🚀 Bot started (v{BOT_VERSION})" + (" in 📝 PAPER MODE (virtual money)" if PAPER["on"] else "") + ". Continuous scanner enabled; top 15 market-cap coins excluded.", layer="alert"); last_scan = 0
     STATE["scan_continuous"] = True
-    last_audit = time.time() - AUDIT_SECONDS + min(60, AUDIT_SECONDS); last_doc = time.time() - DOCTOR_SECONDS + min(120, DOCTOR_SECONDS)   # first self-audit one minute after start
+    last_audit = time.time() - AUDIT_SECONDS + min(60, AUDIT_SECONDS); last_doc = time.time() - DOCTOR_SECONDS + min(120, DOCTOR_SECONDS)
+    last_health_check = time.time() - HEALTH_CHECK_SECONDS + min(30, HEALTH_CHECK_SECONDS)
     while True:
         STATE["hb_engine"] = time.time()
         try:
@@ -5728,6 +5814,8 @@ def run_bot():
                 if STATE.pop("force_scan", False): last_scan = 0; STATE["momentum_last_scan"] = 0
                 if DOCTOR_SECONDS and time.time() - last_doc >= DOCTOR_SECONDS:
                     last_doc = time.time(); threading.Thread(target=_doctor_bg, daemon=True).start()
+                if HEALTH_CHECK_SECONDS and time.time() - last_health_check >= HEALTH_CHECK_SECONDS:
+                    last_health_check = time.time(); threading.Thread(target=health_watchdog, daemon=True).start()
                 if AUDIT_SECONDS and time.time() - last_audit >= AUDIT_SECONDS:
                     last_audit = time.time(); audit_and_heal()
             # Never let a slow scanner delay the next 20-second position/stop-management cycle.
