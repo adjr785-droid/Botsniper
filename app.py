@@ -39,7 +39,7 @@ EXCLUDE_COINS = {c.strip().upper() for c in os.getenv("EXCLUDE_COINS", "BGB").sp
 
 # Sniper Bot V83 repair notes:
 # - Automatic sizing now derives quote notional from equity risk / actual stop distance (0.5% base risk).
-# - Existing cash, per-trade notional, and total portfolio-exposure caps remain in force.
+# - Existing cash and per-trade notional caps remain in force; portfolio exposure default is 75%.
 # - BTC-down momentum safety still reduces risk to MOMENTUM_RISK_PCT_BTC_DOWN (0.2%).
 # - Strategy-specific stored trailing-stop percentages are now honoured.
 # - ATR stop/target levels are re-anchored to the actual average fill after slippage.
@@ -50,7 +50,7 @@ STEP_USDT = 5.0
 MIN_ORDER_USDT = 1.02
 RISK_PER_TRADE_PCT = 0.5
 MAX_TRADE_PCT_OF_EQUITY = 20.0
-MAX_PORTFOLIO_EXPOSURE_PCT = max(20.0, min(90.0, _efloat("MAX_PORTFOLIO_EXPOSURE_PCT", "50")))
+MAX_PORTFOLIO_EXPOSURE_PCT = max(20.0, min(90.0, _efloat("MAX_PORTFOLIO_EXPOSURE_PCT", "75")))
 MAX_OPEN_POSITIONS = _eint("MAX_OPEN_POSITIONS", 20)      # up to 20 coins at once (Setting > Max open positions changes it)
 STOP_LOSS_PCT = 5.0          # was 1.5: knocked good trades out on normal dips
 TP1_PCT = 5.0
@@ -5567,7 +5567,7 @@ def paper_screen(mid=None, note=""):
 
 def scancfg_text():
     return (f"🔭 SCANNER CONFIG\nWorkers: {SCAN_WORKERS} (max 16)\nRate cap: {SCAN_RPS:g} requests/s\nPullback candidates: {PULLBACK_MAX_CANDIDATES}\nMomentum candidates: {MOMENTUM_MAX_CANDIDATES}\nPullback cycle every {SCAN_SECONDS}s\nMomentum scan every {MOMENTUM_SCAN_SECONDS}s\n\n"
-            f"Portfolio exposure cap: {MAX_PORTFOLIO_EXPOSURE_PCT:.0f}% of equity (MAX_PORTFOLIO_EXPOSURE_PCT)\n\n"
+            f"Portfolio exposure cap: {MAX_PORTFOLIO_EXPOSURE_PCT:.0f}% of equity (default 75%; MAX_PORTFOLIO_EXPOSURE_PCT can override)\n\n"
             "These are set in Render environment variables (SCAN_WORKERS, SCAN_RPS, PULLBACK_MAX_CANDIDATES, MOMENTUM_MAX_CANDIDATES, MAX_PORTFOLIO_EXPOSURE_PCT) because a wrong value can get the API key rate-limited.")
 
 _BACK = lambda m: inline([[("🔙 Back", f"m:{m}"), ("🏠 Main menu", "m:main")]])
