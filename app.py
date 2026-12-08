@@ -37,6 +37,13 @@ SELL_LEFTOVERS = os.getenv("SELL_LEFTOVERS", "0") == "1"
 ADOPT_UNTRACKED = os.getenv("ADOPT_UNTRACKED", "1") == "1"
 EXCLUDE_COINS = {c.strip().upper() for c in os.getenv("EXCLUDE_COINS", "BGB").split(",") if c.strip()}
 
+# Sniper Bot V83 repair notes:
+# - Automatic sizing now derives quote notional from equity risk / actual stop distance (0.5% base risk).
+# - Existing cash, per-trade notional, and total portfolio-exposure caps remain in force.
+# - BTC-down momentum safety still reduces risk to MOMENTUM_RISK_PCT_BTC_DOWN (0.2%).
+# - Strategy-specific stored trailing-stop percentages are now honoured.
+# - ATR stop/target levels are re-anchored to the actual average fill after slippage.
+# - New-token entries and manual buys use risk-based sizing; typed amounts are ceilings, not risk overrides.
 # ---------------- STRATEGY ----------------
 MIN_TRADE_USDT = 5.0
 STEP_USDT = 5.0
@@ -100,7 +107,7 @@ NEWSTRAT_MAX_PER_DAY    = _eint("NEWSTRAT_MAX_PER_DAY", "0")      # buys per day
 def _daycap(n): return NEWSTRAT_MAX_PER_DAY > 0 and n >= NEWSTRAT_MAX_PER_DAY
 NEWSTRAT_SCAN_SECONDS   = max(60, _eint("NEWSTRAT_SCAN_SECONDS", "120"))
 NEWSTRAT_CANDIDATES     = _eint("NEWSTRAT_CANDIDATES", "80")      # top coins by volume checked each round
-MOMENTUM_RISK_PCT       = 0.4
+MOMENTUM_RISK_PCT       = RISK_PER_TRADE_PCT
 MOMENTUM_ATR_STOP_MULT  = 2.0
 MOMENTUM_ATR_TP1_MULT   = 3.0
 MOMENTUM_MAX_STOP_PCT   = 5.0
@@ -440,7 +447,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "82"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "83"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -1757,11 +1764,34 @@ def _available_new_exposure(eq):
     cap = eq * MAX_PORTFOLIO_EXPOSURE_PCT / 100
     return max(0.0, cap - exposure)
 
-DAY_TRADE_PCT = _efloat("DAY_TRADE_PCT", 20)      # amount per trade = this % of the portfolio measured at the start of the day
+def risk_position_budget(eq, free, stop_pct, risk_pct=RISK_PER_TRADE_PCT):
+    """Quote-currency position budget for a fixed account-risk percentage.
+
+    Position notional = (equity * risk%) / stop-distance%. This makes the
+    planned loss at the stop approximately risk_pct of equity before fees,
+    slippage and gaps. The notional is additionally capped by per-trade size,
+    free USDT and remaining portfolio exposure.
+    """
+    try:
+        eq, free, stop_pct, risk_pct = map(float, (eq, free, stop_pct, risk_pct))
+        if not all(math.isfinite(x) for x in (eq, free, stop_pct, risk_pct)) or eq <= 0 or free <= 0 or stop_pct <= 0 or risk_pct <= 0:
+            return 0.0
+        risk_cash = eq * risk_pct / 100.0
+        target = risk_cash / (stop_pct / 100.0)
+        cap = eq * MAX_TRADE_PCT_OF_EQUITY / 100.0
+        exposure_room = _available_new_exposure(eq)
+        budget = min(target, cap, free, exposure_room)
+        if not math.isfinite(budget) or budget < MIN_ORDER_USDT:
+            return 0.0
+        return round(budget, 2)
+    except Exception as e:
+        log(f"risk sizing failed closed: {str(e)[:100]}")
+        return 0.0
+
+DAY_TRADE_PCT = _efloat("DAY_TRADE_PCT", 20)      # legacy daily allocation display only; no longer overrides risk-based automatic sizing
 
 def day_amount():
-    """Amount per trade for today: DAY_TRADE_PCT % of the total portfolio (USDT + coins) taken at the daily reset. Grows and shrinks with the portfolio, one value per day.
-    None only when the portfolio cannot be valued at all."""
+    """Legacy display helper retained for backward compatibility; never used for order sizing."""
     try:
         se = float(daily_row().get("start_equity") or 0)
         if se <= 0: se = equity()
@@ -1829,17 +1859,17 @@ def _price_technical_reset_loop():
         threading.Event().wait(60)
 
 def ensure_day_reset():
-    """Calendar-day portfolio sizing reset only; price/technical refresh uses its own 24-hour clock."""
+    """Calendar-day equity baseline reset only; price/technical refresh uses its own 24-hour clock."""
     day = today()
     if kv_get("day_reset") == day: return False
     first = kv_get("day_reset") in (None, "")
     try: d = daily_row(); eq = float(d.get("start_equity") or 0) or equity()
     except Exception: eq = 0.0
     if eq <= 0: return False
-    kv_set("day_reset", day); amt = round(eq * DAY_TRADE_PCT / 100, 2)
+    kv_set("day_reset", day)
     if not first:
-        send_alert(f"NEW DAY: portfolio baseline and trade sizing refreshed. Portfolio ${eq:,.2f} → ${amt:,.2f} per trade ({DAY_TRADE_PCT:g}%).", layer="alert")
-    log(f"day sizing reset {day}: portfolio {eq:.2f}, per trade {amt:.2f}")
+        send_alert(f"NEW DAY: portfolio equity baseline refreshed to ${eq:,.2f}. Position sizes continue to follow the configured risk-per-trade percentage.", layer="alert")
+    log(f"daily equity baseline reset {day}: portfolio {eq:.2f}; risk sizing remains percentage-based")
     return True
 
 def _day_loop():
@@ -1853,28 +1883,24 @@ def _day_loop():
         threading.Event().wait(60)
 
 def position_size():
+    """Pullback/manual-default notional sized to risk 0.5% of equity at STOP_LOSS_PCT."""
     eq = equity()
     if eq <= 0: return 0.0
-    free = math.floor(float(exchange.fetch_balance()['free'].get('USDT', 0) or 0) * 100) / 100
-    if free < MIN_ORDER_USDT: return 0.0
-    target = day_amount() or min((eq * RISK_PER_TRADE_PCT / 100) / (STOP_LOSS_PCT / 100), eq * MAX_TRADE_PCT_OF_EQUITY / 100)
-    budget = min(target, free, _available_new_exposure(eq))
+    try: free = float(exchange.fetch_balance()['free'].get('USDT', 0) or 0)
+    except Exception as e: log(f"risk sizing balance unavailable: {e}"); return 0.0
+    budget = risk_position_budget(eq, free, STOP_LOSS_PCT, RISK_PER_TRADE_PCT)
     if budget < MIN_ORDER_USDT: return 0.0
     spend = math.floor(budget / STEP_USDT) * STEP_USDT if budget >= STEP_USDT else budget
     return round(spend, 2) if spend >= MIN_ORDER_USDT else 0.0
 
 def position_size_momentum(sl_pct, btc_down=False):
+    """ATR-stop-aware sizing; 0.5% base risk, reduced to 0.2% when BTC safety is active."""
     eq = equity()
     if eq <= 0: return 0.0
-    free = math.floor(float(exchange.fetch_balance()['free'].get('USDT', 0) or 0) * 100) / 100
-    if free < MIN_ORDER_USDT: return 0.0
-    risk_pct = MOMENTUM_RISK_PCT_BTC_DOWN if (btc_down and MOMENTUM_BTC_DOWN_SAFETY) else MOMENTUM_RISK_PCT
-    risk_amt = eq * risk_pct / 100
-    target = day_amount() or ((risk_amt / (sl_pct / 100) if sl_pct > 0 else 0))
-    cap = eq * MAX_TRADE_PCT_OF_EQUITY / 100
-    budget = min(target, free, _available_new_exposure(eq)) if day_amount() else min(target, cap, free, _available_new_exposure(eq))
-    if budget < MIN_ORDER_USDT: return 0.0
-    return round(budget, 2)
+    try: free = float(exchange.fetch_balance()['free'].get('USDT', 0) or 0)
+    except Exception as e: log(f"momentum sizing balance unavailable: {e}"); return 0.0
+    risk_pct = MOMENTUM_RISK_PCT_BTC_DOWN if (btc_down and MOMENTUM_BTC_DOWN_SAFETY) else RISK_PER_TRADE_PCT
+    return risk_position_budget(eq, free, sl_pct, risk_pct)
 
 # ---------------- COINS THE BOT'S API CANNOT BUY ----------------
 UNTRADABLE_DAYS = 7
@@ -2291,7 +2317,8 @@ def _manage_positions_locked():
         try:
             price = exchange.fetch_ticker(sym)['last']; coin = sym.split('/')[0]
             is_mom = p.get('kind') == 'momentum'
-            trail_pct = NEW_TRAIL_PCT if p.get('kind') == 'new' else TRAIL_PCT      # V82: one 8% trailing stop for every position, no TP1
+            trail_pct = float(p.get('trail_pct') or (NEW_TRAIL_PCT if p.get('kind') == 'new' else TRAIL_PCT))  # honour each strategy's stored trail; legacy rows use defaults
+            if not math.isfinite(trail_pct) or trail_pct <= 0: trail_pct = TRAIL_PCT
 
             if totals is not None and float(totals.get(coin, 0) or 0) * price < 1.0:
                 fill_px, fill_qty, exit_fee, exact, fee_estimated = closed_stop_fill(p)
@@ -2648,6 +2675,9 @@ def scan_and_buy_momentum():
                 qty = max(0.0, filled - fee)
                 if qty <= 0: return False
                 entry_fee_usdt, fee_estimated = order_fee_usdt(o, sym, px, filled, with_meta=True)
+                # Re-anchor the ATR-derived stop/target to the actual average fill, not the pre-order ticker.
+                sl = px * (1 - sl_pct / 100)
+                tp1 = px * (1 + tp_pct / 100)
                 add_position(sym, px, qty, sl, tp1_price=tp1, trail_pct=MOMENTUM_TRAIL_PCT, kind="momentum", entry_fee_usdt=entry_fee_usdt, entry_fee_estimated=fee_estimated)
                 sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym, qty, sl)
                 kv_set(key, count + 1)
@@ -2659,7 +2689,7 @@ def scan_and_buy_momentum():
                 f"Spent ${_spent(o, spend):.2f} (fee included) @ {px:.6g} | {btc_note}\n"
                 f"Score {r['score']}/100 | Risk {r['risk']}/100 | {rs_note}\n"
                 f"RSI {r['rsi']:.0f} (1h) | {r['rsi_4h']:.0f} (4h)\n"
-                f"Stop {sl:.6g} (−{sl_pct:.2f}%) | Trail {TRAIL_PCT:g}% from the highest price\n"
+                f"Stop {sl:.6g} (−{sl_pct:.2f}%) | Trail {MOMENTUM_TRAIL_PCT:g}% from the highest price\n"
                 f"Exit: stop or trailing stop | {'✅ verified' if sid else '⚠️ pending'}\n"
                 f"🧠 {r.get('ai_reason','')[:120]}",
                 layer="alert")
@@ -2914,6 +2944,11 @@ def _open_new_kind(sym, price, sl, tp1, trail, kind, count_key, count, head, det
         qty = max(0.0, filled - fee)
         if qty <= 0: return False
         entry_fee_usdt, fee_estimated = order_fee_usdt(o, sym, px, filled, with_meta=True)
+        # Keep the strategy's stop/target percentages intact after market-order slippage.
+        sl_pct = max(0.0, (price - sl) / price * 100) if price > 0 else 0.0
+        tp_pct = max(0.0, (tp1 - price) / price * 100) if price > 0 else 0.0
+        sl = px * (1 - sl_pct / 100)
+        tp1 = px * (1 + tp_pct / 100) if tp_pct > 0 else None
         add_position(sym, px, qty, sl, tp1_price=tp1, trail_pct=trail, kind=kind, entry_fee_usdt=entry_fee_usdt, entry_fee_estimated=fee_estimated)
         sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym, qty, sl)
         kv_set(count_key, count + 1)
@@ -4597,14 +4632,22 @@ def execute_manual_buy(sym, amount_usdt=None):
             send_alert(f"✅ AI pre-buy check passed: {sym}\n{ai_count}/3 AI responses confirm an uptrend.\n"
                        f"{ai_reason}\nThe bot's existing order-size, balance, stop and risk rules now apply.", layer="alert")
         free = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
-        requested = float(amount_usdt) if amount_usdt is not None else float(day_amount() or MANUAL_DEFAULT_USDT)
+        requested = float(amount_usdt) if amount_usdt is not None else float(position_size() or 0.0)
         if not math.isfinite(requested) or requested <= 0:
             raise ValueError("Requested USDT amount must be a positive finite number")
-        if requested > free:
-            raise ValueError(f"Requested amount ${requested:.2f} exceeds free USDT ${free:.2f}; reduce the amount or add funds")
-        spend = math.floor(requested * 100) / 100
+        # A typed/manual amount is a ceiling, not permission to exceed the account-risk rule.
+        eq = equity()
+        if cur:
+            old_entry = float(cur.get("entry_price") or 0); old_qty_risk = float(cur.get("quantity") or 0)
+            old_stop = float(cur.get("stop_loss") or 0)
+            dist_pct = ((old_entry - old_stop) / old_entry * 100) if old_entry > 0 and old_stop > 0 and old_stop < old_entry else STOP_LOSS_PCT
+            risk_cash_left = max(0.0, eq * RISK_PER_TRADE_PCT / 100 - max(0.0, old_entry - old_stop) * old_qty_risk)
+            add_cap = min(risk_cash_left / (dist_pct / 100), free, _available_new_exposure(eq), eq * MAX_TRADE_PCT_OF_EQUITY / 100) if dist_pct > 0 else 0.0
+        else:
+            add_cap = risk_position_budget(eq, free, STOP_LOSS_PCT, RISK_PER_TRADE_PCT)
+        spend = math.floor(min(requested, add_cap, free) * 100) / 100
         if spend < MIN_ORDER_USDT:
-            raise ValueError(f"Requested amount is below the minimum order; available ${free:.2f}, minimum ${MIN_ORDER_USDT:.2f}")
+            raise ValueError(f"Risk limit leaves less than the minimum order (${MIN_ORDER_USDT:.2f}); requested ${requested:.2f}, risk-approved ${spend:.2f}")
         order = place_market_buy(sym, spend)
         px, filled, base_fee = fill_info(order, sym, spend / price)
         qty = max(0.0, float(filled) - float(base_fee or 0))
@@ -4663,7 +4706,7 @@ DEFAULT_SHORTCUTS = ["portfolio", "buy"]
 MENU_BUTTON = "📋 Menu"
 BUTTONS = {"next": "/next", "prev": "/prev", "📋 menu": "/menu", **{lab.lower(): cmd for lab, cmd in SHORTCUT_CATALOG.values()}, "💬 chat": "/chat"}
 _EMOJI_RE = re.compile(r"[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]")
-BUTTONS.update({_EMOJI_RE.sub("", k).strip(): v for k, v in list(BUTTONS.items()) if _EMOJI_RE.sub("", k).strip()})   # Telegram labels are sent without emoji (_phone_safe_telegram), so taps arrive without them
+BUTTONS.update({_EMOJI_RE.sub("", k).strip(): v for k, v in list(BUTTONS.items()) if _EMOJI_RE.sub("", k).strip() and _EMOJI_RE.sub("", k).strip() not in ("buy", "sell")})   # Telegram labels are sent without emoji (_phone_safe_telegram), so taps arrive without them
 
 def get_shortcuts():
     try: ks = json.loads(kv_get("shortcuts", "") or "[]")
@@ -4680,7 +4723,7 @@ def keyboard():
 CFG = {   # key: (label, global name, step, min, max, type)
     "sl": ("Stop-loss %", "STOP_LOSS_PCT", 0.5, 0.5, 10.0, float), "tp1": ("Take-profit 1 %", "TP1_PCT", 0.5, 1.0, 20.0, float),
     "tps": ("TP1 sell share", "TP1_SELL_FRACTION", 0.1, 0.1, 1.0, float), "trail": ("Trailing stop %", "TRAIL_PCT", 0.5, 0.3, 8.0, float),
-    "risk": ("Risk per trade %", "RISK_PER_TRADE_PCT", 0.1, 0.1, 2.0, float), "maxtrade": ("Max trade % of equity", "MAX_TRADE_PCT_OF_EQUITY", 5.0, 5.0, 40.0, float), "daypct": ("Amount per trade % of day-start portfolio", "DAY_TRADE_PCT", 1.0, 1.0, 50.0, float),
+    "risk": ("Risk per trade %", "RISK_PER_TRADE_PCT", 0.1, 0.1, 2.0, float), "maxtrade": ("Max trade % of equity", "MAX_TRADE_PCT_OF_EQUITY", 5.0, 5.0, 40.0, float), "daypct": ("Legacy daily reference % (not order size)", "DAY_TRADE_PCT", 1.0, 1.0, 50.0, float),
     "maxpos": ("Max open positions", "MAX_OPEN_POSITIONS", 1, 1, 20, int), "dll": ("Daily loss limit %", "DAILY_LOSS_LIMIT_PCT", 0.5, 0.5, 5.0, float),
     "conf": ("Min AI confidence", "BUY_MIN_CONF", 5, 50, 90, int), "mdef": ("Manual buy default $", "MANUAL_DEFAULT_USDT", 5.0, 5.0, 100.0, float),
     "mrsi": ("Manual overbought RSI", "MANUAL_OVERBOUGHT_RSI", 1.0, 60.0, 85.0, float),
@@ -4722,7 +4765,7 @@ CFG_GROUPS = {   # menu item: (title, keys, note)
     "manual": ("🖐 MANUAL TRADING", ["mdef", "mrsi"], "Default size for /buy and the RSI above which a manual buy is blocked."),
     "risk": ("🛡 RISK MANAGEMENT", ["risk", "maxtrade", "maxpos", "dll"], "How much the bot may risk."),
     "sl": ("🛑 STOP-LOSS", ["sl", "trail"], "Applies to NEW positions; open ones keep their stops."),
-    "limits": ("📏 POSITION LIMITS", ["maxpos", "daypct", "maxtrade"], "Cap on open positions and size per trade."),
+    "limits": ("📏 POSITION LIMITS", ["maxpos", "maxtrade", "daypct"], "Trade size is risk-based; daily reference % is retained for legacy display only."),
     "dll": ("📉 DAILY LOSS LIMIT", ["dll"], "New buys lock for the day when realised + unrealised loss reaches this."),
     "ai": ("🧠 AI CONFIGURATION", ["conf", "learn"], "Buy advice below the confidence is skipped."),
     "notif": ("🔔 NOTIFICATIONS", ["voice", "textal", "hourly", "nn"], ""),
@@ -5001,7 +5044,7 @@ def buy_menu(mid=None):
          "\nFor any other coin type /buy COIN AMOUNT (e.g. /buy SOL 10).\nBlocked when 1h RSI is overbought." , inline(rows), None, mid)
 
 def buy_amount(base, mid=None):
-    amts = sorted({float(day_amount() or MANUAL_DEFAULT_USDT), 5.0, 10.0, 20.0})
+    amts = sorted({float(position_size() or MANUAL_DEFAULT_USDT), 5.0, 10.0, 20.0})
     show(f"🛒 BUY {base}\nHow much USDT? (market order, stop-loss placed at once)", inline([[(f"${a:g}", f"by:{base}:{a:g}") for a in amts], [("🔙 Buy", "m:buy")]]), None, mid)
 
 def coin_picker(mid=None):
@@ -5112,6 +5155,8 @@ def _find_base(q):
 QUERY_HELP = ("🧭 ASK THE MARKET (type in the message box)\n"
               "• gainers\n• losers\n"
               "• buy · sell · hold · watch  (or 'verdict' for all four) → coins with that verdict, with price, RSI, MA5, MA10, 24H, volume and short/long term\n"
+              "• strong buy · strong sell · bullish · strong bullish · falling knife → same list for those labels (words can be combined, e.g. 'bullish strong buy')\n"
+              "• signals → ONE word that shows all seven lists together (buy, sell, falling knife, bullish, strong bullish, strong buy, strong sell), one line per coin; add a number for more rows\n"
               "• or a coin name: SOL, PEPE…\n• /plan → today's strategies chosen by the AI vote\nAdd a number for more rows, e.g. gainers 12 or buy 5.")
 _Q_LABEL = {"gainers": "Gainers", "losers": "Losers", "good": "Tokens looking good", "early": "Early entries", "late": "Late entries", "neutral": "Neutral tokens",
             "overbought": "Overbought tokens", "oversold": "Oversold tokens", "volume": "Most traded", "help": "Market help", "filter": "RSI and volume filter", "verdict": "Verdict list"}
@@ -5147,10 +5192,17 @@ def market_intent(text):
     t = re.sub(r"[^a-z0-9 ]", " ", str(text).lower()).strip(); w = t.split()
     if not w or len(w) > 6: return None
     ws = set(w); nums = [int(x) for x in w if x.isdigit()]; n = max(3, min(15, nums[0])) if nums else 8
-    vs = [v.upper() for v in ("buy", "sell", "hold", "watch") if v in ws]
-    if ws & {"verdict", "verdicts"} and not vs: vs = ["BUY", "SELL", "HOLD", "WATCH"]
-    if vs and ws <= {"buy", "sell", "hold", "watch", "verdict", "verdicts", "list", "all", "coins", "coin", "tokens", "token", "and"} | {x for x in w if x.isdigit()}:
-        return "verdict", {"v": vs, "n": nums[0] if nums else None}          # checked BEFORE the coin search, because HOLD and others are also real coin names
+    if ws & {"signals", "signal"} and ws <= {"signals", "signal", "all", "list", "coins", "tokens"} | {x for x in w if x.isdigit()}:
+        return "verdict", {"v": ["BUY", "SELL", "FALLING KNIFE", "BULLISH", "STRONG BULLISH", "STRONG BUY", "STRONG SELL"], "n": nums[0] if nums else None, "compact": True}      # ONE word shows all seven lists, one line per coin
+    tt = " " + " ".join(w) + " "; ext = []                      # multi-word labels first, so "strong buy" is not read as "buy"
+    for ph, lab in (("strong bullish", "STRONG BULLISH"), ("strong buy", "STRONG BUY"), ("strong sell", "STRONG SELL"), ("falling knives", "FALLING KNIFE"), ("falling knife", "FALLING KNIFE"),
+                    ("knives", "FALLING KNIFE"), ("knife", "FALLING KNIFE"), ("bullish", "BULLISH")):
+        if f" {ph} " in tt: ext.append(lab); tt = tt.replace(f" {ph} ", " ", 1)
+    w2 = tt.split(); ws2 = set(w2)
+    vs = ext + [v.upper() for v in ("buy", "sell", "hold", "watch") if v in ws2]
+    if ws2 & {"verdict", "verdicts"} and not vs: vs = ["BUY", "SELL", "HOLD", "WATCH"]
+    if vs and ws2 <= {"buy", "sell", "hold", "watch", "verdict", "verdicts", "list", "all", "coins", "coin", "tokens", "token", "and"} | {x for x in w2 if x.isdigit()}:
+        return "verdict", {"v": list(dict.fromkeys(vs)), "n": nums[0] if nums else None}          # checked BEFORE the coin search, because HOLD and others are also real coin names
     if len(w) == 1 and (is_stock_token(w[0]) or f"{w[0].upper()}/USDT" in exchange.markets): return None
     if ws & {"help", "queries", "commands"} and len(w) <= 3: return "help", n
     if ws & {"gainers", "gainer", "pumping", "pumps", "movers"}: return "gainers", n
@@ -5368,30 +5420,58 @@ def coin_term(base):
         return "SHORT", "no daily uptrend"
     except Exception: return "SHORT", "daily chart unavailable"
 
+def ext_labels(x, c, need4=False):
+    """Every label a coin earns right now: {label: reason}. BUY/SELL/HOLD/WATCH come from coin_verdict; the others:
+    FALLING KNIFE = the bot's own buy block (24H -8% or worse and price under 1H MA5); BULLISH = 1H price > MA5 > MA10 with RSI 50-74;
+    STRONG BULLISH = BULLISH + price over MA20, RSI 55-70, normal volume, and 4H also up (price > MA5 > MA10, RSI 50-70);
+    STRONG BUY = verdict BUY + STRONG BULLISH; STRONG SELL = 1H and 4H both falling (price < MA5 < MA10) with 1H RSI under 40."""
+    out = {}; d, why = coin_verdict(x, c)
+    if d: out[d] = why
+    rsi, p, m5, m10, m20 = (x.get(k) for k in ("rsi", "price", "ma5", "ma10", "ma20"))
+    if None in (rsi, p, m5, m10): return out
+    if verdict_flag(x, c) == "FALLING KNIFE": out["FALLING KNIFE"] = f"24H {c:+.1f}% and price under MA5: the bot blocks buying"
+    t4 = x.get("tf4")
+    if p > m5 > m10 and 50 <= rsi < 75:
+        out["BULLISH"] = f"1H price > MA5 > MA10, RSI {rsi:.0f}"
+        if need4 and not t4 and x.get("sym"): t4 = tf4_data(x["sym"])
+        vx = x.get("volx")
+        if (t4 and m20 is not None and p > m20 and 55 <= rsi <= 70 and vx is not None and vx >= VERDICT_MIN_VOLX
+                and t4["p4"] > t4["m5_4"] > t4["m10_4"] and t4.get("rsi4") is not None and 50 <= t4["rsi4"] <= 70):
+            out["STRONG BULLISH"] = f"1H and 4H both up, price over MA20, RSI {rsi:.0f}/{t4['rsi4']:.0f}, volume x{vx:.1f}"
+            if d == "BUY": out["STRONG BUY"] = why
+    if p < m5 < m10 and rsi < 40:
+        if need4 and not t4 and x.get("sym"): t4 = tf4_data(x["sym"])
+        if t4 and t4["p4"] < t4["m5_4"] < t4["m10_4"]: out["STRONG SELL"] = f"1H and 4H both falling, RSI {rsi:.0f}/{(t4.get('rsi4') or 0):.0f}"
+    return out
+
 def verdict_query(f, mid=None):
     back = inline([[("🧭 Help", "a:qhelp"), ("🌐 Market", "m:market"), ("💼 Portfolio", "pf:r")]])
     try:
-        want = f["v"]; n = max(3, min(15, f["n"])) if f.get("n") else (8 if len(want) == 1 else 4)
+        want = f["v"]; n = max(3, min(15, f["n"])) if f.get("n") else (5 if f.get("compact") else 8 if len(want) == 1 else 4)
         uni = token_universe(True)
         tm = _timed(sorted(uni, key=lambda r: r[2], reverse=True), QUERY_SCAN)
         held = {p["symbol"].split("/")[0] for p in get_positions()}
-        groups = {v: [] for v in want}; counts = {"BUY": 0, "SELL": 0, "HOLD": 0, "WATCH": 0}
+        groups = {v: [] for v in want}; counts = {}; need4 = any(v.startswith("STRONG") for v in want)
         for b, p, c, r, e, lab, v in tm:
             x = (_MA_LAST.get(b) or (0, {}))[1]
-            d, why = coin_verdict(x, c)
-            if d: counts[d] += 1
-            if d in groups: groups[d].append((b, p, c, r, x, v, why))
-        icon = {"BUY": "🟢", "SELL": "🔴", "HOLD": "🟡", "WATCH": "👀"}
-        out = [f"🧭 VERDICT LIST", f"Checked {len(tm)} of {len(uni)} tokens · BUY {counts['BUY']} · SELL {counts['SELL']} · HOLD {counts['HOLD']} · WATCH {counts['WATCH']}"]
+            labs = ext_labels(x, c, need4)
+            for k in labs: counts[k] = counts.get(k, 0) + 1
+            for k in want:
+                if k in labs: groups[k].append((b, p, c, r, x, v, labs[k]))
+        icon = {"BUY": "🟢", "SELL": "🔴", "HOLD": "🟡", "WATCH": "👀", "FALLING KNIFE": "🔪", "BULLISH": "📈", "STRONG BULLISH": "🚀", "STRONG BUY": "🟢🟢", "STRONG SELL": "🔴🔴"}
+        shown_ = ["BUY", "SELL", "HOLD", "WATCH"] + [k for k in want if k not in ("BUY", "SELL", "HOLD", "WATCH")]
+        out = [f"🧭 VERDICT LIST", f"Checked {len(tm)} of {len(uni)} tokens · " + " · ".join(f"{k} {counts.get(k, 0)}" for k in shown_)]
         for v in want:
             rows = groups[v][:n]
             out.append(f"\n{icon[v]} {v} · {len(groups[v])} found" + (f" (top {len(rows)} by volume)" if len(groups[v]) > len(rows) else ""))
             if not rows: out.append("Nothing right now."); continue
+            if f.get("compact"):
+                out += [f"{'★ ' if b in held else ''}{b} ${_px(p)} · 24H {c:+.1f}% · RSI {r:.0f} · {why[:46]}" for b, p, c, r, x, vol, why in rows]; continue
             for b, p, c, r, x, vol, why in rows:
                 term, tw = coin_term(b)
-                out += ["", f"{'★ ' if b in held else ''}{b} — {v} · {term} TERM", f"Price ${_px(p)}", f"1H RSI {r:.0f}" + f" · MA5 {_px(x['ma5'])} · MA10 {_px(x['ma10'])}", *([f"4H RSI {x['tf4']['rsi4']:.0f} · MA5 {_px(x['tf4']['m5_4'])} · MA10 {_px(x['tf4']['m10_4'])}"] if x.get("tf4") and x["tf4"].get("rsi4") is not None else []),
+                out += ["", f"{'★ ' if b in held else ''}{b} — {v} · {term} TERM" + (f" · ⛔ {_fl}: buying blocked" if (_fl := verdict_flag(x, c)) and _fl not in v else ""), f"Price ${_px(p)}", f"1H RSI {r:.0f}" + f" · MA5 {_px(x['ma5'])} · MA10 {_px(x['ma10'])}", *([f"4H RSI {x['tf4']['rsi4']:.0f} · MA5 {_px(x['tf4']['m5_4'])} · MA10 {_px(x['tf4']['m10_4'])}"] if x.get("tf4") and x["tf4"].get("rsi4") is not None else []),
                                                                        f"24H {c:+.1f}% · Vol {vol / 1e6:.1f}M" + (f" · now x{x['volx']:.1f} of normal" if x.get("volx") is not None else ""), f"Why: {why}", f"Term: {tw}"]
-        out.append("\nBUY needs 1H + 4H both up, RSI in range and normal volume (no AI). Term is from the daily chart. ★ you hold it. Advisory only.")
+        out.append("\nBUY needs 1H + 4H both up, RSI in range and normal volume (no AI). Strong = 1H and 4H agree with RSI and volume in range. Term is from the daily chart. ★ you hold it. Advisory only.")
         txt = "\n".join(out)
         if len(txt) > 3900: txt = txt[:3850].rsplit("\n", 1)[0] + "\n… (shortened: add a smaller number, e.g. buy 5)"
         show(txt, back, None, mid)
@@ -5523,7 +5603,10 @@ def menu_callback(data, use):
         show("🧹 DATA RESET\nClears stored market prices and technical-indicator data only, then refetches fresh data.\nKept: positions, trade history, exclusions, trading settings, saved records.\nThe automatic 24-hour reset cycle keeps its own clock.\n" + price_technical_reset_status(),
              inline([[("✅ Confirm reset", "dr:go"), ("✖ Cancel", "m:setting")]]), None, use)
     elif data == "dr:go":
-        try: manual_data_reset(); msg = "✅ Data reset done. Prices and technical data are refetching.\nPositions, trade history, exclusions and settings are unchanged."
+        try:
+            if kv_get("price_tech_reset_enabled", "0") != "1":      # first tap: reset now and start the automatic 24-hour cycle from this moment
+                start_price_technical_reset(); msg = "✅ Data reset done. Prices and technical data are refetching.\nAutomatic reset now runs every 24 hours from this tap.\nPositions, trade history, exclusions and settings are unchanged."
+            else: manual_data_reset(); msg = "✅ Data reset done. Prices and technical data are refetching.\nPositions, trade history, exclusions and settings are unchanged."
         except Exception as e: msg = f"❌ Data reset failed: {str(e)[:120]}"
         show(msg + "\n" + price_technical_reset_status(), inline([[("⚙️ Settings", "m:setting")]]), None, use)
     elif data == "rt:confirm":
@@ -5965,7 +6048,13 @@ def open_new_token(sym, spend, auto=False):
         t = exchange.fetch_ticker(sym); price = float(t.get("last") or 0)
         if price <= 0: raise ValueError("live price unavailable")
         free = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
-        spend = math.floor(min(float(spend), free) * 100) / 100
+        eq = equity()
+        risk_cap = risk_position_budget(eq, free, NEW_STOP_PCT, RISK_PER_TRADE_PCT)
+        if auto:
+            spend = risk_cap
+        else:
+            # A manually entered new-token amount is a ceiling; risk sizing still applies.
+            spend = math.floor(min(float(spend), free, risk_cap) * 100) / 100
         if spend < MIN_ORDER_USDT: raise ValueError(f"not enough free USDT (have ${free:.2f}, need at least ${MIN_ORDER_USDT:.2f})")
         order = place_market_buy(sym, spend)
         px, filled, base_fee = fill_info(order, sym, spend / price)
