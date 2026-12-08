@@ -82,6 +82,7 @@ STABLES = {'USDT', 'USDC', 'DAI', 'FDUSD', 'TUSD', 'USDD', 'USDE'}
 # ---------------- STRATEGY SWITCHES ----------------
 STRATEGY_PULLBACK = True
 STRATEGY_MOMENTUM = True
+REGIME_ROUTER_ENABLED = os.getenv("REGIME_ROUTER_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")  # central market-aware gate for automatic entries
 
 # ---------------- MOMENTUM STRATEGY ----------------
 MOMENTUM_SCAN_SECONDS   = max(60, _eint("MOMENTUM_SCAN_SECONDS", "60"))
@@ -189,10 +190,17 @@ PENDING = {"action": None, "t": 0}
 STATE = {"gates": [], "audit_open": {}, "hb_engine": time.time(), "hb_tg": time.time(),
          "chat": [], "btc_blocked": None, "errors": [], "rl": [], "breaker": False, "daily_equity_alert": False, "scan_running": False, "scan_started": 0, "scan_finished": 0,
          "best": None, "last_stop_check": 0, "chat_mode": False,
-         "momentum": [], "momentum_last_scan": 0}
+         "momentum": [], "momentum_last_scan": 0, "market_regime": None}
 LOCK = threading.RLock()
 EXEC_LOCK = threading.RLock()  # serialises all exchange orders and matching position-state updates
+_UI_GEN_LOCK = threading.Lock()  # assigns a newer display generation as soon as Telegram receives a new user action
 STARTED = time.time()
+
+def _new_ui_generation():
+    """Make the newest Telegram action the only action allowed to update the active command screen."""
+    with _UI_GEN_LOCK:
+        STATE["cancel_gen"] = int(STATE.get("cancel_gen", 0) or 0) + 1
+        return STATE["cancel_gen"]
 
 def _redact_secrets(value):
     """Mask credentials from logs, including Telegram's token-bearing request URLs."""
@@ -217,7 +225,7 @@ VOICE_ALERTS = os.getenv("VOICE_ALERTS", "1").strip().lower() not in ("0", "fals
 TEXT_ALERTS = os.getenv("TEXT_ALERTS", "1").strip().lower() not in ("0", "false", "no", "off")     # written alerts; with voice ON and text OFF the alert layer updates silently, in place
 VOICE_LANG = (os.getenv("VOICE_LANG", "en") or "en").strip()
 VOICE_MAX_CHARS = _eint("VOICE_MAX_CHARS", "420")
-SINGLE_SCREEN = os.getenv("SINGLE_SCREEN", "1").strip().lower() not in ("0", "false", "no", "off")     # ONE Telegram screen: output, AI room and alert inbox share one message
+SINGLE_SCREEN = True  # User requirement: exactly one active command-output message; legacy stacked output layers are disabled.
 SILENT_PREFIXES = ("🛡", "🔁", "✅", "🔧", "🧹", "ℹ️")      # routine alerts update the Alerts layer in place (no buzz, nothing moves)
 STARTUP_CLEAN = os.getenv("STARTUP_CLEAN", "1") == "1"
 SWEEP_SPAN = 400
@@ -663,7 +671,7 @@ def inbox_view():
     row = []
     if n > 1: row += [{"text": "◀" if page < n - 1 else "·", "callback_data": f"ip:{min(page + 1, n - 1)}"}, {"text": f"{page + 1}/{n}", "callback_data": f"ip:{page}"}, {"text": "▶" if page > 0 else "·", "callback_data": f"ip:{max(page - 1, 0)}"}]
     pr = prop_row(); ch = bool(STATE.get("chat_mode"))
-    last = [{"text": "↩ Back to AI" if ch else "↩ Back", "callback_data": "ci:back"}] + ([{"text": "🚪 Exit AI", "callback_data": "chat:exit"}] if ch else []) + [{"text": "🗑 Clear", "callback_data": "al:clear"}]
+    last = [{"text": "↩ Back to AI" if ch else "↩ Back", "callback_data": "ci:back"}] + ([{"text": "🚪 Exit AI", "callback_data": "chat:exit"}] if ch else [{"text": "🚪 Exit · Menu", "callback_data": "x:exit"}]) + [{"text": "🗑 Clear", "callback_data": "al:clear"}]
     return text.replace("🔔 ALERTS", "📥 INBOX", 1), {"inline_keyboard": ([pr] if pr else []) + ([row] if row else []) + [last]}
 
 def screen_render(transient=None):
@@ -675,11 +683,13 @@ def screen_render(transient=None):
         else:
             dl = STATE.get("disp_last") or {}
             cur = STATE.get("out_cur") or (dl.get("text"), dl.get("kb"), dl.get("mode"))
-            t, kb, mode = cur if cur and cur[0] else ("📋 Ready. Use the Menu button below.", nav_kb(), None)
+            t, kb, mode = cur if cur and cur[0] else ("📋 Ready. Use the Menu button below.", with_exit(nav_kb()), None)
             t, kb = _decorate(t, kb)
         _raw_display(t, kb, mode)
 
 def _display_write(text, kb, mode, mid=None):
+    # A newer Telegram command/button owns the screen immediately; stale workers cannot redraw over it.
+    if _cancelled(): return
     if SINGLE_SCREEN:
         STATE["out_cur"] = (text, kb, mode)
         if STATE.get("view", "out") != "out": return            # an output that arrives while the AI room / inbox is open waits behind it
@@ -696,12 +706,27 @@ def _raw_display(text, kb, mode, mid=None):
         mid = None   # never draw the output layer on top of the alert/menu layer
     if mid:
         r = tg_api("editMessageText", {**body, "message_id": int(mid)}, quiet=True)
-        if r.get("ok") or "not modified" in str(r.get("description", "")): return
-        log(f"show edit failed mid={mid}: {str(r.get('description','?'))[:120]}")
+        desc = str((r or {}).get("description", "")).lower()
+        if (r or {}).get("ok") or "not modified" in desc: return
+        # A timeout/rate-limit/unknown Telegram response is NOT permission to send another output.
+        # Keep the known active message ID and wait for the next user action rather than stacking messages.
+        missing = any(k in desc for k in ("message to edit not found", "message_id_invalid"))
+        uneditable = "message can't be edited" in desc or "message cannot be edited" in desc or "message is not editable" in desc
+        if not (missing or uneditable):
+            log(f"show edit deferred mid={mid}: {desc[:120] or 'Telegram response unavailable'}")
+            return
+        if uneditable and not missing:
+            deleted = tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, quiet=True)
+            if not (deleted or {}).get("ok"):
+                log(f"show replacement deferred: could not remove old output mid={mid}")
+                return
+        else:
+            log(f"show output message missing mid={mid}; creating its replacement")
+        kv_set("disp_mid", "")
+        mid = None
     r = tg_api("sendMessage", body)
     if r.get("ok"):
         kv_set("disp_mid", r["result"]["message_id"])
-        if mid: tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, quiet=True)
         _repost_chat()                                   # the chat layer always stays the lowest of the three
 
 def with_exit(kb):
@@ -765,29 +790,30 @@ def _cb_label(data):
 
 def work_begin(label, mid=None):
     """Replace the Output layer by plain 'working' text (all buttons removed) until the real result arrives; a ticker shows it is alive."""
+    if _cancelled(): return None
     mid = mid or kv_get("disp_mid")
     with _LAYER_LOCK:
         _WORK_N[0] += 1; w = {"id": _WORK_N[0], "label": label, "t": time.time(), "done": False}; STATE["work"] = w
-        _display_write(f"⏳ {label}…\nWorking, the result will appear here.", {"inline_keyboard": []}, None, mid)
+        _display_write(f"⏳ {label}…\nWorking, the result will appear here.", with_exit({"inline_keyboard": []}), None, mid)
     def tick():
         while True:
             time.sleep(3)
             with _LAYER_LOCK:
                 if w["done"] or STATE.get("work") is not w: return
-                _display_write(f"⏳ {label}… {int(time.time() - w['t'])}s\nStill working.", {"inline_keyboard": []}, None, mid)
+                _display_write(f"⏳ {label}… {int(time.time() - w['t'])}s\nStill working.", with_exit({"inline_keyboard": []}), None, mid)
     threading.Thread(target=tick, daemon=True).start()
     return w
 
 def work_end(w):
     """Guarantee the Output layer never stays on 'working': if nothing replaced it, put back the last screen or say it is done."""
-    if not w: return
+    if not w or _cancelled(): return
     with _LAYER_LOCK:
         if STATE.get("work") is w: STATE["work"] = None
         if w["done"]: return
         w["done"] = True
         last = STATE.get("disp_last")
         if last and last.get("text") and not str(last["text"]).startswith("⏳"): _display_write(last["text"], last.get("kb"), last.get("mode"))
-        else: _display_write(f"✅ {w['label']} done. Details are in the Alerts layer above.", nav_kb(), None)
+        else: _display_write(f"✅ {w['label']} done. Details are in the Alerts layer above.", with_exit(nav_kb()), None)
 
 def inline(rows): return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in r] for r in rows]}
 
@@ -1393,6 +1419,24 @@ def _ema(vals, n):
     for v in vals[n:]: e = v * k + e * (1 - k)
     return e
 
+def _closed_ohlcv(ohlcv, timeframe):
+    """Return only fully completed exchange candles; never build signals from a forming candle."""
+    if not ohlcv: return []
+    try:
+        seconds = float(exchange.parse_timeframe(timeframe))
+    except Exception:
+        seconds = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400}.get(timeframe)
+    if not seconds or seconds <= 0: return list(ohlcv[:-1])
+    cutoff = int(time.time() * 1000)
+    closed = []
+    for candle in ohlcv:
+        try:
+            if candle and len(candle) >= 6 and int(candle[0]) + int(seconds * 1000) <= cutoff:
+                closed.append(candle)
+        except (TypeError, ValueError, IndexError):
+            continue
+    return closed
+
 def _atr(ohlcv, n=14):
     if len(ohlcv) < n + 1: return None
     trs = [max(ohlcv[i][2]-ohlcv[i][3], abs(ohlcv[i][2]-ohlcv[i-1][4]), abs(ohlcv[i][3]-ohlcv[i-1][4])) for i in range(1, len(ohlcv))]
@@ -1437,7 +1481,7 @@ def _obv_slope(ohlcv, n=10):
 
 def check_setup(sym):
     try:
-        closes = [x[4] for x in exchange.fetch_ohlcv(sym, '1h', limit=60)]
+        closes = [x[4] for x in _closed_ohlcv(exchange.fetch_ohlcv(sym, '1h', limit=60), '1h')]
         if len(closes) < 20: return False, None, None
         price = closes[-1]; ma5 = sum(closes[-5:]) / 5; ma10 = sum(closes[-10:]) / 10
         rsi = rsi_wilder(closes); ext = (price / ma10 - 1) * 100
@@ -1450,7 +1494,7 @@ BTC_FILTER_CONFIRM_SECONDS = max(60, _eint("BTC_FILTER_CONFIRM_SECONDS", "180"))
 
 def btc_ok():
     try:
-        closes = [x[4] for x in exchange.fetch_ohlcv('BTC/USDT', '1h', limit=60)]
+        closes = [x[4] for x in _closed_ohlcv(exchange.fetch_ohlcv('BTC/USDT', '1h', limit=60), '1h')]
         if len(closes) < 2: raise RuntimeError("insufficient BTC candles")
         rsi = rsi_wilder(closes); drop = (closes[-1] / closes[-2] - 1) * 100
         STATE["btc_error_since"] = None
@@ -2177,6 +2221,10 @@ def place_market_buy(sym, spend):
 
 def open_trade(sym, chg, rsi, reason):
     with EXEC_LOCK:
+        # Final execution-time check: a stale scanner result must never bypass the regime router.
+        if not regime_allows("pullback"):
+            _scan_note("pb_entry", f"blocked {sym}: market regime no longer permits pullback")
+            return False
         if any(p["symbol"] == sym for p in get_positions()):
             log(f"duplicate buy blocked for already tracked position {sym}"); return False
         if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: return False
@@ -2402,7 +2450,7 @@ def cooldown_left(sym):
     except Exception: return 0.0
 
 def gain_15m(sym):
-    c = [x[4] for x in exchange.fetch_ohlcv(sym, '5m', limit=6)]
+    c = [x[4] for x in _closed_ohlcv(exchange.fetch_ohlcv(sym, '5m', limit=6), '5m')]
     return (c[-1] / c[-4] - 1) * 100 if len(c) >= 4 else None
 
 def gate_check(sym, t):
@@ -2468,8 +2516,52 @@ def top15_marketcap_symbols(force=False):
 def _scan_note(kind, status):
     STATE.setdefault("scan", {})[kind] = {"t": time.time(), "status": status}
 
+def update_market_regime():
+    """Classify the broad spot market once per scan cycle; fail closed when breadth/BTC data is unavailable."""
+    rows = token_universe()
+    if not rows or len(rows) < 20:
+        info = {"name": "UNCERTAIN", "allowed": set(), "reason": "insufficient market breadth", "up": None, "median": None}
+        STATE["market_regime"] = info
+        return info
+    changes = [float(r[1]) for r in rows if len(r) > 1 and r[1] is not None]
+    if len(changes) < 20:
+        info = {"name": "UNCERTAIN", "allowed": set(), "reason": "incomplete market breadth", "up": None, "median": None}
+        STATE["market_regime"] = info
+        return info
+    changes.sort()
+    up = sum(1 for x in changes if x > 0) / len(changes)
+    median = changes[len(changes) // 2]
+    abs_changes = sorted(abs(x) for x in changes)
+    median_abs = abs_changes[len(abs_changes) // 2]
+    btc = STATE.get("btc")
+    btc_blocked = STATE.get("btc_blocked")
+    if btc is None or btc_blocked is None:
+        name, allowed, reason = "UNCERTAIN", set(), "BTC regime unavailable"
+    elif median_abs >= 8.0 or abs(float(btc[1])) >= 2.5:
+        name, allowed, reason = "HIGH_VOLATILITY", set(), "market volatility elevated; new entries paused"
+    elif btc_blocked or up < 0.38 or median < -1.0:
+        name, allowed, reason = "BEARISH", ({"bounce"} if not btc_blocked else set()), "weak breadth/BTC; only confirmed bounce setups" if not btc_blocked else "BTC safety filter is blocking new entries"
+    elif up >= 0.58 and median >= 0.5:
+        name, allowed, reason = "TRENDING_BULLISH", {"pullback", "momentum", "breakout", "verdict", "ai"}, "positive breadth and market momentum"
+    elif 0.42 <= up <= 0.58 and -1.0 <= median <= 1.0:
+        name, allowed, reason = "RANGING", {"pullback", "bounce", "verdict"}, "mixed breadth; favour pullback/bounce setups"
+    else:
+        name, allowed, reason = "UNCERTAIN", set(), "mixed signals; waiting for clearer market direction"
+    info = {"name": name, "allowed": allowed, "reason": reason, "up": up, "median": median, "median_abs": median_abs, "t": time.time()}
+    STATE["market_regime"] = info
+    return info
+
+def regime_allows(kind):
+    """Single permission check for automatic entries; it never manages or closes open positions."""
+    if not REGIME_ROUTER_ENABLED: return True
+    info = STATE.get("market_regime") or update_market_regime()
+    ok = kind in (info.get("allowed") or set())
+    if not ok: _scan_note("regime", f"{info.get('name', 'UNCERTAIN')}: {kind} paused — {info.get('reason', 'no suitable regime')}")
+    return ok
+
 def scan_and_buy():
     if not STRATEGY_PULLBACK: _scan_note("pb", "OFF"); return False
+    if not regime_allows("pullback"): _scan_note("pb", "paused by market-regime selector"); return False
     if not plan_allows("pullback"): _scan_note("pb", "OFF today - AI vote"); return False
     npos = len(get_positions())
     auto_allowed = trading_allowed() and npos < MAX_OPEN_POSITIONS
@@ -2569,7 +2661,7 @@ def momentum_screener():
     # Pre-fetch BTC 1h once for relative strength comparison
     btc_1h = None
     if MOMENTUM_USE_RELATIVE_STRENGTH:
-        try: btc_1h = exchange.fetch_ohlcv('BTC/USDT', '1h', limit=MOMENTUM_RS_LOOKBACK_H + 2)
+        try: btc_1h = _closed_ohlcv(exchange.fetch_ohlcv('BTC/USDT', '1h', limit=MOMENTUM_RS_LOOKBACK_H + 2), '1h')
         except Exception as e: log(f"momentum BTC RS fetch err: {e}")
     cheap = []; top15 = top15_marketcap_symbols(); topset = top_token_set()
     for sym, t in tickers.items():
@@ -2587,8 +2679,8 @@ def momentum_screener():
     def _work(item):
         sym, t = item
         try:
-            o1h = exchange.fetch_ohlcv(sym, '1h', limit=60)
-            o4h = exchange.fetch_ohlcv(sym, '4h', limit=30)
+            o1h = _closed_ohlcv(exchange.fetch_ohlcv(sym, '1h', limit=60), '1h')
+            o4h = _closed_ohlcv(exchange.fetch_ohlcv(sym, '4h', limit=30), '4h')
             ms, comp = momentum_score(sym, t, o1h, o4h)
             rsi_1h = comp.get("rsi"); cl = [c[4] for c in o1h] if o1h else []
             m = {"sym": sym, "score": ms, "price": t.get('last') or (cl[-1] if cl else 0), "pct": t.get('percentage') or 0,
@@ -2678,6 +2770,7 @@ def momentum_scan():
 
 def scan_and_buy_momentum():
     if not STRATEGY_MOMENTUM or not MOMENTUM_AUTO_BUY: return False
+    if not regime_allows("momentum"): _scan_note("mo_buy", "paused by market-regime selector"); return False
     if not plan_allows("momentum"): _scan_note("mo_buy", "OFF today - AI vote"); return False
     if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: _scan_note("mo_buy", "no buy - paused / max positions"); return False
     if MOMENTUM_USE_BTC_FILTER and not btc_ok(): _scan_note("mo_buy", "no buy - BTC filter blocking"); return False
@@ -2701,11 +2794,11 @@ def scan_and_buy_momentum():
             if price > r["price"] * (1 + MOMENTUM_ANTI_CHASE_PRICE): continue
             current_pct = t.get('percentage') or 0
             if current_pct - r["pct"] > MOMENTUM_ANTI_CHASE_24H: continue
-            o1h = exchange.fetch_ohlcv(sym, '1h', limit=60)
+            o1h = _closed_ohlcv(exchange.fetch_ohlcv(sym, '1h', limit=60), '1h')
             current_rsi_1h = rsi_wilder([c[4] for c in o1h])
             if current_rsi_1h is None or current_rsi_1h > MOMENTUM_MAX_RSI_1H: continue
             if abs(current_rsi_1h - r["rsi"]) > MOMENTUM_RSI_DRIFT_MAX: continue
-            o4h = exchange.fetch_ohlcv(sym, '4h', limit=30)
+            o4h = _closed_ohlcv(exchange.fetch_ohlcv(sym, '4h', limit=30), '4h')
             current_rsi_4h = rsi_wilder([c[4] for c in o4h]) if len(o4h) >= 20 else None
             if current_rsi_4h is None or current_rsi_4h > MOMENTUM_MAX_RSI_4H: continue
             ok, fails, _ = gate_check(sym, t)
@@ -2721,8 +2814,10 @@ def scan_and_buy_momentum():
             tp_pct = (tp1 - price) / price * 100
             if sl_pct <= 0 or sl_pct > MOMENTUM_MAX_STOP_PCT: continue
             if tp_pct / sl_pct < MOMENTUM_MIN_RR: continue
-            if not gate_auto("momentum", sym, f"Price {price:.6g} · 24H {current_pct:+.1f}% · 1H RSI {current_rsi_1h:.0f} · 4H RSI {current_rsi_4h:.0f}\nStop {sl_pct:.1f}% below · target +{tp_pct:.1f}%"): continue
+            if not gate_auto("momentum", sym, f"Price {price:.6g} · 24H {current_pct:+.1f}% · 1H RSI {current_rsi_1h:.0f} · 4H RSI {current_rsi_4h:.0f}\nStop {sl_pct:.1f}% below · projected RR reference +{tp_pct:.1f}% (not an automatic sell)"): continue
             with EXEC_LOCK:
+                # Recheck immediately before order submission in case the market regime changed.
+                if not regime_allows("momentum"): continue
                 if not trading_allowed() or any(p["symbol"] == sym for p in get_positions()) or len(get_positions()) >= MAX_OPEN_POSITIONS: continue
                 spend = position_size_momentum(sl_pct, btc_down=btc_down)
                 if spend < MIN_ORDER_USDT: return False
@@ -2964,23 +3059,23 @@ def _new_gate(sym, t):
 def _breakout_signal(o1h):
     """Last CLOSED 1h candle closed above the highest high of the 24 candles before it, on at least 2x the average volume, RSI 55-72."""
     if len(o1h) < 40: return None
-    c = o1h[-2]; prev = o1h[-26:-2]; hist = o1h[-46:-2]
+    c = o1h[-1]; prev = o1h[-25:-1]; hist = o1h[-45:-1]
     level = max(float(x[2]) for x in prev); close = float(c[4])
     avg_v = sum(float(x[5]) for x in hist) / max(1, len(hist))
-    rsi = rsi_wilder([float(x[4]) for x in o1h[:-1]])
+    rsi = rsi_wilder([float(x[4]) for x in o1h])
     if close <= level or avg_v <= 0 or float(c[5]) < 2.0 * avg_v or rsi is None or not (55 <= rsi <= 72): return None
     return {"level": level, "vol_x": float(c[5]) / avg_v, "rsi": rsi}
 
 def _bounce_signal(o1h, sym):
     """1h RSI at 30 or lower, last closed candle green (the bounce has started), and the DAILY chart still above its MA50."""
     if len(o1h) < 30: return None
-    closes = [float(x[4]) for x in o1h[:-1]]; rsi = rsi_wilder(closes)
+    closes = [float(x[4]) for x in o1h]; rsi = rsi_wilder(closes)
     if rsi is None: return None
     recent = [rsi_wilder(closes[:len(closes) - k]) for k in (1, 2, 3)]
     if not (min([rsi] + [x for x in recent if x is not None]) <= 30 and rsi < 45): return None
-    last = o1h[-2]
+    last = o1h[-1]
     if float(last[4]) <= float(last[1]): return None
-    d = [float(c[4]) for c in exchange.fetch_ohlcv(sym, '1d', limit=60) if c and c[4] is not None]
+    d = [float(c[4]) for c in _closed_ohlcv(exchange.fetch_ohlcv(sym, '1d', limit=60), '1d') if c and c[4] is not None]
     if len(d) < 50 or d[-1] <= sum(d[-50:]) / 50: return None
     return {"rsi": rsi, "low": min(float(x[3]) for x in o1h[-7:-1]), "ma10": sum(closes[-10:]) / 10}
 
@@ -2988,6 +3083,10 @@ def _open_new_kind(sym, price, sl, tp1, trail, kind, count_key, count, head, det
     sl_pct = (price - sl) / price * 100; tp_pct = (tp1 - price) / price * 100
     btc_down = bool(STATE.get("btc_blocked"))
     with EXEC_LOCK:
+        # All breakout, bounce, verdict and generated-strategy orders pass one final shared gate.
+        if not regime_allows(kind):
+            _scan_note("ns_entry", f"blocked {sym}: {kind} not permitted by current market regime")
+            return False
         if not trading_allowed() or any(p["symbol"] == sym for p in get_positions()) or len(get_positions()) >= MAX_OPEN_POSITIONS: return False
         spend = position_size_momentum(sl_pct, btc_down=btc_down)
         if spend < MIN_ORDER_USDT: return False
@@ -3023,13 +3122,13 @@ def scan_new_strategies():
     kv_, cv = f"vb_count:{today()}", 0
     try: cv = int(kv_get(kv_, 0) or 0)
     except Exception: cv = 0
-    do_b = STRATEGY_BREAKOUT and plan_allows("breakout") and (not _daycap(cb)); do_n = STRATEGY_BOUNCE and plan_allows("bounce") and (not _daycap(cn))
-    do_v = STRATEGY_VERDICT and plan_allows("verdict") and (not _daycap(cv))
+    do_b = STRATEGY_BREAKOUT and plan_allows("breakout") and regime_allows("breakout") and (not _daycap(cb)); do_n = STRATEGY_BOUNCE and plan_allows("bounce") and regime_allows("bounce") and (not _daycap(cn))
+    do_v = STRATEGY_VERDICT and plan_allows("verdict") and regime_allows("verdict") and (not _daycap(cv))
     cg = {}
     for q in plan_gens():
         try: cg[q["id"]] = int(kv_get(f"g_count:{today()}:{q['id']}", 0) or 0)
         except Exception: cg[q["id"]] = 0
-    gspecs = [q for q in plan_gens() if not _daycap(cg.get(q["id"], 0))]
+    gspecs = [q for q in plan_gens() if regime_allows("ai") and not _daycap(cg.get(q["id"], 0))]
     if not (do_b or do_n or do_v or gspecs): _scan_note("ns", "daily limit used"); return
     held = {p["symbol"] for p in get_positions()}
     uni = sorted([r for r in token_universe() if r[2] >= MIN_VOLUME_USDT and f"{r[0]}/USDT" not in held], key=lambda r: -r[2])[:NEWSTRAT_CANDIDATES]
@@ -3037,7 +3136,7 @@ def scan_new_strategies():
     def look(r):
         sym = f"{r[0]}/USDT"
         try:
-            o1h = exchange.fetch_ohlcv(sym, '1h', limit=60)
+            o1h = _closed_ohlcv(exchange.fetch_ohlcv(sym, '1h', limit=60), '1h')
             b = _breakout_signal(o1h) if do_b else None
             n = None if b else (_bounce_signal(o1h, sym) if do_n else None)
             v = g = None
@@ -3079,7 +3178,7 @@ def scan_new_strategies():
             sl_pct = (price - sl) / price * 100
             if sl_pct < 0.6 or sl_pct > MOMENTUM_MAX_STOP_PCT: continue
             if (tp1 - price) / price * 100 / sl_pct < 1.2: continue
-            if not gate_auto(kind, sym, f"Price {price:.6g} · stop {sl_pct:.1f}% below · target +{(tp1 - price) / price * 100:.1f}%\n{detail}"): continue
+            if not gate_auto(kind, sym, f"Price {price:.6g} · stop {sl_pct:.1f}% below · projected RR reference +{(tp1 - price) / price * 100:.1f}% (not an automatic sell)\n{detail}"): continue
             if _open_new_kind(sym, price, sl, tp1, trail, kind, ck, cnt, head, detail):
                 _scan_note("ns", f"bought {sym} ({kind})")
                 if b: cb += 1
@@ -3111,7 +3210,7 @@ def write_strategies():
 
 def spec_text(q):
     return (f"{q['name']}: RSI {q['rsi'][0]:g}-{q['rsi'][1]:g}, {q['ma']}, 24H {q['min24']:+g}% to {q['max24']:+g}%, volume x{q['volx']:g}, "
-            f"not more than {q['maxext']:g}% above MA20, stop {q['stop_atr']:g} ATR, target {q['rr']:g}x risk, trail {q['trail']:g}%")
+            f"not more than {q['maxext']:g}% above MA20, stop {q['stop_atr']:g} ATR, RR reference {q['rr']:g}x risk (not an automatic take-profit), trail {q['trail']:g}%")
 
 def spec_match(q, x, o1h, c24):
     rsi, p, m5, m10, ext = x.get("rsi"), x.get("price"), x.get("ma5"), x.get("ma10"), x.get("extension")
@@ -3120,7 +3219,7 @@ def spec_match(q, x, o1h, c24):
     if q["ma"] == "price>ma10" and not (p > m10): return False
     if q["ma"] == "price>ma5" and not (p > m5): return False
     if ext is not None and ext > q["maxext"]: return False
-    v = [float(c[5]) for c in o1h[:-1] if c and c[5] is not None]
+    v = [float(c[5]) for c in o1h if c and c[5] is not None]
     if len(v) < 24: return False
     base = sum(v[-23:-3]) / 20
     return base > 0 and (sum(v[-3:]) / 3) / base >= q["volx"]
@@ -3305,7 +3404,7 @@ def verdict(sym):
 
 def _verdict_raw(sym):
     try:
-        closes = [x[4] for x in exchange.fetch_ohlcv(sym, '1h', limit=40)]
+        closes = [x[4] for x in _closed_ohlcv(exchange.fetch_ohlcv(sym, '1h', limit=40), '1h')]
         price = closes[-1]; ma5 = sum(closes[-5:]) / 5; ma10 = sum(closes[-10:]) / 10; rsi = rsi_wilder(closes)
         if price < ma5 < ma10 or (rsi is not None and rsi < 40): return "SELL", rsi
         return "HOLD", rsi
@@ -3363,7 +3462,7 @@ def entry_timing(sym, ticker=None, force=False):
         return cached[1]
     try:
         t = ticker or exchange.fetch_ticker(sym)
-        candles = exchange.fetch_ohlcv(sym, '1h', limit=35)
+        candles = _closed_ohlcv(exchange.fetch_ohlcv(sym, '1h', limit=35), '1h')
         closes = [float(c[4]) for c in candles if c and c[4] is not None]
         vols = [float(c[5] or 0) for c in candles if c and c[4] is not None and len(c) > 5]
         if len(closes) < 21:
@@ -3459,7 +3558,9 @@ def gates_text():
                       + ("✅ PASS" if r[3] else _short_fail((r[4] or [''])[0])) for i, r in enumerate(ranked, 1))
     line = f"🚦 GATES · {len(rows)}" + (f"/{ss['universe']}" if ss else "") + f" coins · ✅ {npass} pass" + (f" · {ss['secs']:.1f}s" if ss else "")
     bt = STATE.get("btc")
-    return f"{line}\n{head}\n{body}" + (f"\n₿ RSI {bt[0]:.0f} {'BLOCKING' if STATE['btc_blocked'] else 'ok'}" if bt else "")
+    rg = STATE.get("market_regime") or {}
+    regime_line = f"\n🌐 Market regime: {rg.get('name', 'pending')} — {rg.get('reason', 'waiting for scan')}" if REGIME_ROUTER_ENABLED else "\n🌐 Market regime router: OFF"
+    return f"{line}\n{head}\n{body}" + (f"\n₿ RSI {bt[0]:.0f} {'BLOCKING' if STATE['btc_blocked'] else 'ok'}" if bt else "") + regime_line
 
 def show_portfolio(mid=None): show(holdings_text(), inline([[("🔄 Refresh", "pf:r"), ("⚙️ System", "sys:panel")]]), None, mid)
 
@@ -5827,6 +5928,23 @@ def handle_command(txt):
     elif cmd == "/pnl": show(pnl_text(), nav_kb())
     elif cmd == "/history": show(history_text(), nav_kb(), "HTML")
     elif cmd == "/sell": sell_command(arg.strip())
+    elif cmd == "/dca":
+        coin = (arg or "").strip().upper().split("/")[0]
+        if not re.fullmatch(r"[A-Z0-9]{2,15}", coin):
+            send_alert("Usage: /DCA COIN  (example: /DCA SOL). The bot calculates the add-on amount from live balance and risk limits.", layer="out")
+        elif is_stock_token(coin):
+            send_alert(f"⛔ {coin} is a tokenized stock/ETF; DCA is not available for it.", layer="out")
+        elif f"{coin}/USDT" not in exchange.markets or not market_is_active_spot_usdt(f"{coin}/USDT"):
+            send_alert(f"⛔ {coin}/USDT is not an active eligible Bitget spot market.", layer="out")
+        elif not any(p.get("symbol") == f"{coin}/USDT" for p in get_positions()):
+            send_alert(f"⛔ You do not currently hold {coin}; /DCA only adds to an existing position.", layer="out")
+        else:
+            send_alert(f"⏳ DCA requested for {coin}. Calculating the add-on amount from available USDT, position room and portfolio risk limits…", layer="alert")
+            try:
+                ok = execute_manual_buy(f"{coin}/USDT", None)
+                if not ok: send_alert(f"⛔ DCA for {coin} was not placed; see the Alerts layer for the safety/risk reason.", layer="out")
+            except Exception as e:
+                send_alert(f"❌ DCA {coin} not executed: {str(e)[:180]}", layer="out")
     elif cmd == "/momentum": show(momentum_text(), momentum_kb())
     elif cmd == "/chat":
         chat_exit() if STATE.get("chat_mode") else chat_enter()
@@ -5932,9 +6050,8 @@ def go_main_menu(use=None):
     show(menu_text(), menu_kb(), None, use)
 
 def exit_all(use=None):
-    """Exit: cancel the running display jobs safely (an order already sent to the exchange is never interrupted) and return to the main menu."""
-    STATE["cancel_gen"] = STATE.get("cancel_gen", 0) + 1
-    _L.gen = STATE["cancel_gen"]
+    """Exit: cancel running display jobs safely (an order already sent to the exchange is never interrupted) and return to the main menu."""
+    _L.gen = _new_ui_generation()
     w = STATE.get("work")
     if w: w["done"] = True; STATE["work"] = None
     go_main_menu(use)
@@ -6030,10 +6147,12 @@ def _handle_callback(data, mid, use):
 def _bg(fn, *a):
     t = threading.Thread(target=fn, args=a, daemon=True); t.start(); return t
 
-def _run_cmd_bg(text, mid=None):
+def _run_cmd_bg(text, mid=None, request_gen=None):
     _L.ctx = "out"; w = None
     try:
-        _L.gen = STATE.get("cancel_gen", 0)
+        request_gen = STATE.get("cancel_gen", 0) if request_gen is None else request_gen
+        if request_gen != STATE.get("cancel_gen", 0): return  # superseded before its worker started
+        _L.gen = request_gen
         low = text.strip().lower(); is_cmd = low.startswith("/") or low in BUTTONS or low in ("next", "prev")
         if mid:
             _bg(tg_api, "deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, True)   # the typed command vanishes at once (in parallel)
@@ -6060,9 +6179,11 @@ def _run_cmd_bg(text, mid=None):
             try: restore_layers()
             except Exception as e: log(f"keyboard check err: {e}")
 
-def _run_cb_bg(data, mid, cbid=None):
+def _run_cb_bg(data, mid, cbid=None, request_gen=None):
     if cbid: _bg(tg_api, "answerCallbackQuery", {"callback_query_id": cbid}, True)   # stops the spinner at once, in parallel with the work
-    _L.ctx = "out"; _L.gen = STATE.get("cancel_gen", 0)
+    request_gen = STATE.get("cancel_gen", 0) if request_gen is None else request_gen
+    if request_gen != STATE.get("cancel_gen", 0): return  # stale button press cannot overwrite a newer screen
+    _L.ctx = "out"; _L.gen = request_gen
     try: handle_callback(data, mid)
     except Exception as e: log(f"bg cb err: {e}")
     finally: _L.ctx = None
@@ -6097,13 +6218,15 @@ def listen_telegram():
                     chat_id = str(cb_message.get("chat", {}).get("id", ""))
                     sender_id = str((cb.get("from") or {}).get("id", ""))
                     if chat_id == TG_CHAT_ID and _telegram_sender_allowed(sender_id):
-                        threading.Thread(target=_run_cb_bg, args=(cb.get("data", ""), cb_message.get("message_id"), cb["id"]), daemon=True).start()
+                        request_gen = _new_ui_generation()
+                        threading.Thread(target=_run_cb_bg, args=(cb.get("data", ""), cb_message.get("message_id"), cb["id"], request_gen), daemon=True).start()
                     continue
                 m = upd.get("message") or {}
                 if str(m.get("chat", {}).get("id", "")) != TG_CHAT_ID: continue
                 if not _telegram_sender_allowed((m.get("from") or {}).get("id")): continue
                 if m.get("text"):
-                    threading.Thread(target=_run_cmd_bg, args=(m["text"], m.get("message_id")), daemon=True).start()
+                    request_gen = _new_ui_generation()
+                    threading.Thread(target=_run_cmd_bg, args=(m["text"], m.get("message_id"), request_gen), daemon=True).start()
         except Exception as e:
             log(f"TG Listener ERR: {_redact_secrets(e)}"); time.sleep(5)
 
@@ -6131,6 +6254,10 @@ def _scan_cycle_bg():
     """Keep slow market-universe scans off the position-management heartbeat."""
     _L.ctx = "scan"  # route every scanner request through the shared rate-limited scan client
     try:
+        # Refresh BTC state and the broad-market regime before any automatic strategy can enter.
+        try: btc_ok()
+        except Exception as e: log(f"regime BTC refresh: {str(e)[:80]}")
+        update_market_regime()
         scan_and_buy()
         momentum_scan()
         scan_and_buy_momentum()
