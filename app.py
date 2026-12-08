@@ -2423,6 +2423,7 @@ def scan_and_buy():
     held = {p['symbol'] for p in get_positions()}; top15 = top15_marketcap_symbols(); topset = top_token_set()
     for sym, t in tickers.items():
         base = sym.split('/')[0]
+        if not market_is_active_spot_usdt(sym): continue
         if not sym.endswith('/USDT') or ':' in sym or base in STABLES or base in EXCLUDE_COINS or base in top15 or sym in held or is_stock_token(base) or (topset is not None and base not in topset): continue
         if re.search(r'\d+[LS]$', base): continue
         if (t.get('percentage') or 0) > 0 and (t.get('quoteVolume') or 0) > MIN_VOLUME_USDT and t.get('last'): cands.append((sym, t))
@@ -2518,6 +2519,7 @@ def momentum_screener():
     cheap = []; top15 = top15_marketcap_symbols(); topset = top_token_set()
     for sym, t in tickers.items():
         base = sym.split('/')[0]
+        if not market_is_active_spot_usdt(sym): continue
         if not sym.endswith('/USDT') or ':' in sym: continue
         if base in STABLES or base in EXCLUDE_COINS or base in top15 or is_stock_token(base) or (topset is not None and base not in topset): continue
         if re.search(r'\d+[LS]$', base): continue
@@ -5227,8 +5229,23 @@ CATALOG_SECONDS = max(20, _eint("CATALOG_SECONDS", "60"))
 _CAT = {"t": 0.0, "rows": [], "stat": {}, "raw": []}
 _CAT_LOCK = threading.Lock()
 
+def market_is_active_spot_usdt(sym):
+    """Only admit markets that Bitget currently exposes as active spot USDT pairs."""
+    try:
+        market = exchange.markets.get(sym)
+        if not market:
+            return False
+        if market.get("active") is False or market.get("spot") is False:
+            return False
+        if market.get("quote") != "USDT":
+            return False
+        return True
+    except Exception:
+        return False
+
 def catalog_classify(sym, x, refused):
     base = sym.split('/')[0]
+    if not market_is_active_spot_usdt(sym): return "inactive / unavailable market"
     if base in STABLES: return "stablecoin"
     if re.search(r'\d+[LS]$', base): return "leveraged token"
     if is_stock_token(base): return "tokenized stock / ETF"
