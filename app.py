@@ -203,6 +203,7 @@ VOICE_ALERTS = os.getenv("VOICE_ALERTS", "1").strip().lower() not in ("0", "fals
 TEXT_ALERTS = os.getenv("TEXT_ALERTS", "1").strip().lower() not in ("0", "false", "no", "off")     # written alerts; with voice ON and text OFF the alert layer updates silently, in place
 VOICE_LANG = (os.getenv("VOICE_LANG", "en") or "en").strip()
 VOICE_MAX_CHARS = _eint("VOICE_MAX_CHARS", "420")
+SINGLE_SCREEN = os.getenv("SINGLE_SCREEN", "1").strip().lower() not in ("0", "false", "no", "off")     # ONE Telegram screen: output, AI room and alert inbox share one message
 SILENT_PREFIXES = ("🛡", "🔁", "✅", "🔧", "🧹", "ℹ️")      # routine alerts update the Alerts layer in place (no buzz, nothing moves)
 STARTUP_CLEAN = os.getenv("STARTUP_CLEAN", "1") == "1"
 SWEEP_SPAN = 400
@@ -266,7 +267,7 @@ def tts_mp3(text):
     return out
 
 def send_voice_note(text):
-    """Send a voice alert, then remove it after its reported playback duration.
+    """Send a voice alert, then remove it after its reported playback duration plus a 45-second grace period.
     Telegram provides no playback-finished callback, so duration-based deletion is the closest supported behaviour.
     """
     mp3 = tts_mp3(text)
@@ -278,7 +279,7 @@ def send_voice_note(text):
     duration = max(1, int((result.get("voice") or {}).get("duration", 1) or 1))
     if mid:
         def _remove_played_voice():
-            time.sleep(duration + 1)
+            time.sleep(duration + 45)
             tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, quiet=True)
         threading.Thread(target=_remove_played_voice, daemon=True).start()
     return mid
@@ -320,6 +321,7 @@ def alert_kb(page=0, n=1):
     return {"inline_keyboard": ([pr] if pr else []) + [row]}
 
 def _repost_display():
+    if SINGLE_SCREEN: return
     """Rebuild lower Telegram layers after a fresh alert: Alerts first, then Menu, then command/dashboard output."""
     # two layers only: Alerts (upper) and Output (lower). The reply keyboard is not a layer; it lives at the bottom of Telegram.
     last = STATE.get("disp_last"); old = kv_get("disp_mid")
@@ -355,6 +357,7 @@ def _ring_get():
     except Exception: return []
 
 def _resend_alerts():
+    if SINGLE_SCREEN: return
     """Re-send the alert layer as it is (no new line), e.g. below a re-created keyboard carrier."""
     ring = _ring_get(); old = kv_get("alert_mid")
     if not ring and not str(old or "").isdigit(): return
@@ -368,7 +371,25 @@ def alert_page(page, mid):
     text, page, n = _alert_text(_ring_get(), page)
     tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": text, "reply_markup": alert_kb(page, n)}, quiet=True)
 
+def _beep(lab, msg):
+    mid_ = raw_send(lab + "\n" + str(msg).strip()[:120])
+    if mid_: time.sleep(8); tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid_)}, quiet=True)
+
+def alert_single(msg):
+    """One-screen mode: every alert goes to the inbox and is counted on the screen. Always heard (voice that removes itself, or a short self-removing message), also while Ask AI or another command is open."""
+    with _LAYER_LOCK:
+        ring = (_ring_get() + [f"{time.strftime('%H:%M', time.gmtime(time.time() + 3600))} {str(msg).strip()[:450]}"])[-ALERT_KEEP:]
+        kv_set("alert_ring", json.dumps(ring, ensure_ascii=False))
+        if not str(msg).lstrip().startswith(SILENT_PREFIXES):
+            lab = alert_label(msg); STATE["last_label"] = lab
+            if STATE.get("view") == "inbox": STATE["inbox_page"] = 0
+            else: STATE["unread"] = int(STATE.get("unread", 0) or 0) + 1
+            if not voice_enqueue(msg): threading.Thread(target=_beep, args=(lab, msg), daemon=True).start()
+        try: screen_render()
+        except Exception as e: log(f"screen render: {e}")
+
 def alert_layer(msg, kb=None):
+  if SINGLE_SCREEN: return alert_single(msg)
   with _LAYER_LOCK:
     ring = (_ring_get() + [f"{time.strftime('%H:%M', time.gmtime(time.time() + 3600))} {str(msg).strip()[:450]}"])[-ALERT_KEEP:]
     kv_set("alert_ring", json.dumps(ring, ensure_ascii=False))
@@ -401,20 +422,25 @@ def send_alert(msg, kb=None, mode=None, layer=None):
     ctx = getattr(_L, "ctx", None)
     if PAPER["on"] and not str(msg).startswith("📝") and (layer or "alert") != "chat" and ctx != "chat": msg = "📝 PAPER · " + str(msg)
     layer = layer or ("chat" if ctx == "chat" else "out" if ctx == "out" else "alert")
-    if layer == "chat": track_chat(raw_send(msg, kb, mode))
-    elif layer == "out": show(msg, None if (kb and "keyboard" in kb) else (kb or nav_kb()), mode)
-    else: alert_layer(msg, kb)
+    if layer == "chat":
+        track_chat(raw_send(msg, kb, mode))
+        voice_enqueue(msg)  # speak alerts even while the AI room is active
+    elif layer == "out":
+        show(msg, None if (kb and "keyboard" in kb) else (kb or nav_kb()), mode)
+        voice_enqueue(msg)  # command results/alerts are spoken while another command is running
+    else: alert_layer(msg, kb)  # alert layer already queues its own voice note
 
 def reset_display_layers():
     """Recreate the three persistent Telegram layers in the correct top-to-bottom order after a process restart."""
-    for key in ("disp_mid", "alert_mid"):      # the keyboard carrier is permanent: deleting it would remove the bottom keyboard
+    STATE.update(view="out", unread=0, out_cur=None, chat_mode=False)
+    for key in ("disp_mid", "alert_mid", "chat_mid"):      # the keyboard carrier is permanent: deleting it would remove the bottom keyboard
         mid = kv_get(key)
         if str(mid or "").isdigit():
             tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, quiet=True)
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "76"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "80"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -462,7 +488,9 @@ def restore_layers():
     and re-send alerts and output below it. Returns True when it had to repair something."""
     with _LAYER_LOCK:
         if keyboard_alive(): return False
-        ensure_keyboard(True); _resend_alerts(); _repost_display()
+        ensure_keyboard(True)
+        if SINGLE_SCREEN: kv_set("disp_mid", ""); screen_render()
+        else: _resend_alerts(); _repost_display()
         return True
 
 def note_error(kind, e=None):
@@ -494,9 +522,20 @@ def _note_mid(m):
     try: STATE["max_mid"] = max(int(STATE.get("max_mid") or 0), int(m))
     except Exception: pass
 
+def _phone_safe_telegram(value):
+    """Remove emoji presentation glyphs from Telegram text and button labels; keep ordinary letters, numbers and punctuation."""
+    if isinstance(value, dict):
+        return {k: (_phone_safe_telegram(v) if k != "callback_data" else v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_phone_safe_telegram(v) for v in value]
+    if isinstance(value, str):
+        return re.sub(r"[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]", "", value)
+    return value
+
 def tg_api(method, body, quiet=False):
     if not TG_TOKEN: return {}
     try:
+        body = _phone_safe_telegram(body)
         r = _tg_http().post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=10)
         try: data = r.json()
         except Exception: data = {}
@@ -594,7 +633,44 @@ def pager_kb(kb, i, n):
     if kb and "inline_keyboard" in kb: rows += kb["inline_keyboard"]
     return {"inline_keyboard": rows}
 
+def _decorate(text, kb):
+    """Output view: badge for held alerts, plus Inbox / YES-NO buttons above the screen's own buttons."""
+    un = int(STATE.get("unread", 0) or 0); pr = prop_row()
+    if un: text = f"📥 {un} new · latest: {STATE.get('last_label', '🔔 Alert')}\n" + text
+    if kb is None or (isinstance(kb, dict) and "inline_keyboard" in kb):
+        top = ([pr] if pr else []) + ([[{"text": f"📥 Inbox ({un})", "callback_data": "ci:open"}]] if un else [])
+        if top: kb = {"inline_keyboard": top + list((kb or {}).get("inline_keyboard", []))}
+    return text, kb
+
+def inbox_view():
+    text, page, n = _alert_text(_ring_get(), STATE.get("inbox_page", 0)); STATE["inbox_page"] = page
+    row = []
+    if n > 1: row += [{"text": "◀" if page < n - 1 else "·", "callback_data": f"ip:{min(page + 1, n - 1)}"}, {"text": f"{page + 1}/{n}", "callback_data": f"ip:{page}"}, {"text": "▶" if page > 0 else "·", "callback_data": f"ip:{max(page - 1, 0)}"}]
+    pr = prop_row(); ch = bool(STATE.get("chat_mode"))
+    last = [{"text": "↩ Back to AI" if ch else "↩ Back", "callback_data": "ci:back"}] + ([{"text": "🚪 Exit AI", "callback_data": "chat:exit"}] if ch else []) + [{"text": "🗑 Clear", "callback_data": "al:clear"}]
+    return text.replace("🔔 ALERTS", "📥 INBOX", 1), {"inline_keyboard": ([pr] if pr else []) + ([row] if row else []) + [last]}
+
+def screen_render(transient=None):
+    """Draw the active view (output / AI room / inbox) into the ONE screen message."""
+    with _LAYER_LOCK:
+        v = STATE.get("view", "out")
+        if v == "inbox": t, kb = inbox_view(); mode = None
+        elif v == "chat": t, kb = chat_view(); mode = None; t = transient or t
+        else:
+            dl = STATE.get("disp_last") or {}
+            cur = STATE.get("out_cur") or (dl.get("text"), dl.get("kb"), dl.get("mode"))
+            t, kb, mode = cur if cur and cur[0] else ("📋 Ready. Use the Menu button below.", nav_kb(), None)
+            t, kb = _decorate(t, kb)
+        _raw_display(t, kb, mode)
+
 def _display_write(text, kb, mode, mid=None):
+    if SINGLE_SCREEN:
+        STATE["out_cur"] = (text, kb, mode)
+        if STATE.get("view", "out") != "out": return            # an output that arrives while the AI room / inbox is open waits behind it
+        text, kb = _decorate(text, kb)
+    _raw_display(text, kb, mode, mid)
+
+def _raw_display(text, kb, mode, mid=None):
     """Low-level write of the Output layer: edit in place, or (re)create it if it is missing."""
     if not mid: mid = kv_get("disp_mid")
     body = {"chat_id": TG_CHAT_ID, "text": text[:4000]}
@@ -640,7 +716,7 @@ WORK_LABELS = {"/portfolio": "Portfolio", "/holdings": "Portfolio", "/status": "
                "/history": "Trade history", "/audit": "Audit", "/health": "AI health", "/doctor": "AI Doctor", "/fixai": "AI repair", "/momentum": "Momentum scan", "/gates": "Market gates",
                "/stats": "Statistics", "/buy": "Buy menu", "/sell": "Sell menu", "/start": "Start", "/pause": "Pause", "/resume": "Resume", "/break": "Emergency break", "/search": "Coin search"}
 FAST_CMDS = ("/menu", "/next", "/prev", "/chat", "/newchat", "/clearchat", "/sell", "/pause", "/resume")
-FAST_CB = ("m:", "cg:", "cf:", "sc:", "pr:", "pg:", "bz:", "sl:", "ap:", "al:", "chat:", "cp:", "pp:off", "pp:reset", "sys:pause", "sys:resume")
+FAST_CB = ("m:", "cg:", "cf:", "sc:", "pr:", "pg:", "bz:", "sl:", "ap:", "al:", "chat:", "cp:", "ci:", "ip:", "pp:off", "pp:reset", "sys:pause", "sys:resume")
 CB_LABELS = {"pf:r": "Portfolio", "sys:status": "Portfolio", "sys:panel": "System panel", "sys:audit": "Audit", "sys:health": "AI health", "sys:doctor": "AI Doctor", "sys:fixai": "AI repair",
              "sys:stats": "Statistics", "sys:gates": "Market gates", "sys:break": "Emergency break", "moms": "Momentum list", "m:paper": "Paper mode", "cx:go": "Cancelling orders"}
 
@@ -1336,18 +1412,45 @@ def check_setup(sym):
     except Exception as e:
         log(f"setup err {sym}: {e}"); return False, None, None
 
+BTC_FILTER_CONFIRM_SECONDS = max(60, _eint("BTC_FILTER_CONFIRM_SECONDS", "180"))
+
 def btc_ok():
     try:
         closes = [x[4] for x in exchange.fetch_ohlcv('BTC/USDT', '1h', limit=60)]
+        if len(closes) < 2: raise RuntimeError("insufficient BTC candles")
         rsi = rsi_wilder(closes); drop = (closes[-1] / closes[-2] - 1) * 100
-        ok = rsi is not None and rsi >= BTC_RSI_MIN and drop > -BTC_DROP_1H_PCT
-        prev = STATE["btc_blocked"]
-        if prev is not None and prev == ok: send_alert(f"₿ BTC filter {'cleared' if ok else 'ON'}")
-        STATE["btc_blocked"] = not ok; STATE["btc"] = (rsi, drop); return ok
+        STATE["btc_error_since"] = None
+        candidate_ok = rsi is not None and rsi >= BTC_RSI_MIN and drop > -BTC_DROP_1H_PCT
+        prev_blocked = STATE.get("btc_blocked")
+        current_ok = (not bool(prev_blocked)) if prev_blocked is not None else candidate_ok
+        if prev_blocked is None:
+            STATE["btc_blocked"] = not candidate_ok
+            STATE["btc_candidate"] = None; STATE["btc_candidate_since"] = 0
+        elif candidate_ok == current_ok:
+            STATE["btc_candidate"] = None; STATE["btc_candidate_since"] = 0
+        else:
+            if STATE.get("btc_candidate") != candidate_ok:
+                STATE["btc_candidate"] = candidate_ok; STATE["btc_candidate_since"] = time.time()
+            elif time.time() - float(STATE.get("btc_candidate_since") or time.time()) >= BTC_FILTER_CONFIRM_SECONDS:
+                STATE["btc_blocked"] = not candidate_ok
+                STATE["btc_candidate"] = None; STATE["btc_candidate_since"] = 0
+                send_alert(f"BTC filter {'CLEARED' if candidate_ok else 'ON'} after {BTC_FILTER_CONFIRM_SECONDS // 60} min confirmation.")
+        STATE["btc"] = (rsi, drop)
+        return not bool(STATE.get("btc_blocked"))
     except Exception as e:
         note_error("btc", e)
-        if STATE.get("btc_blocked") is not True: send_alert("⚠️ BTC data unavailable; pullback buying blocked.")
-        STATE["btc_blocked"] = True; STATE["btc"] = None; return False
+        now = time.time()
+        if STATE.get("btc_error_since") is None:
+            STATE["btc_error_since"] = now
+            if STATE.get("btc_blocked") is None:
+                STATE["btc_blocked"] = True
+                send_alert("BTC data unavailable; pullback buying blocked until data returns.")
+        elif now - float(STATE.get("btc_error_since") or now) >= BTC_FILTER_CONFIRM_SECONDS and STATE.get("btc_blocked") is not True:
+            STATE["btc_blocked"] = True
+            send_alert(f"BTC data unavailable for {BTC_FILTER_CONFIRM_SECONDS//60} min; pullback filter is now ON.")
+        STATE["btc_candidate"] = None; STATE["btc_candidate_since"] = 0
+        STATE["btc"] = None
+        return False
 
 BUY_AI_NAME = "📈 Buy advice · GPT-OSS"
 BUY_AI_MODELS = [m.strip() for m in os.getenv("BUY_AI_MODELS", "openai/gpt-oss-120b,openai/gpt-oss-20b").split(",") if m.strip()]   # Groq replaced llama-3.3-70b-versatile (shut down 16 Aug 2026) with these
@@ -1646,26 +1749,73 @@ def day_amount():
         return round(se * DAY_TRADE_PCT / 100, 2) if se > 0 else None
     except Exception: return None
 
-_DAY_CACHES = ("_VC", "_ENTRY_TIMING_CACHE", "_MA_LAST", "_ADV", "_KVS")
+def _clear_price_technical_caches():
+    """Clear price/technical data only; preserve settings, positions and coin filters."""
+    for name in ("_VC", "_ENTRY_TIMING_CACHE", "_MA_LAST", "_ADV", "_TF4"):
+        try: globals()[name].clear()
+        except Exception: pass
+    try: _TICKS["t"] = 0; _TICKS["d"] = {}
+    except Exception: pass
+    try: _CAT["t"] = 0.0
+    except Exception: pass
+    for key in ("mk", "mk_stats", "momentum", "monitor", "gate_rows", "best"):
+        STATE.pop(key, None)
+    try: _SNAP["t"] = 0
+    except Exception: pass
+    # Rebuild through the existing classifier; stock and top-token safeguards are retained.
+    try: token_universe(True)
+    except Exception as e: log(f"price/technical refresh: {str(e)[:100]}")
+    log("price and technical caches refreshed")
+
+def price_technical_reset_status():
+    try:
+        started = float(kv_get("price_tech_reset_started", 0) or 0)
+        if not started: return "Daily price/technical reset: NOT STARTED"
+        now = time.time()
+        next_due = started + (int(max(0, now - started) // 86400) + 1) * 86400
+        left = max(0, int(next_due - now))
+        return f"Daily price/technical reset: ACTIVE · next in {left//3600}h {(left%3600)//60}m"
+    except Exception: return "Daily price/technical reset: status unavailable"
+
+def start_price_technical_reset():
+    """Refresh now and repeat every 24 hours from this exact initiation time."""
+    now = time.time()
+    kv_set("price_tech_reset_started", now); kv_set("price_tech_reset_last", now)
+    kv_set("price_tech_reset_enabled", "1")
+    _clear_price_technical_caches()
+    send_alert("Daily price and technical reset started. It runs now, then every 24 hours from this time. Phone settings, trading settings, positions and coin-exclusion safeguards are unchanged.", layer="alert")
+    return price_technical_reset_status()
+
+def _price_technical_reset_loop():
+    time.sleep(5)
+    while True:
+        try:
+            if kv_get("price_tech_reset_enabled", "0") == "1":
+                started = float(kv_get("price_tech_reset_started", 0) or 0)
+                last = float(kv_get("price_tech_reset_last", 0) or started)
+                now = time.time()
+                elapsed_days = int(max(0, now - started) // 86400) if started else 0
+                last_day = int(max(0, last - started) // 86400) if started else 0
+                if started and elapsed_days > last_day:
+                    _clear_price_technical_caches()
+                    # Record the scheduled 24-hour slot, not completion time, so the reset never drifts.
+                    kv_set("price_tech_reset_last", started + elapsed_days * 86400)
+                    send_alert("Daily price and technical refresh completed on its 24-hour schedule.", layer="alert")
+        except Exception as e: log(f"scheduled price/technical reset: {str(e)[:100]}")
+        threading.Event().wait(60)
+
 def ensure_day_reset():
-    """Once per day (at the first check after 00:00 UTC = 01:00 Lagos): forget every cached price / indicator / opinion, re-read the market and the portfolio, set today's amount per trade."""
+    """Calendar-day portfolio sizing reset only; price/technical refresh uses its own 24-hour clock."""
     day = today()
     if kv_get("day_reset") == day: return False
     first = kv_get("day_reset") in (None, "")
-    for n in _DAY_CACHES:
-        try: globals()[n].clear()
-        except Exception: pass
-    for k in ("mk", "tok"): STATE.pop(k, None)
-    _LB["t"] = 0.0; _NGN["t"] = 0; _TOP15_CACHE["at"] = 0; _CAT["t"] = 0.0
-    try: token_universe(True)
-    except Exception as e: log(f"day reset: market refresh failed: {str(e)[:80]}")
     try: d = daily_row(); eq = float(d.get("start_equity") or 0) or equity()
     except Exception: eq = 0.0
-    if eq <= 0: return False                                   # could not value the portfolio: try again on the next check
+    if eq <= 0: return False
     kv_set("day_reset", day); amt = round(eq * DAY_TRADE_PCT / 100, 2)
     if not first:
-        send_alert(f"🔄 NEW DAY RESET\nPrices, indicators and caches refreshed.\nPortfolio ${eq:,.2f} → ${amt:,.2f} per trade ({DAY_TRADE_PCT:g}%) for today.", layer="alert")
-    log(f"day reset {day}: portfolio {eq:.2f}, per trade {amt:.2f}")
+        send_alert(f"NEW DAY: portfolio baseline and trade sizing refreshed. Portfolio ${eq:,.2f} → ${amt:,.2f} per trade ({DAY_TRADE_PCT:g}%).", layer="alert")
+    log(f"day sizing reset {day}: portfolio {eq:.2f}, per trade {amt:.2f}")
     return True
 
 def _day_loop():
@@ -2521,6 +2671,33 @@ PROPOSAL_TTL_MIN = _eint("PROPOSAL_TTL_MIN", "20"); PROPOSAL_MAX_PENDING = _eint
 PROPOSAL_COOLDOWN_H = _efloat("PROPOSAL_COOLDOWN_H", "4"); KNIFE_COOLDOWN_MIN = _efloat("KNIFE_COOLDOWN_MIN", "30"); PROPOSAL_CHECKS_PER_SCAN = _eint("PROPOSAL_CHECKS_PER_SCAN", "4")
 PROP = {}
 _PROP_N = [0]
+
+def save_proposals():
+    """Persist pending YES/NO proposals so a process restart does not silently discard them."""
+    try:
+        now = time.time()
+        data = {str(k): v for k, v in PROP.items()
+                if isinstance(v, dict) and v.get("state") == "pending"
+                and now - float(v.get("t") or 0) < PROPOSAL_TTL_MIN * 60}
+        kv_set("pending_proposals", json.dumps(data, separators=(",", ":")))
+    except Exception as e: log(f"proposal persistence: {str(e)[:100]}")
+
+def restore_proposals():
+    """Restore only still-valid pending proposals; expired proposals are never executed after restart."""
+    try:
+        raw = kv_get("pending_proposals", "{}") or "{}"
+        data = json.loads(raw)
+        now = time.time()
+        PROP.clear()
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if (isinstance(v, dict) and v.get("state") == "pending"
+                        and now - float(v.get("t") or 0) < PROPOSAL_TTL_MIN * 60
+                        and v.get("sym") and v.get("coin")):
+                    PROP[str(k)] = v
+        save_proposals()
+    except Exception as e: log(f"proposal restore: {str(e)[:100]}")
+
 KIND_NAME = {"pullback": "Pullback", "momentum": "Momentum", "breakout": "Breakout", "bounce": "Oversold bounce", "verdict": "Verdict BUY", "ai": "Bot-written strategy", "new": "New token"}
 
 def prop_pending():
@@ -2532,6 +2709,34 @@ def prop_row():
     p = pend[0]; more = f" (+{len(pend) - 1})" if len(pend) > 1 else ""
     return [{"text": f"✅ YES {p['coin']}{more}", "callback_data": f"pa:y:{p['id']}"}, {"text": "❌ NO", "callback_data": f"pa:n:{p['id']}"}]
 
+def screen_pack(sym, x):
+    """Everything the 10-point screen asks about, measured by the bot, so the AIs score real numbers instead of missing data."""
+    L = []
+    f = lambda v, p=6: "n/a" if v is None else (f"{v:.{p}g}" if isinstance(v, (int, float)) else str(v))
+    L.append(f"1H: price {f(x.get('price'))}, RSI {f(x.get('rsi'), 3)}, MA5 {f(x.get('ma5'))}, MA10 {f(x.get('ma10'))}, MA20 {f(x.get('ma20'))}, "
+             f"price is {f(x.get('extension'), 3)}% above MA20, 24H change {f(x.get('change24'), 3)}%, timing {x.get('label')} ({x.get('reason')})")
+    L.append("Volume: now x" + f(x.get("volx"), 3) + " of the previous 20-hour average (>=1.0 means volume confirms the move)")
+    t4 = tf4_data(sym)
+    L.append(f"4H: price {f(t4['p4'])}, MA5 {f(t4['m5_4'])}, MA10 {f(t4['m10_4'])}, RSI {f(t4.get('rsi4'), 3)}" if t4 else "4H: unavailable")
+    try:
+        t = exchange.fetch_ticker(sym); bid, ask = t.get("bid"), t.get("ask"); qv = float(t.get("quoteVolume") or 0)
+        sp = (float(ask) - float(bid)) / float(ask) * 100 if bid and ask else None
+        L.append(f"Liquidity: 24h volume ${qv:,.0f} (bot minimum ${MIN_VOLUME_USDT:,.0f}, {'PASS' if qv >= MIN_VOLUME_USDT else 'FAIL'}); "
+                 f"spread {f(sp, 3)}% (bot maximum {GATE_MAX_SPREAD_PCT}%, {'PASS' if sp is not None and sp <= GATE_MAX_SPREAD_PCT else 'FAIL'})")
+    except Exception: L.append("Liquidity/spread: unavailable")
+    try:
+        b = STATE.get("btc"); bt = exchange.fetch_ticker("BTC/USDT"); bc = bt.get("percentage")
+        L.append(f"BTC: 1H RSI {f(b[0], 3) if b else 'n/a'}, 1H move {f(b[1], 3) if b else 'n/a'}%, 24H {f(bc, 3)}%, bot BTC filter {'ON (blocking)' if STATE.get('btc_blocked') else 'clear'}; "
+                 f"coin 24H minus BTC 24H = {f((x.get('change24') or 0) - (bc or 0), 3)}% (relative strength)")
+    except Exception: L.append("BTC regime: unavailable")
+    try:
+        k = exchange.fetch_ohlcv(sym, "1h", limit=26); hi = [float(c[2]) for c in k]; lo = [float(c[3]) for c in k]; price = float(k[-1][4])
+        r = hi[-6:]; l_ = lo[-6:]
+        L.append(f"Structure (last 6 hourly candles): {sum(1 for i in range(1, 6) if r[i] > r[i - 1])}/5 higher highs, {sum(1 for i in range(1, 6) if l_[i] > l_[i - 1])}/5 higher lows; "
+                 f"24h high {f(max(hi[-24:]))} is {(max(hi[-24:]) - price) / price * 100:.2f}% above price (nearest resistance); 24h low {f(min(lo[-24:]))}")
+    except Exception: L.append("Structure: unavailable")
+    return "LIVE MEASUREMENTS (measured by the bot just now):\n" + "\n".join(L)
+
 def trend_check(sym, x):
     """Three-AI 10-point screen for a fresh USER-REQUESTED manual buy only."""
     fl = verdict_flag(x, x.get("change24"))
@@ -2540,9 +2745,8 @@ def trend_check(sym, x):
     base = sym.split("/")[0]; facts = ""
     try: facts = coin_facts(base)
     except Exception: pass
-    indicators = (f"LIVE INDICATORS: price={x.get('price')}; RSI 1H={x.get('rsi')}; "
-                  f"MA5={x.get('ma5')}; MA10={x.get('ma10')}; 24H change={x.get('change24')}%; "
-                  f"timing={x.get('label')}; timing reason={x.get('reason')}")
+    try: indicators = screen_pack(sym, x)
+    except Exception as e: indicators = f"LIVE INDICATORS: price={x.get('price')}; RSI 1H={x.get('rsi')}; MA5={x.get('ma5')}; MA10={x.get('ma10')}; 24H change={x.get('change24')}% (extra data failed: {str(e)[:50]})"
     prompt = ("Assess this user's requested spot-crypto MANUAL BUY using exactly 10 criteria. Score each 1 (pass) or 0 (fail), with evidence: "
               "1 RSI 1H healthy 42-68; 2 RSI 4H healthy 45-70; 3 price above MA5 and MA10; "
               "4 MA5 above MA10 and MA20/EMA20 trend supportive; 5 quote volume meets the bot's existing liquidity threshold; "
@@ -2591,9 +2795,11 @@ def prop_answer(yes, pid):
     p = PROP.get(pid)
     if not p or p["state"] != "pending": send_alert("That proposal is no longer open.", layer="alert"); return
     coin, sym = p["coin"], p["sym"]
-    if time.time() - p["t"] > PROPOSAL_TTL_MIN * 60: p["state"] = "expired"; send_alert(f"⌛ Proposal for {coin} expired. Nothing bought.", layer="alert"); return
-    if not yes: p["state"] = "no"; send_alert(f"❌ NO: {coin} skipped. Nothing bought.", layer="alert"); return
-    p["state"] = "yes"
+    if time.time() - p["t"] > PROPOSAL_TTL_MIN * 60:
+        p["state"] = "expired"; save_proposals(); send_alert(f"Proposal for {coin} expired. Nothing bought.", layer="alert"); return
+    if not yes:
+        p["state"] = "no"; save_proposals(); send_alert(f"NO: {coin} skipped. Nothing bought.", layer="alert"); return
+    p["state"] = "yes"; save_proposals()
     if not p["kind"] == "new":
         try:
             x = entry_timing(sym, None, force=True); fl = verdict_flag(x, x.get("change24"))
@@ -3416,6 +3622,18 @@ def _repair_stops_locked(fixed, problems):
     """Exactly one exchange stop per position, right size and price. Spot stops lock the coins, so a wrong/duplicate stop is cancelled first, then a new one is placed and VERIFIED."""
     for p in get_positions():
         sym = p['symbol']; coin = sym.split('/')[0]; q = p['quantity']
+        # Raise legacy stops only where this improves protection; never lower a tighter stop.
+        try:
+            entry = float(p.get("entry_price") or 0); old_sl = float(p.get("stop_loss") or 0)
+            baseline_sl = entry * (1.0 - STOP_LOSS_PCT / 100.0)
+            if entry > 0 and old_sl > 0 and baseline_sl > old_sl:
+                live_px = float((exchange.fetch_ticker(sym) or {}).get("last") or 0)
+                if live_px > baseline_sl:
+                    update_position(sym, stop_loss=baseline_sl)
+                    p["stop_loss"] = baseline_sl
+                    fixed.append(f"{coin}: legacy stop raised to current {STOP_LOSS_PCT:g}% baseline (protection improved)")
+        except Exception as e:
+            log(f"stop baseline migration {sym}: {str(e)[:80]}")
         if q * p['stop_loss'] < 1.05: continue
         orders = stop_orders(sym)
         if orders is None: problems.append(f"{coin}: stops unreadable"); continue
@@ -3880,7 +4098,7 @@ DOCTOR_SYSTEM = ("You are the system doctor of a Bitget spot trading bot (Python
     "actions may only contain these names: " + ", ".join(SAFE_ACTIONS) + " - include one only if it would really fix a problem you see; otherwise []. "
     + ARCH_KNOWLEDGE + "\n"
     "You cannot trade, change code or settings; anything else goes in advice. A BTC filter blocking buys, or no buy-advice coins, is normal, not a fault. "
-    "The three AIs are used for fresh manual-buy screening only; at least 90% AI health is required and the manual-buy screen requires at least two usable AI responses with a 7/10 or better consensus. Automatic trade strategies and DCA are not AI-controlled. Any AI service below the 90% health target should trigger safe model repair.")
+    "The three AIs are used for fresh manual-buy screening only; the manual-buy screen requires at least two usable AI responses with a 7/10 or better consensus. Automatic trade strategies and DCA are not AI-controlled. Any AI service below the 90% health target should trigger safe model repair.")
 
 def _parse_doctor(text):
     m = re.search(r"\{.*\}", text or "", re.S)
@@ -3950,6 +4168,7 @@ def _doctor_bg():
 
 HEALTH_TARGET = 90
 HEALTH_CHECK_SECONDS = _eint("HEALTH_CHECK_SECONDS", "300")
+HEALTH_HOLD_SECONDS = _eint("HEALTH_HOLD_SECONDS", "900")
 HEALTH_REPAIR_COOLDOWN = _eint("HEALTH_REPAIR_COOLDOWN", "600")
 
 def health_scores():
@@ -3980,9 +4199,12 @@ def health_scores():
         d = (STATE.get("ai") or {}).get(name) or {}
         if d.get("last_ok", 0) and now - d.get("last_ok", 0) <= 1800 and not d.get("streak", 0): ai_ok += 1
     ai_score = round(ai_ok / max(1, len(AI_NAMES)) * 100)
+    if bot < HEALTH_TARGET: STATE.setdefault("bot_low_since", None); STATE["bot_low_since"] = STATE["bot_low_since"] or now      # a dip must last HEALTH_HOLD_SECONDS before automatic buying pauses
+    else: STATE["bot_low_since"] = None
+    hold = bool(STATE.get("bot_low_since")) and now - STATE["bot_low_since"] >= HEALTH_HOLD_SECONDS
     STATE.update(bot_health_score=bot, ai_health_score=ai_score,
-                 bot_health_details=details, bot_health_hold=bot < HEALTH_TARGET,
-                 ai_health_hold=ai_score < HEALTH_TARGET)
+                 bot_health_details=details, bot_health_hold=hold,
+                 ai_health_hold=False)
     return bot, ai_score, details
 
 def health_watchdog():
@@ -4005,8 +4227,7 @@ def health_watchdog():
         except Exception as e: log(f"bot market refresh repair failed: {str(e)[:100]}")
     msg = (f"🩺 HEALTH AUTO-HEAL: Bot {bot}/100 · AIs {ai}/100 (target {HEALTH_TARGET}%).\n"
            + ("Issues: " + "; ".join(details[:5]) + "\n" if details else "")
-           + ("Automatic bot entries are paused until bot health recovers to 90%.\n" if bot < HEALTH_TARGET else "")
-           + ("Fresh manual buys are held until AI health recovers to 90%; manually requested DCA remains separate.\n" if ai < HEALTH_TARGET else "")
+           + ("Automatic buying pauses only if bot health stays under 90% for 15 minutes.\n" if bot < HEALTH_TARGET else "")
            + "Safe audit/model/cache/market recovery was triggered. Existing positions and protective management continue.")
     if msg != STATE.get("health_last_msg") or now - STATE.get("health_last_alert", 0) > 3600:
         send_alert(msg, layer="alert"); STATE["health_last_msg"] = msg; STATE["health_last_alert"] = now
@@ -4015,8 +4236,8 @@ def health_text():
     now = time.time(); L = ["🩺 HEALTH", "━━━━━━━━━━"]
     bot_score, ai_score, health_issues = health_scores()
     L.append(f"HEALTH SCORE · Bot {bot_score}/100 · AIs {ai_score}/100 · required {HEALTH_TARGET}%")
-    if bot_score < HEALTH_TARGET: L.append("⛔ Automatic entries held until bot health recovers")
-    if ai_score < HEALTH_TARGET: L.append("⚠️ Fresh manual buys held until AI health recovers; DCA remains manual")
+    if STATE.get("bot_health_hold"): L.append("⛔ Automatic entries held until bot health recovers")
+    if ai_score < HEALTH_TARGET: L.append("ℹ️ Some AIs are down; manual buys still work while 2 AIs answer")
     L.append(f"Engine {'🟢' if now - STATE['hb_engine'] < 120 else '🔴'} beat {int(now - STATE['hb_engine'])}s ago · Telegram {'🟢' if now - STATE['hb_tg'] < 120 else '🔴'} {int(now - STATE['hb_tg'])}s")
     try:
         t0 = time.time(); exchange.fetch_ticker('BTC/USDT'); L.append(f"Bitget API 🟢 {int((time.time()-t0)*1000)}ms")
@@ -4136,6 +4357,8 @@ def chat_view():
     return f"💬 AI ROOM" + (f" · {i + 1}/{n}" if n > 1 else "") + (f"\n📥 {un} new · latest: {STATE.get('last_label', '🔔 Alert')}{pend}" if un else "") + "\n" + body, kb
 
 def chat_layer(repost=False, text=None):
+    if SINGLE_SCREEN:
+        STATE["view"] = "chat"; screen_render(transient=text); return
     """The third layer: one message at the very bottom, edited in place (or re-sent below the others when they moved)."""
     with _LAYER_LOCK:
         t, kb = chat_view()
@@ -4150,15 +4373,19 @@ def chat_layer(repost=False, text=None):
             if str(old or "").isdigit(): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
 
 def _repost_chat():
+    if SINGLE_SCREEN: return
     if STATE.get("chat_mode"):
         try: chat_layer(repost=True)
         except Exception as e: log(f"chat repost: {e}")
 
 def chat_enter():
-    STATE["chat_mode"] = True; STATE["chat_page"] = 0; STATE["chat_view"] = "chat"; STATE["unread"] = 0
+    STATE["chat_mode"] = True; STATE["chat_page"] = 0; STATE["chat_view"] = "chat"
+    if not SINGLE_SCREEN: STATE["unread"] = 0
     chat_layer(repost=True)
 
 def chat_exit():
+    if SINGLE_SCREEN:
+        STATE["chat_mode"] = False; STATE["view"] = "out"; screen_render(); return
     STATE["chat_mode"] = False; had = int(STATE.get("unread", 0) or 0); STATE["unread"] = 0
     with _LAYER_LOCK:
         old = kv_get("chat_mid"); kv_set("chat_mid", "")
@@ -4351,10 +4578,7 @@ def execute_manual_buy(sym, amount_usdt=None):
         # Explicitly requested DCA into an existing position remains under the owner's command and
         # keeps the existing bot-side technical/risk checks; it is not an automatic DCA operation.
         if not cur:
-            _, ai_health, _ = health_scores()
-            if ai_health < HEALTH_TARGET:
-                send_alert(f"⛔ MANUAL BUY HELD: AI health is {ai_health}/100; the required minimum is {HEALTH_TARGET}%. No order was placed. Try again after AI recovery.", layer="alert")
-                return False
+            health_scores()                     # AI health is informational: the screen itself needs 2 usable AI answers, so one AI down does not stop you
             try:
                 ai_verdict, ai_reason, ai_count = trend_check(sym, timing)
             except Exception as e:
@@ -5020,6 +5244,14 @@ def coins_text():
         L.append(f"Stocks found by the bot itself (flat on weekends): {len(_a)}" + (" · " + ", ".join(_a[:12]) if _a else "") + f" · checked {sum(1 for v in _FLAT.values() if v)} flagged of {len(_FLAT)}")
     except Exception: pass
     L.append(f"Updated every {CATALOG_SECONDS}s · last {int(time.time() - _CAT['t'])}s ago")
+    L.append(price_technical_reset_status())
+    # Prospective manual-buy watch: monitor the full -60% to +3% 24H range; never an auto-buy signal.
+    manual_watch = sorted((r for r in _CAT["rows"] if r[1] is not None and -60.0 <= float(r[1]) <= 3.0), key=lambda r: float(r[2] or 0), reverse=True)
+    L.append(f"\n👀 MANUAL BUY WATCH · 24H -60% to +3% · {len(manual_watch)} coins")
+    L.append("Prospective manual candidates only; no automatic purchase.")
+    if manual_watch:
+        L.extend(f"{r[0]} {float(r[1]):+.1f}% · vol ${float(r[2] or 0)/1e6:.2f}M · ${_px(r[3])}" for r in manual_watch[:15])
+    else: L.append("No qualifying coins in the current database refresh.")
     raw = [r for r in _CAT["raw"] if r[1] is not None and r[2] >= TOKEN_MIN_VOL]
     in_bot = {r[0] for r in _CAT["rows"]}
     top_b = sorted(raw, key=lambda r: -r[1])[:5]; top_m = sorted([r for r in _CAT["rows"] if r[1] is not None], key=lambda r: -r[1])[:5]
@@ -5250,7 +5482,9 @@ def menu_callback(data, use):
         screens = {"dash": (dashboard_text, "menu", None), "pos": (positions_text, "menu", None), "hist": (history_text, "menu", "HTML"), "pnl": (pnl_text, "menu", None),
                    "scanh": (scan_history_text, "system", "HTML"), "exch": (exchange_text, "system", None), "emerg": (emergency_text, "system", None),
                    "act": (activity_text, "system", None), "funnel": (funnel_text, "system", None), "coins": (coins_text, "system", None), "err": (errors_text, "system", None), "scancfg": (scancfg_text, "setting", None)}
-        if a in screens:
+        if a == "coins":
+            show(coins_text(), inline([[("Refresh prices + technicals", "rt:confirm")], [("Back", "m:system"), ("Main menu", "m:main")]]), None, use)
+        elif a in screens:
             fn, back, mode = screens[a]; show(fn(), _BACK(back), mode, use)
         elif a == "newl": newtok_screen(use)
         elif a == "qhelp": show(QUERY_HELP, inline([[("🌐 Market", "m:market"), ("💼 Portfolio", "pf:r")]]), None, use)
@@ -5274,6 +5508,12 @@ def menu_callback(data, use):
         if len(p) == 2 and p[1] in ("1", "2"): shortcut_screen(p[1], use)
         elif len(p) == 3 and p[1] in ("1", "2") and p[2] in SHORTCUT_CATALOG:
             cur = get_shortcuts(); cur[int(p[1]) - 1] = p[2]; kv_set("shortcuts", json.dumps(cur)); ensure_keyboard(True); shortcut_screen(None, use)
+    elif data == "rt:confirm":
+        show("START DAILY PRICE + TECHNICAL RESET?\\nRefreshes coin prices and technical indicators now, then every 24 hours from confirmation. It does NOT reset phone settings, trading settings, positions, trade history, or coin-exclusion filters.",
+             inline([[("Confirm and start", "rt:start"), ("Cancel", "a:coins")]]), None, use)
+    elif data == "rt:start":
+        status = start_price_technical_reset()
+        show("Price and technical refresh started.\\n" + status, inline([[("Coin Database", "a:coins"), ("System", "m:system")]]), None, use)
     elif data.startswith("pp:"):
         a = data[3:]
         if a == "on": ok, msg = set_paper(True); paper_screen(use, msg)
@@ -5421,8 +5661,19 @@ def _claim_display(mid):
     return None
 
 def handle_callback(data, mid=None):
-    if STATE.get("chat_mode") and not (data.startswith(("chat:", "cp:", "ci:", "ip:"))):
+    if STATE.get("chat_mode") and not (data.startswith(("chat:", "cp:", "ci:", "ip:")) or (SINGLE_SCREEN and data == "al:clear")):
         chat_notice(); return
+    if SINGLE_SCREEN and (data.startswith("ci:") or data.startswith("ip:")):
+        try:
+            if data == "ci:open": STATE["view"] = "inbox"; STATE["inbox_page"] = 0; STATE["unread"] = 0
+            elif data == "ci:back": STATE["view"] = "chat" if STATE.get("chat_mode") else "out"
+            else: STATE["inbox_page"] = int(data[3:])
+            screen_render()
+        except Exception as e: log(f"inbox: {e}")
+        return
+    if SINGLE_SCREEN and data == "al:clear":
+        kv_set("alert_ring", "[]"); STATE["unread"] = 0; STATE["view"] = "chat" if STATE.get("chat_mode") else "out"; screen_render(); return
+    if SINGLE_SCREEN and STATE.get("view") == "inbox" and not STATE.get("chat_mode") and not data.startswith("pa:"): STATE["view"] = "out"      # tapping anything from the inbox returns to the output screen
     if data.startswith("pa:"):                               # legacy proposal buttons are ignored while normal mode is active only
         try: _, a_, pid = data.split(":"); prop_answer(a_ == "y", pid)
         except Exception as e: log(f"proposal answer: {e}")
@@ -5510,6 +5761,7 @@ def _run_cmd_bg(text, mid=None):
         full = BUTTONS.get(low, low); cmd = full.partition(" ")[0]
         if STATE.get("chat_mode") and ((is_cmd and cmd != "/chat") or (not is_cmd and parse_trade_text(low))):
             chat_notice(); return      # AI room accepts chat text only; all trading/system commands stay locked until exit
+        if SINGLE_SCREEN and STATE.get("view") == "inbox" and not STATE.get("chat_mode"): STATE["view"] = "out"
         bare_coin = (not is_cmd) and (not STATE.get("chat_mode")) and 2 <= len(low) <= 10 and low.isalnum()
         qi = None if (is_cmd or STATE.get("chat_mode")) else market_intent(low)
         if qi and qi[0] != "help": w = work_begin("Scanning Bitget: " + _Q_LABEL[qi[0]].lower())
@@ -5762,7 +6014,7 @@ def newtok_screen(mid=None):
 
 # ---------------- MAIN ENGINE ----------------
 def run_bot():
-    init_db(); apply_settings()
+    init_db(); restore_proposals(); apply_settings()
     if os.getenv("PAPER_MODE") == "1" or kv_get("paper_mode", "0") == "1":
         PAPER["on"] = True; init_db(); log("PAPER MODE ON: virtual account, no real orders")
     exchange.load_markets()
@@ -5788,6 +6040,8 @@ def run_bot():
         STATE["flat_thread"] = threading.Thread(target=_flat_loop, daemon=True); STATE["flat_thread"].start()
     if not (STATE.get("day_thread") and STATE["day_thread"].is_alive()):
         STATE["day_thread"] = threading.Thread(target=_day_loop, daemon=True); STATE["day_thread"].start()
+    if not (STATE.get("price_tech_reset_thread") and STATE["price_tech_reset_thread"].is_alive()):
+        STATE["price_tech_reset_thread"] = threading.Thread(target=_price_technical_reset_loop, daemon=True); STATE["price_tech_reset_thread"].start()
     if not (STATE.get("newtok_thread") and STATE["newtok_thread"].is_alive()):
         STATE["newtok_thread"] = threading.Thread(target=_newtok_loop, daemon=True); STATE["newtok_thread"].start()
     if STATE.get("boot_recent", 0) >= 3 or STATE.get("boot_why", "").startswith("it was killed"):
