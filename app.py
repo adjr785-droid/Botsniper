@@ -2267,7 +2267,7 @@ def open_trade(sym, chg, rsi, reason):
             log(f"duplicate buy blocked for already tracked position {sym}"); return False
         if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: return False
         bot_health, _, _ = health_scores()
-        if bot_health < HEALTH_TARGET: return False
+        if bot_health < ENTRY_HEALTH_FLOOR: return False
         timing = entry_timing(sym, force=True)
         if timing.get("label") == "LATE":
             _scan_note("pb_entry", f"blocked {sym}: late entry ({timing.get('reason', 'overextended')})")
@@ -2898,7 +2898,7 @@ def scan_and_buy_momentum():
                 if not regime_allows("momentum"): continue
                 if not trading_allowed() or any(p["symbol"] == sym for p in get_positions()) or len(get_positions()) >= MAX_OPEN_POSITIONS: continue
                 bot_health, _, _ = health_scores()
-                if bot_health < HEALTH_TARGET: continue
+                if bot_health < ENTRY_HEALTH_FLOOR: continue
                 spend = position_size_momentum(sl_pct, btc_down=btc_down)
                 if spend < MIN_ORDER_USDT: return False
                 try: o = place_market_buy(sym, spend)
@@ -3050,14 +3050,14 @@ def trend_check(sym, x):
     return "UNCLEAR", f"AI consensus not achieved; {passes}/{len(valid)} passed 7/10; scores {scores}", len(valid)
 
 def gate_auto(kind, sym, info=""):
-    """Automatic strategies are bot-owned; every new entry requires current bot health >= 90%."""
+    """Automatic strategies are bot-owned; only critically low bot health below 15% holds entries."""
     try:
         bot_score, _, _ = health_scores()
     except Exception as e:
         _scan_note("health", f"automatic entry held: health check unavailable ({str(e)[:80]})")
         return False
-    if bot_score < HEALTH_TARGET:
-        _scan_note("health", f"automatic entry held: bot health {bot_score}/100; required {HEALTH_TARGET}/100")
+    if bot_score < ENTRY_HEALTH_FLOOR:
+        _scan_note("health", f"automatic entry held: bot health {bot_score}/100; required {ENTRY_HEALTH_FLOOR}/100")
         return False
     return True
 
@@ -3177,7 +3177,7 @@ def _open_new_kind(sym, price, sl, tp1, trail, kind, count_key, count, head, det
             return False
         if not trading_allowed() or any(p["symbol"] == sym for p in get_positions()) or len(get_positions()) >= MAX_OPEN_POSITIONS: return False
         bot_health, _, _ = health_scores()
-        if bot_health < HEALTH_TARGET: return False
+        if bot_health < ENTRY_HEALTH_FLOOR: return False
         spend = position_size_momentum(sl_pct, btc_down=btc_down)
         if spend < MIN_ORDER_USDT: return False
         try: o = place_market_buy(sym, spend)
@@ -4369,7 +4369,8 @@ def _doctor_bg():
         else: STATE["doctor"] = {"t": time.time(), "status": "OK", "summary": "no anomalies (rule check)"}
     except Exception as e: log(f"doctor err {e}")
 
-HEALTH_TARGET = 90
+HEALTH_TARGET = 90  # AI and system repair/recovery target; not an entry pause threshold
+ENTRY_HEALTH_FLOOR = 15  # only health-based threshold allowed to hold a process
 HEALTH_CHECK_SECONDS = _eint("HEALTH_CHECK_SECONDS", "300")
 HEALTH_HOLD_SECONDS = _eint("HEALTH_HOLD_SECONDS", "900")
 HEALTH_REPAIR_COOLDOWN = _eint("HEALTH_REPAIR_COOLDOWN", "600")
@@ -4404,14 +4405,14 @@ def health_scores():
     ai_score = round(ai_ok / max(1, len(AI_NAMES)) * 100)
     if bot < HEALTH_TARGET: STATE.setdefault("bot_low_since", None); STATE["bot_low_since"] = STATE["bot_low_since"] or now
     else: STATE["bot_low_since"] = None
-    hold = bot < HEALTH_TARGET  # entries pause immediately below 90%; healing and protective exits continue
+    hold = bot < ENTRY_HEALTH_FLOOR  # only a critical score below 15% may hold new entries
     STATE.update(bot_health_score=bot, ai_health_score=ai_score,
                  bot_health_details=details, bot_health_hold=hold,
                  ai_health_hold=False)
     return bot, ai_score, details
 
 def health_watchdog():
-    """Below 90%, trigger safe repairs; never edits code, trades, or changes DCA/token filters."""
+    """Below 90%, trigger safe repairs; process holds apply only below 15%."""
     now = time.time(); bot, ai, details = health_scores()
     if bot >= HEALTH_TARGET and ai >= HEALTH_TARGET: return
     if now - STATE.get("health_repair_t", 0) < HEALTH_REPAIR_COOLDOWN: return
@@ -4430,7 +4431,7 @@ def health_watchdog():
         except Exception as e: log(f"bot market refresh repair failed: {str(e)[:100]}")
     msg = (f"🩺 HEALTH AUTO-HEAL: Bot {bot}/100 · AIs {ai}/100 (target {HEALTH_TARGET}%).\n"
            + ("Issues: " + "; ".join(details[:5]) + "\n" if details else "")
-           + ("New entries pause immediately while bot health is below 90%.\n" if bot < HEALTH_TARGET else "")
+           + ("New entries are held only while bot health is below 15%.\n" if bot < ENTRY_HEALTH_FLOOR else "")
            + "Safe audit/model/cache/market recovery was triggered. Existing positions and protective management continue.")
     if msg != STATE.get("health_last_msg") or now - STATE.get("health_last_alert", 0) > 3600:
         send_alert(msg, layer="alert"); STATE["health_last_msg"] = msg; STATE["health_last_alert"] = now
@@ -4438,9 +4439,9 @@ def health_watchdog():
 def health_text():
     now = time.time(); L = ["🩺 HEALTH", "━━━━━━━━━━"]
     bot_score, ai_score, health_issues = health_scores()
-    L.append(f"HEALTH SCORE · Bot {bot_score}/100 · AIs {ai_score}/100 · required {HEALTH_TARGET}%")
-    if STATE.get("bot_health_hold"): L.append("⛔ All new entries held until bot health recovers")
-    if ai_score < HEALTH_TARGET: L.append("⛔ Fresh manual buys are paused until AI health recovers to 90%")
+    L.append(f"HEALTH SCORE · Bot {bot_score}/100 · AIs {ai_score}/100 · repair target {HEALTH_TARGET}% · critical hold below {ENTRY_HEALTH_FLOOR}%")
+    if STATE.get("bot_health_hold"): L.append("⛔ New entries held: bot health is critically low (below 15%)")
+    if ai_score < ENTRY_HEALTH_FLOOR: L.append("⛔ Fresh manual buys are held because AI health is critically low (below 15%)")
     L.append(f"Engine {'🟢' if now - STATE['hb_engine'] < 120 else '🔴'} beat {int(now - STATE['hb_engine'])}s ago · Telegram {'🟢' if now - STATE['hb_tg'] < 120 else '🔴'} {int(now - STATE['hb_tg'])}s")
     try:
         t0 = time.time(); exchange.fetch_ticker('BTC/USDT'); L.append(f"Bitget API 🟢 {int((time.time()-t0)*1000)}ms")
@@ -4835,10 +4836,10 @@ def execute_manual_buy(sym, amount_usdt=None):
         if not cur and len(get_positions()) >= MAX_OPEN_POSITIONS:
             raise ValueError(f"Maximum open positions reached ({MAX_OPEN_POSITIONS})")
         bot_health, ai_health, _ = health_scores()
-        if bot_health < HEALTH_TARGET:
-            raise ValueError(f"Entry blocked: bot health is {bot_health}/100; required health is {HEALTH_TARGET}/100. Existing positions and protective exits remain active.")
-        if not cur and ai_health < HEALTH_TARGET:
-            raise ValueError(f"Fresh manual BUY blocked: AI health is {ai_health}/100; required AI health is {HEALTH_TARGET}/100. Wait for AI recovery.")
+        if bot_health < ENTRY_HEALTH_FLOOR:
+            raise ValueError(f"Entry blocked: bot health is critically low at {bot_health}/100; minimum allowed is {ENTRY_HEALTH_FLOOR}/100. Existing positions and protective exits remain active.")
+        if not cur and ai_health < ENTRY_HEALTH_FLOOR:
+            raise ValueError(f"Fresh manual BUY blocked: AI health is critically low at {ai_health}/100; minimum allowed is {ENTRY_HEALTH_FLOOR}/100.")
         if cur:
             # /DCA is only valid for an actual wallet holding, not a stale database row.
             base = sym.split("/")[0]
@@ -4921,8 +4922,8 @@ def execute_manual_buy(sym, amount_usdt=None):
                 raise ValueError("DCA blocked: original exchange stop is no longer verified")
         else:
             bot_health, ai_health, _ = health_scores()
-            if bot_health < HEALTH_TARGET or ai_health < HEALTH_TARGET:
-                raise ValueError(f"Fresh manual BUY blocked on final health recheck: bot {bot_health}/100, AI {ai_health}/100; both must be at least 90/100")
+            if bot_health < ENTRY_HEALTH_FLOOR or ai_health < ENTRY_HEALTH_FLOOR:
+                raise ValueError(f"Fresh manual BUY blocked on final health recheck: bot {bot_health}/100, AI {ai_health}/100; neither may be below {ENTRY_HEALTH_FLOOR}/100")
             timing = entry_timing(sym, live_t, force=True)
             if any(timing.get(k) is None for k in ("rsi", "ma5", "ma10", "change24")) or verdict_flag(timing, timing.get("change24")) in ("FALLING KNIFE", "OVERBOUGHT") or float(timing.get("rsi") or 0) >= MANUAL_OVERBOUGHT_RSI:
                 raise ValueError("Manual BUY blocked on final technical safety recheck")
@@ -5053,7 +5054,7 @@ def auto_dca_pass():
         bot_health, _, _ = health_scores()
     except Exception:
         return
-    if bot_health < HEALTH_TARGET: return
+    if bot_health < ENTRY_HEALTH_FLOOR: return
     for pos in get_positions():
         sym = pos["symbol"]
         if int(pos.get("dca_done") or 0): continue
@@ -5076,7 +5077,7 @@ def auto_dca_pass():
             with EXEC_LOCK:
                 # Recheck health and persisted state under the order lock immediately before any order.
                 bot_health_now, _, _ = health_scores()
-                if bot_health_now < HEALTH_TARGET: continue
+                if bot_health_now < ENTRY_HEALTH_FLOOR: continue
                 fresh = next((z for z in get_positions() if z["symbol"] == sym), None)
                 if not fresh or int(fresh.get("dca_done") or 0): continue
                 live_t = exchange.fetch_ticker(sym) or {}; live_price = float(live_t.get("last") or 0)
@@ -6565,8 +6566,8 @@ def open_new_token(sym, spend, auto=False):
     with EXEC_LOCK:
         if not trading_allowed(): raise ValueError("New-token BUY blocked: bot paused, circuit breaker tripped, daily loss limit reached, or risk valuation unavailable")
         bot_health, ai_health, _ = health_scores()
-        if bot_health < HEALTH_TARGET or (not auto and ai_health < HEALTH_TARGET):
-            raise ValueError(f"New-token BUY blocked by health gate: bot {bot_health}/100, AI {ai_health}/100; bot health and fresh-manual AI health must be at least 90/100")
+        if bot_health < ENTRY_HEALTH_FLOOR or (not auto and ai_health < ENTRY_HEALTH_FLOOR):
+            raise ValueError(f"New-token BUY blocked by critical health gate: bot {bot_health}/100, AI {ai_health}/100; applicable health score must be at least {ENTRY_HEALTH_FLOOR}/100")
         if not market_is_active_spot_usdt(sym): raise ValueError(f"{sym} is not confirmed as an active Bitget spot USDT crypto market")
         held_positions = get_positions()
         if any(p["symbol"] == sym for p in held_positions): raise ValueError(f"{sym} is already held")
