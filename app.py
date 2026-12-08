@@ -45,10 +45,10 @@ RISK_PER_TRADE_PCT = 0.5
 MAX_TRADE_PCT_OF_EQUITY = 20.0
 MAX_PORTFOLIO_EXPOSURE_PCT = max(20.0, min(90.0, _efloat("MAX_PORTFOLIO_EXPOSURE_PCT", "50")))
 MAX_OPEN_POSITIONS = _eint("MAX_OPEN_POSITIONS", 20)      # up to 20 coins at once (Setting > Max open positions changes it)
-STOP_LOSS_PCT = 4.0          # was 1.5: knocked good trades out on normal dips
+STOP_LOSS_PCT = 5.0          # was 1.5: knocked good trades out on normal dips
 TP1_PCT = 5.0
 TP1_SELL_FRACTION = 0.5
-TRAIL_PCT = 2.5
+TRAIL_PCT = 8.0
 DAILY_LOSS_LIMIT_PCT = 2.0
 HARD_STOP_ON_DAILY_LOSS = os.getenv("HARD_STOP_ON_DAILY_LOSS", "1").strip().lower() not in ("0", "false", "no", "off")   # daily loss limit hit = sell every open position
 MIN_24H, MAX_24H = 1.25, 25.0
@@ -440,7 +440,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "80"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "82"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -489,7 +489,10 @@ def restore_layers():
     with _LAYER_LOCK:
         if keyboard_alive(): return False
         ensure_keyboard(True)
-        if SINGLE_SCREEN: kv_set("disp_mid", ""); screen_render()
+        if SINGLE_SCREEN:
+            old = kv_get("disp_mid"); kv_set("disp_mid", ""); screen_render()      # V82: the old screen message is deleted, never left behind
+            new = kv_get("disp_mid")
+            if str(old or "").isdigit() and str(new) != str(old): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
         else: _resend_alerts(); _repost_display()
         return True
 
@@ -688,8 +691,20 @@ def _raw_display(text, kb, mode, mid=None):
         if mid: tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, quiet=True)
         _repost_chat()                                   # the chat layer always stays the lowest of the three
 
+def with_exit(kb):
+    """V82: every active output carries a persistent Exit / Back to Menu row (added once)."""
+    rows = list((kb or {}).get("inline_keyboard", []))
+    if not any(b.get("callback_data") == "x:exit" for r in rows for b in r): rows.append([{"text": "🚪 Exit · Back to Menu", "callback_data": "x:exit"}])
+    return {"inline_keyboard": rows}
+
+def _cancelled():
+    """True when this background job was cancelled by Exit: its display is dropped (orders already sent are never interrupted)."""
+    g = getattr(_L, "gen", None)
+    return g is not None and g != STATE.get("cancel_gen", 0)
+
 def show(text, kb=None, mode=None, mid=None, page=None):
   with _LAYER_LOCK:
+    if _cancelled(): return
     text = str(text)
     try:
         lb = live_bal(True)
@@ -698,6 +713,7 @@ def show(text, kb=None, mode=None, mid=None, page=None):
     w = STATE.get("work")
     if w: w["done"] = True                         # a real result replaces the "working" text
     if kb is None: kb = nav_kb()                  # every output carries the navigation keys
+    kb = with_exit(kb)
     if len(text) > PAGE_CHARS or text.count("\n") + 1 > PAGE_LINES:
         pages = split_pages(text, html_mode=bool(mode))
         if len(pages) > 1:
@@ -715,8 +731,8 @@ _WORK_N = [0]
 WORK_LABELS = {"/portfolio": "Portfolio", "/holdings": "Portfolio", "/status": "Portfolio", "/markets": "Markets", "/system": "System panel", "/positions": "Open positions", "/pnl": "Profit & Loss",
                "/history": "Trade history", "/audit": "Audit", "/health": "AI health", "/doctor": "AI Doctor", "/fixai": "AI repair", "/momentum": "Momentum scan", "/gates": "Market gates",
                "/stats": "Statistics", "/buy": "Buy menu", "/sell": "Sell menu", "/start": "Start", "/pause": "Pause", "/resume": "Resume", "/break": "Emergency break", "/search": "Coin search"}
-FAST_CMDS = ("/menu", "/next", "/prev", "/chat", "/newchat", "/clearchat", "/sell", "/pause", "/resume")
-FAST_CB = ("m:", "cg:", "cf:", "sc:", "pr:", "pg:", "bz:", "sl:", "ap:", "al:", "chat:", "cp:", "ci:", "ip:", "pp:off", "pp:reset", "sys:pause", "sys:resume")
+FAST_CMDS = ("/menu", "/exit", "/next", "/prev", "/chat", "/newchat", "/clearchat", "/sell", "/pause", "/resume")
+FAST_CB = ("x:", "dr:ask", "m:", "cg:", "cf:", "sc:", "pr:", "pg:", "bz:", "sl:", "ap:", "al:", "chat:", "cp:", "ci:", "ip:", "pp:off", "pp:reset", "sys:pause", "sys:resume")
 CB_LABELS = {"pf:r": "Portfolio", "sys:status": "Portfolio", "sys:panel": "System panel", "sys:audit": "Audit", "sys:health": "AI health", "sys:doctor": "AI Doctor", "sys:fixai": "AI repair",
              "sys:stats": "Statistics", "sys:gates": "Market gates", "sys:break": "Emergency break", "moms": "Momentum list", "m:paper": "Paper mode", "cx:go": "Cancelling orders"}
 
@@ -1767,6 +1783,11 @@ def _clear_price_technical_caches():
     except Exception as e: log(f"price/technical refresh: {str(e)[:100]}")
     log("price and technical caches refreshed")
 
+def manual_data_reset():
+    """V82 Settings > Data Reset: price and technical caches only. Positions, trades, exclusions, settings and the 24 h cycle clock are untouched."""
+    _clear_price_technical_caches()
+    log("manual data reset: price/technical caches cleared")
+
 def price_technical_reset_status():
     try:
         started = float(kv_get("price_tech_reset_started", 0) or 0)
@@ -2137,7 +2158,7 @@ def open_trade(sym, chg, rsi, reason):
         sl = px * (1 - STOP_LOSS_PCT / 100)
         add_position(sym, px, qty, sl, kind="pullback", entry_fee_usdt=entry_fee_usdt, entry_fee_estimated=fee_estimated)
         sid = place_stop(sym, qty, sl); time.sleep(1); sid = sid and stop_open(sym, qty, sl)
-        send_alert(f"🟢 PULLBACK BUY: {sym}\nSpent ${_spent(o, spend):.2f} (fee included) @ {px:.6g}\n24H {chg:+.1f}% | RSI {rsi:.0f}\nStop {sl:.6g} ({'✅' if sid else '⚠️'}) | Target +{TP1_PCT}%\n🧠 {reason}", layer="alert")
+        send_alert(f"🟢 PULLBACK BUY: {sym}\nSpent ${_spent(o, spend):.2f} (fee included) @ {px:.6g}\n24H {chg:+.1f}% | RSI {rsi:.0f}\nStop {sl:.6g} ({'✅' if sid else '⚠️'}) | Trail {TRAIL_PCT:g}% from the highest price\n🧠 {reason}", layer="alert")
         return True
 
 # ---------------- VERIFIED EXCHANGE STOP
@@ -2267,9 +2288,7 @@ def _manage_positions_locked():
         try:
             price = exchange.fetch_ticker(sym)['last']; coin = sym.split('/')[0]
             is_mom = p.get('kind') == 'momentum'
-            tp1_price = p.get('tp1_price') or (p['entry_price'] * (1 + TP1_PCT / 100))
-            trail_pct = p.get('trail_pct') or TRAIL_PCT
-            sell_frac = NEW_TP1_SELL_FRACTION if p.get('kind') == 'new' else (MOMENTUM_TP1_SELL_FRACTION if is_mom else TP1_SELL_FRACTION)
+            trail_pct = NEW_TRAIL_PCT if p.get('kind') == 'new' else TRAIL_PCT      # V82: one 8% trailing stop for every position, no TP1
 
             if totals is not None and float(totals.get(coin, 0) or 0) * price < 1.0:
                 fill_px, fill_qty, exit_fee, exact, fee_estimated = closed_stop_fill(p)
@@ -2285,24 +2304,8 @@ def _manage_positions_locked():
             peak = max(p['peak_price'] or p['entry_price'], price)
             if peak != p['peak_price']: update_position(sym, peak_price=peak)
 
-            if not p['tp1_done']:
-                if price <= p['stop_loss']: exit_position(p, price, "STOP")
-                elif price >= tp1_price and p['quantity'] * price * min(sell_frac, 1 - sell_frac) < 1.05:
-                    exit_position(p, price, "TP1 (small, all)")
-                elif price >= tp1_price:
-                    qty = p['quantity'] * sell_frac
-                    exit_position(p, price, "TP1 (partial)", qty=qty)
-                    left = [x for x in get_positions() if x['symbol'] == sym]
-                    if left:
-                        # Raise the stop above true fee-adjusted break-even, not a fixed price buffer.
-                        left_pos = left[0]
-                        entry_fee_per_unit = float(left_pos.get("entry_fee_usdt") or 0) / max(float(left_pos.get("quantity") or 0), 1e-18)
-                        taker = _fee_rate(sym)
-                        be = (float(left_pos["entry_price"]) + entry_fee_per_unit) / max(1.0 - taker, 1e-9)
-                        be = max(float(left_pos.get("stop_loss") or 0), be)
-                        update_position(sym, tp1_done=1, stop_loss=be)
-                        refreshed = next((x for x in get_positions() if x['symbol'] == sym), None)
-                        if refreshed: ensure_stop(refreshed)
+            # V82: TP1 removed. Hard stop first, then the trailing stop that follows the highest recorded price.
+            if price <= p['stop_loss']: exit_position(p, price, "STOP")
             else:
                 trail = max(p['stop_loss'], peak * (1 - trail_pct / 100))
                 if price <= trail: exit_position(p, price, "TRAILING EXIT")
@@ -2653,8 +2656,8 @@ def scan_and_buy_momentum():
                 f"Spent ${_spent(o, spend):.2f} (fee included) @ {px:.6g} | {btc_note}\n"
                 f"Score {r['score']}/100 | Risk {r['risk']}/100 | {rs_note}\n"
                 f"RSI {r['rsi']:.0f} (1h) | {r['rsi_4h']:.0f} (4h)\n"
-                f"Stop {sl:.6g} (−{sl_pct:.2f}%) | TP1 {tp1:.6g} (+{tp_pct:.2f}%)\n"
-                f"Trail {MOMENTUM_TRAIL_PCT}% after TP1 | {'✅ verified' if sid else '⚠️ pending'}\n"
+                f"Stop {sl:.6g} (−{sl_pct:.2f}%) | Trail {TRAIL_PCT:g}% from the highest price\n"
+                f"Exit: stop or trailing stop | {'✅ verified' if sid else '⚠️ pending'}\n"
                 f"🧠 {r.get('ai_reason','')[:120]}",
                 layer="alert")
             _scan_note("mo_buy", f"bought {sym}")
@@ -2913,7 +2916,7 @@ def _open_new_kind(sym, price, sl, tp1, trail, kind, count_key, count, head, det
         kv_set(count_key, count + 1)
     kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
     send_alert(f"{head}: {sym}\nSpent ${_spent(o, spend):.2f} (fee included) @ {px:.6g}\n{detail}\n"
-               f"Stop {sl:.6g} (−{sl_pct:.2f}%) | TP1 {tp1:.6g} (+{tp_pct:.2f}%) | Trail {trail}% after TP1 | {'✅ verified' if sid else '⚠️ pending'}", layer="alert")
+               f"Stop {sl:.6g} (−{sl_pct:.2f}%) | Trail {TRAIL_PCT:g}% from the highest price | {'✅ verified' if sid else '⚠️ pending'}", layer="alert")
     return True
 
 def scan_new_strategies():
@@ -4010,7 +4013,7 @@ def system_snapshot():
     except Exception as e: L.append(f"TODAY unreadable: {str(e)[:50]}")
     pl = []
     for p in get_positions():
-        try: px = exchange.fetch_ticker(p['symbol'])['last']; pl.append(f"{p['symbol']} [{p.get('kind','?')}] entry {p['entry_price']:.6g} now {px:.6g} ({(px/p['entry_price']-1)*100:+.2f}%) stop {p['stop_loss']:.6g} tp1_done {p.get('tp1_done', 0)}")
+        try: px = exchange.fetch_ticker(p['symbol'])['last']; pl.append(f"{p['symbol']} [{p.get('kind','?')}] entry {p['entry_price']:.6g} now {px:.6g} ({(px/p['entry_price']-1)*100:+.2f}%) stop {p['stop_loss']:.6g}")
         except Exception: pl.append(p['symbol'])
     L.append(f"POSITIONS {len(pl)}/{MAX_OPEN_POSITIONS}: " + ("; ".join(pl) or "none"))
     try:
@@ -4352,7 +4355,7 @@ def chat_view():
     if n > 1: row += [{"text": "◀" if i > 0 else "·", "callback_data": f"cp:{max(i - 1, 0)}"}, {"text": f"{i + 1}/{n}", "callback_data": f"cp:{i}"}, {"text": "▶" if i < n - 1 else "·", "callback_data": f"cp:{min(i + 1, n - 1)}"}]
     ibtn = {"text": f"📥 Inbox ({un})" if un else "📥 Inbox", "callback_data": "ci:open"}
     pr = prop_row()
-    kb = {"inline_keyboard": ([pr] if pr else []) + ([row] if row else []) + [[ibtn, {"text": "🧹 Clear", "callback_data": "chat:new"}, {"text": "🚪 Exit", "callback_data": "chat:exit"}]]}
+    kb = {"inline_keyboard": ([pr] if pr else []) + ([row] if row else []) + [[ibtn, {"text": "🧹 Clear", "callback_data": "chat:new"}], [{"text": "📋 Menu", "callback_data": "m:main"}, {"text": "🚪 Exit", "callback_data": "x:exit"}]]}
     pend = " · ⚠️ trade proposal waiting" if prop_pending() else ""
     return f"💬 AI ROOM" + (f" · {i + 1}/{n}" if n > 1 else "") + (f"\n📥 {un} new · latest: {STATE.get('last_label', '🔔 Alert')}{pend}" if un else "") + "\n" + body, kb
 
@@ -4610,8 +4613,7 @@ def execute_manual_buy(sym, amount_usdt=None):
         if cur:        # DCA: one position, average entry, one stop sized for the whole amount
             now_p = next(p for p in get_positions() if p["symbol"] == sym)
             qty = float(now_p["quantity"]); avg = float(now_p["entry_price"])
-            if cur.get("tp1_done"): sl = float(now_p["stop_loss"])
-            elif cur.get("kind") == "manual": sl = avg * (1 - STOP_LOSS_PCT / 100)
+            if cur.get("kind") == "manual": sl = avg * (1 - STOP_LOSS_PCT / 100)
             else:      # an auto position keeps its own stop distance (pullback / momentum / new-token rules), moved to the new average entry
                 dist = (float(cur["entry_price"]) - float(cur["stop_loss"])) / float(cur["entry_price"]) if float(cur["entry_price"]) > 0 else STOP_LOSS_PCT / 100
                 d_ = dist if 0.002 < dist < 0.5 else STOP_LOSS_PCT / 100
@@ -4715,12 +4717,11 @@ CFG_GROUPS = {   # menu item: (title, keys, note)
     "manual": ("🖐 MANUAL TRADING", ["mdef", "mrsi"], "Default size for /buy and the RSI above which a manual buy is blocked."),
     "risk": ("🛡 RISK MANAGEMENT", ["risk", "maxtrade", "maxpos", "dll"], "How much the bot may risk."),
     "sl": ("🛑 STOP-LOSS", ["sl", "trail"], "Applies to NEW positions; open ones keep their stops."),
-    "tp": ("🎯 TAKE-PROFIT", ["tp1", "tps"], "Applies to NEW positions."),
     "limits": ("📏 POSITION LIMITS", ["maxpos", "daypct", "maxtrade"], "Cap on open positions and size per trade."),
     "dll": ("📉 DAILY LOSS LIMIT", ["dll"], "New buys lock for the day when realised + unrealised loss reaches this."),
     "ai": ("🧠 AI CONFIGURATION", ["conf", "learn"], "Buy advice below the confidence is skipped."),
     "notif": ("🔔 NOTIFICATIONS", ["voice", "textal", "hourly", "nn"], ""),
-    "newtok": ("🆕 NEW TOKENS", ["nn", "nab", "nusd", "npd", "nmax", "nsl", "ntp", "nts", "ntr", "nvol", "nsp", "nwait", "nrun", "nage"],
+    "newtok": ("🆕 NEW TOKENS", ["nn", "nab", "nusd", "npd", "nmax", "nsl", "ntr", "nvol", "nsp", "nwait", "nrun", "nage"],
                "Own rules for newly listed tokens (no RSI or history exists yet). Auto-buy is OFF until you turn it on; alerts always carry Buy buttons. Applies to NEW buys."),
     "freq": ("🎚 TRADE FREQUENCY", ["mpd", "rs", "mscore", "min24", "rsimin", "rsimax", "ext", "vol", "cool"], "Looser = more trades but weaker setups. Risk per trade, stops, the position cap and the daily loss lock stay as set."),
 }
@@ -4739,6 +4740,11 @@ def apply_settings():
             for k_, old_, new_ in (("sl", "1.5", "4"), ("tp1", "2.5", "5"), ("trail", "1.0", "2.5")):
                 if kv_get("cfg:" + k_) in (None, old_, str(float(old_)), "1"): kv_set("cfg:" + k_, new_)
             kv_set("mig_v73", "1")
+    except Exception: pass
+    try:
+        if kv_get("mig_v82") != "1":               # V82: stop 5%, trailing stop 8% (TP1 is gone); old take-profit settings are dropped
+            kv_set("cfg:sl", "5"); kv_set("cfg:trail", "8")
+            kv_set("mig_v82", "1")
     except Exception: pass
     try:
         if kv_get("mig_maxpos20") != "1":          # one-time: raise the saved limit to 20 (you can lower it again in Setting > Position Limits)
@@ -4807,7 +4813,7 @@ def positions_text():
             pnl = (px - e) * q; tot += pnl
             now = f"{(px / e - 1) * 100:+.2f}% ({_fmt_money(pnl)})"
         else: now = "price unavailable"
-        tp = f" · TP1 {p['tp1_price']:.6g}" if p.get("tp1_price") else ""
+        tp = ""
         lines += [f"{'🟢' if px and px >= e else '🔴' if px else '⚪'} {p['symbol'].split('/')[0]} [{p.get('kind') or 'pullback'}] {now}", f"   Qty {q:.6g} · Entry {e:.6g} · Stop {float(p['stop_loss'] or 0):.6g}{tp}", ""]
     lines.append(f"Open PnL (before fees): {_fmt_money(tot)}")
     return "\n".join(lines)
@@ -5007,8 +5013,8 @@ MENUS = {
     "system": ("🖥 SYSTEM", [("📟 Bot Status", "sys:panel"), ("📡 Scanner Status", "a:scanh"), ("🧠 AI Status", "sys:health"), ("🔌 Exchange", "a:exch"), ("🚨 Emergency", "a:emerg"),
                            ("📋 Activity", "a:act"), ("🧯 Error Logs", "a:err"), ("⏸ Pause", "sys:pause"), ("▶️ Resume", "sys:resume"), ("🤖 AI Doctor", "sys:doctor"), ("🛠 Fix AIs", "sys:fixai"), ("🔬 Trade Funnel", "a:funnel"), ("💾 Backup", "sys:backup"), ("🗂 Coin Database", "a:coins"), ("🛑 Break", "sys:break")]),
     "market": ("🌐 MARKET", [("🔍 Search Coin", "a:search"), ("🧭 Ask Market", "a:qhelp"), ("🆕 New Listings", "a:newl")]),
-    "setting": ("⚙️ SETTING", [("🤖 Auto-Trading", "cg:auto"), ("🖐 Manual Trading", "cg:manual"), ("🛡 Risk Management", "cg:risk"), ("🛑 Stop-Loss", "cg:sl"), ("🎯 Take-Profit", "cg:tp"),
-                              ("📏 Position Limits", "cg:limits"), ("📉 Daily Loss Limit", "cg:dll"), ("🎚 Trade Frequency", "cg:freq"), ("🧠 AI Configuration", "cg:ai"), ("🔭 Scanner Config", "a:scancfg"), ("🔔 Notifications", "cg:notif"), ("📝 Paper Mode", "m:paper"), ("🆕 New Tokens", "cg:newtok"), ("⌨️ Shortcuts", "m:shortcuts")]),
+    "setting": ("⚙️ SETTING", [("🤖 Auto-Trading", "cg:auto"), ("🖐 Manual Trading", "cg:manual"), ("🛡 Risk Management", "cg:risk"), ("🛑 Stop-Loss", "cg:sl"),
+                              ("📏 Position Limits", "cg:limits"), ("📉 Daily Loss Limit", "cg:dll"), ("🎚 Trade Frequency", "cg:freq"), ("🧠 AI Configuration", "cg:ai"), ("🧹 Data Reset", "dr:ask"), ("🔭 Scanner Config", "a:scancfg"), ("🔔 Notifications", "cg:notif"), ("📝 Paper Mode", "m:paper"), ("🆕 New Tokens", "cg:newtok"), ("⌨️ Shortcuts", "m:shortcuts")]),
 }
 
 def menu_text():
@@ -5508,6 +5514,13 @@ def menu_callback(data, use):
         if len(p) == 2 and p[1] in ("1", "2"): shortcut_screen(p[1], use)
         elif len(p) == 3 and p[1] in ("1", "2") and p[2] in SHORTCUT_CATALOG:
             cur = get_shortcuts(); cur[int(p[1]) - 1] = p[2]; kv_set("shortcuts", json.dumps(cur)); ensure_keyboard(True); shortcut_screen(None, use)
+    elif data == "dr:ask":
+        show("🧹 DATA RESET\nClears stored market prices and technical-indicator data only, then refetches fresh data.\nKept: positions, trade history, exclusions, trading settings, saved records.\nThe automatic 24-hour reset cycle keeps its own clock.\n" + price_technical_reset_status(),
+             inline([[("✅ Confirm reset", "dr:go"), ("✖ Cancel", "m:setting")]]), None, use)
+    elif data == "dr:go":
+        try: manual_data_reset(); msg = "✅ Data reset done. Prices and technical data are refetching.\nPositions, trade history, exclusions and settings are unchanged."
+        except Exception as e: msg = f"❌ Data reset failed: {str(e)[:120]}"
+        show(msg + "\n" + price_technical_reset_status(), inline([[("⚙️ Settings", "m:setting")]]), None, use)
     elif data == "rt:confirm":
         show("START DAILY PRICE + TECHNICAL RESET?\\nRefreshes coin prices and technical indicators now, then every 24 hours from confirmation. It does NOT reset phone settings, trading settings, positions, trade history, or coin-exclusion filters.",
              inline([[("Confirm and start", "rt:start"), ("Cancel", "a:coins")]]), None, use)
@@ -5556,7 +5569,8 @@ def handle_command(txt):
     elif cmd in ("/next", "/prev", "next", "prev"):
         pg = STATE.get("pg")
         if pg: show(pg["text"], pg["kb"], pg.get("mode"), None, page=STATE.get("pg_i", 0) + (1 if cmd.endswith("next") else -1))
-    elif cmd == "/menu": show(menu_text(), menu_kb())
+    elif cmd == "/menu": go_main_menu()
+    elif cmd == "/exit": exit_all()
     elif cmd == "/search":
         if arg.strip(): search_coin(arg)
         else: STATE["await_search"] = time.time(); show("🔍 SEARCH COIN\nType a coin name (e.g. SOL).", inline([[("🌐 Market", "m:market")]]))
@@ -5647,7 +5661,7 @@ def handle_command(txt):
             else: send_alert("Not in chat room. Type a coin name (e.g. SOL), use 🌐 Market ▸ 🔍 Search Coin, or press 💬 Ask AI.")
     else: send_alert("Unknown command.")
 
-DISPLAY_CB = ("mk:", "mkr:", "pf:", "sys:panel", "sys:status", "analyze:", "moms", "pg:", "m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:")
+DISPLAY_CB = ("x:", "dr:", "rt:", "mk:", "mkr:", "pf:", "sys:panel", "sys:status", "analyze:", "moms", "pg:", "m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:")
 
 def _claim_display(mid):
     # only a tap on the real output-layer message may edit it; stale older ones are deleted
@@ -5660,7 +5674,23 @@ def _claim_display(mid):
     tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": mid}, quiet=True)
     return None
 
+def go_main_menu(use=None):
+    """Leave AI chat / any active command and show the main menu."""
+    if STATE.get("chat_mode"): chat_exit()
+    STATE["view"] = "out"; STATE.pop("await_search", None)
+    show(menu_text(), menu_kb(), None, use)
+
+def exit_all(use=None):
+    """Exit: cancel the running display jobs safely (an order already sent to the exchange is never interrupted) and return to the main menu."""
+    STATE["cancel_gen"] = STATE.get("cancel_gen", 0) + 1
+    _L.gen = STATE["cancel_gen"]
+    w = STATE.get("work")
+    if w: w["done"] = True; STATE["work"] = None
+    go_main_menu(use)
+
 def handle_callback(data, mid=None):
+    if data in ("x:exit", "chat:exit") or (STATE.get("chat_mode") and data in ("m:main", "m:menu")):
+        exit_all(); return
     if STATE.get("chat_mode") and not (data.startswith(("chat:", "cp:", "ci:", "ip:")) or (SINGLE_SCREEN and data == "al:clear")):
         chat_notice(); return
     if SINGLE_SCREEN and (data.startswith("ci:") or data.startswith("ip:")):
@@ -5701,7 +5731,7 @@ def handle_callback(data, mid=None):
     finally: work_end(w)
 
 def _handle_callback(data, mid, use):
-    if data.startswith(("m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:")) and menu_callback(data, use): return
+    if data.startswith(("m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:", "dr:", "rt:")) and menu_callback(data, use): return
     if data.startswith("nb:"):
         try: _, b, amt = data.split(":"); b = b.upper(); amt = float(amt)
         except Exception: return
@@ -5742,7 +5772,6 @@ def _handle_callback(data, mid, use):
             show(analyze_coin(sym), inline([[("🔙 Buy", "m:buy"), ("💼 Portfolio", "pf:r")]]), None, use)
     elif data == "moms": show(momentum_text(), momentum_kb(), None, use)
     elif data == "chat:new": clear_chat()
-    elif data == "chat:exit": chat_exit()
     elif data == "al:clear":
         kv_set("alert_ring", "[]")
         if mid: tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": "🔔 ALERTS\nCleared.", "reply_markup": alert_kb()}, quiet=True)
@@ -5755,10 +5784,13 @@ def _bg(fn, *a):
 def _run_cmd_bg(text, mid=None):
     _L.ctx = "out"; w = None
     try:
+        _L.gen = STATE.get("cancel_gen", 0)
         low = text.strip().lower(); is_cmd = low.startswith("/") or low in BUTTONS or low in ("next", "prev")
         if mid:
             _bg(tg_api, "deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, True)   # the typed command vanishes at once (in parallel)
         full = BUTTONS.get(low, low); cmd = full.partition(" ")[0]
+        if cmd in ("/exit", "/menu") and is_cmd:
+            exit_all(); return
         if STATE.get("chat_mode") and ((is_cmd and cmd != "/chat") or (not is_cmd and parse_trade_text(low))):
             chat_notice(); return      # AI room accepts chat text only; all trading/system commands stay locked until exit
         if SINGLE_SCREEN and STATE.get("view") == "inbox" and not STATE.get("chat_mode"): STATE["view"] = "out"
@@ -5781,7 +5813,7 @@ def _run_cmd_bg(text, mid=None):
 
 def _run_cb_bg(data, mid, cbid=None):
     if cbid: _bg(tg_api, "answerCallbackQuery", {"callback_query_id": cbid}, True)   # stops the spinner at once, in parallel with the work
-    _L.ctx = "out"
+    _L.ctx = "out"; _L.gen = STATE.get("cancel_gen", 0)
     try: handle_callback(data, mid)
     except Exception as e: log(f"bg cb err: {e}")
     finally: _L.ctx = None
@@ -5895,7 +5927,7 @@ def _nt_kb(base):
     return inline([[(f"🛒 ${x:g}", f"nb:{base}:{x:g}") for x in a], [("🔍 Check", f"sq:{base}"), ("📋 Menu", "m:main")]])
 
 def _nt_rules_line():
-    return (f"Rules: auto-buy {'ON' if NEW_AUTO_BUY else 'OFF'} · size ${NEW_BUY_USDT:g} · stop {NEW_STOP_PCT:g}% · TP1 +{NEW_TP1_PCT:g}% (sell {NEW_TP1_SELL_FRACTION*100:.0f}%) · trail {NEW_TRAIL_PCT:g}%")
+    return (f"Rules: auto-buy {'ON' if NEW_AUTO_BUY else 'OFF'} · size ${NEW_BUY_USDT:g} · stop {NEW_STOP_PCT:g}% · trail {NEW_TRAIL_PCT:g}%")
 
 def newtok_gate(base, x, d):
     """Reasons a new token is not auto-bought yet (empty list = go)."""
@@ -5919,7 +5951,7 @@ def newtok_gate(base, x, d):
     return f
 
 def open_new_token(sym, spend, auto=False):
-    """Buy a new token under the new-token rules: own stop, TP1 and trailing stop. Returns True when bought."""
+    """Buy a new token under the new-token rules: own stop and trailing stop. Returns True when bought."""
     base = sym.split("/")[0]
     with EXEC_LOCK:
         if is_stock_token(base): raise ValueError(f"{sym} is a tokenized stock, not a crypto token")
@@ -5935,7 +5967,7 @@ def open_new_token(sym, spend, auto=False):
         qty = max(0.0, float(filled) - float(base_fee or 0))
         if qty <= 0: raise RuntimeError("exchange returned no filled quantity; position not recorded")
         entry_fee, fee_est = order_fee_usdt(order, sym, px, filled, with_meta=True)
-        sl = px * (1 - NEW_STOP_PCT / 100); tp1 = px * (1 + NEW_TP1_PCT / 100)
+        sl = px * (1 - NEW_STOP_PCT / 100); tp1 = None
         add_position(sym, px, qty, sl, tp1_price=tp1, trail_pct=NEW_TRAIL_PCT, kind="new", entry_fee_usdt=entry_fee, entry_fee_estimated=fee_est)
         stop_ok = False
         try: place_stop(sym, qty, sl); time.sleep(1); stop_ok = bool(stop_open(sym, qty, sl))
