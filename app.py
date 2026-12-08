@@ -4662,6 +4662,8 @@ SHORTCUT_CATALOG = {   # key: (button label, command)
 DEFAULT_SHORTCUTS = ["portfolio", "buy"]
 MENU_BUTTON = "📋 Menu"
 BUTTONS = {"next": "/next", "prev": "/prev", "📋 menu": "/menu", **{lab.lower(): cmd for lab, cmd in SHORTCUT_CATALOG.values()}, "💬 chat": "/chat"}
+_EMOJI_RE = re.compile(r"[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]")
+BUTTONS.update({_EMOJI_RE.sub("", k).strip(): v for k, v in list(BUTTONS.items()) if _EMOJI_RE.sub("", k).strip()})   # Telegram labels are sent without emoji (_phone_safe_telegram), so taps arrive without them
 
 def get_shortcuts():
     try: ks = json.loads(kv_get("shortcuts", "") or "[]")
