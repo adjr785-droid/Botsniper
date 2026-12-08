@@ -227,6 +227,8 @@ ALERT_PAGE_CHARS = _eint("ALERT_PAGE_CHARS", "260")
 VOICE_ALERTS = os.getenv("VOICE_ALERTS", "1").strip().lower() not in ("0", "false", "no", "off")     # every alert is also spoken as a Telegram voice note
 TEXT_ALERTS = os.getenv("TEXT_ALERTS", "1").strip().lower() not in ("0", "false", "no", "off")     # written alerts; with voice ON and text OFF the alert layer updates silently, in place
 VOICE_LANG = (os.getenv("VOICE_LANG", "en") or "en").strip()
+VOICE_KEEP_SECONDS = _eint("VOICE_KEEP_SECONDS", "10")          # a voice note is removed this many seconds after it has finished playing
+ALERT_BEEP_TEXT = os.getenv("ALERT_BEEP_TEXT", "0").strip().lower() in ("1", "true", "yes", "on")   # extra short text messages for sound: OFF = alerts only go to the Inbox
 VOICE_MAX_CHARS = _eint("VOICE_MAX_CHARS", "420")
 SINGLE_SCREEN = True  # User requirement: exactly one active command-output message; legacy stacked output layers are disabled.
 SILENT_PREFIXES = ("🛡", "🔁", "✅", "🔧", "🧹", "ℹ️")      # routine alerts update the Alerts layer in place (no buzz, nothing moves)
@@ -300,7 +302,7 @@ def send_voice_note(text):
     duration = max(1, int((result.get("voice") or {}).get("duration", 1) or 1))
     if mid:
         def _remove_played_voice():
-            time.sleep(duration + 45)
+            time.sleep(duration + max(2, VOICE_KEEP_SECONDS))
             tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, quiet=True)
         threading.Thread(target=_remove_played_voice, daemon=True).start()
     return mid
@@ -311,10 +313,11 @@ def _voice_worker():
         try: send_voice_note(txt)
         except Exception as e:
             log(f"voice alert failed, sending a short sound: {str(e)[:100]}")
-            tg_api("sendMessage", {"chat_id": TG_CHAT_ID, "text": "🔔 " + txt[:120]}, quiet=True)          # never silent: a short text with sound instead
+            if ALERT_BEEP_TEXT: threading.Thread(target=_beep, args=("🔔", txt), daemon=True).start()      # short text that removes itself; otherwise the alert simply stays in the Inbox
 
 def voice_enqueue(msg):
     if not (VOICE_ALERTS and TG_TOKEN and TG_CHAT_ID): return False
+    if SINGLE_SCREEN and STATE.get("view", "out") != "out": return False      # AI room / Inbox open: nothing else may appear on screen
     t = spoken(msg)
     if not t: return False
     if not (STATE.get("voice_thread") and STATE["voice_thread"].is_alive()):
@@ -405,7 +408,7 @@ def alert_single(msg):
             lab = alert_label(msg); STATE["last_label"] = lab
             if STATE.get("view") == "inbox": STATE["inbox_page"] = 0
             else: STATE["unread"] = int(STATE.get("unread", 0) or 0) + 1
-            if not voice_enqueue(msg): threading.Thread(target=_beep, args=(lab, msg), daemon=True).start()
+            if not voice_enqueue(msg) and ALERT_BEEP_TEXT: threading.Thread(target=_beep, args=(lab, msg), daemon=True).start()
         try: screen_render()
         except Exception as e: log(f"screen render: {e}")
 
@@ -443,7 +446,9 @@ def send_alert(msg, kb=None, mode=None, layer=None):
     ctx = getattr(_L, "ctx", None)
     if PAPER["on"] and not str(msg).startswith("📝") and (layer or "alert") != "chat" and ctx != "chat": msg = "📝 PAPER · " + str(msg)
     layer = layer or ("chat" if ctx == "chat" else "out" if ctx == "out" else "alert")
-    if layer == "chat":
+    if layer == "chat" and SINGLE_SCREEN:
+        alert_layer(msg, kb)      # one-screen mode: notifications go to the Inbox, never as extra messages
+    elif layer == "chat":
         track_chat(raw_send(msg, kb, mode))
         voice_enqueue(msg)  # speak alerts even while the AI room is active
     elif layer == "out":
@@ -500,7 +505,7 @@ def keyboard_alive():
 def ensure_keyboard(force=False):
     """Install the bottom keyboard (Menu + 2 shortcuts) on a permanent carrier message at the top of the chat.
     Clean-ups and Clear chat never delete it, and it is re-created whenever it is missing."""
-    ver = "k5:" + ",".join(get_shortcuts())
+    ver = "k6:" + ",".join(get_shortcuts())
     if not force and kv_get("kb_ver") == ver and keyboard_alive(): return
     old = kv_get("kb_mid"); mid = raw_send(carrier_text(), keyboard())
     if not mid: return
@@ -545,6 +550,22 @@ def _tg_http():
         _TGS.s = s_
     return s_
 
+def _sweep_strays(older_than=60):
+    """Delete bot messages that are not the Menu carrier, the screen, the AI room or saved chat pages (e.g. a leftover sound-text or a duplicate screen)."""
+    sent = STATE.get("sent_ts") or {}
+    if not sent: return 0
+    keep = _layer_ids() | set(_ids_get("chat_ids")); now = time.time()
+    old = [m for m, t in list(sent.items()) if now - t >= older_than]
+    stray = [m for m in old if m not in keep]
+    for m in old: sent.pop(m, None)
+    return _del_many(stray) if stray else 0
+
+def _stray_loop():
+    while True:
+        time.sleep(30)
+        try: _sweep_strays()
+        except Exception as e: log(f"stray sweep: {e}")
+
 def _note_mid(m):
     try: STATE["max_mid"] = max(int(STATE.get("max_mid") or 0), int(m))
     except Exception: pass
@@ -566,7 +587,10 @@ def tg_api(method, body, quiet=False):
         r = _tg_http().post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=10)
         try: data = r.json()
         except Exception: data = {}
-        if method == "sendMessage" and data.get("ok"): _note_mid((data.get("result") or {}).get("message_id"))
+        if method == "sendMessage" and data.get("ok"):
+            _note_mid((data.get("result") or {}).get("message_id"))
+            try: STATE.setdefault("sent_ts", {})[int((data.get("result") or {}).get("message_id"))] = time.time()
+            except Exception: pass
         if not quiet and (not r.ok or not data.get("ok")): log(f"TG {method} FAILED HTTP {r.status_code}: {data.get('description', r.text[:250])}")
         return data
     except Exception as e:
@@ -2232,6 +2256,8 @@ def place_market_buy(sym, spend):
         raise
 
 def open_trade(sym, chg, rsi, reason):
+    try: _pre_candles = exchange.fetch_ohlcv(sym, "1h", limit=55) or []      # public data: read before the order lock so buttons never wait for it
+    except Exception: _pre_candles = None
     with EXEC_LOCK:
         # Final execution-time check: a stale scanner result must never bypass the regime router.
         if not regime_allows("pullback"):
@@ -2247,7 +2273,7 @@ def open_trade(sym, chg, rsi, reason):
             _scan_note("pb_entry", f"blocked {sym}: late entry ({timing.get('reason', 'overextended')})")
             return False
         # Structure-aware stop: beyond normal hourly volatility and recent swing support; size follows the real stop distance.
-        closed = _closed_ohlcv(exchange.fetch_ohlcv(sym, "1h", limit=55) or [], "1h")
+        closed = _closed_ohlcv(_pre_candles if _pre_candles is not None else (exchange.fetch_ohlcv(sym, "1h", limit=55) or []), "1h")
         atr = _atr(closed, 14) if len(closed) >= 25 else None
         ref_price = float((exchange.fetch_ticker(sym) or {}).get("last") or 0)
         if not atr or atr <= 0 or ref_price <= 0:
@@ -5123,7 +5149,7 @@ def review_manual_positions():
 # ---------------- MENUS (MENU / TOOL / SYSTEM / MARKET / SETTING) ----------------
 SHORTCUT_CATALOG = {   # key: (button label, command)
     "portfolio": ("💼 Portfolio", "/portfolio"), "positions": ("📈 Positions", "/positions"), "tracked": ("👀 Tracked / Recovery", "/tracked"), "pnl": ("💰 PnL", "/pnl"),
-    "buy": ("🛒 Buy", "/buy"), "sell": ("💸 Sell", "/sell"), "markets": ("🛒 Buy advice", "/markets"), "gates": ("🚦 Gates", "/gates"),
+    "buy": ("🛒 Buy menu", "/buy"), "sell": ("💸 Sell menu", "/sell"), "markets": ("🛒 Buy advice", "/markets"), "gates": ("🚦 Gates", "/gates"),
     "audit": ("🩺 Audit", "/audit"), "health": ("❤️ Health", "/health"), "history": ("🧾 History", "/history"),
     "chat": ("💬 Ask AI", "/chat"), "system": ("⚙️ System", "/system"),
 }
@@ -5142,7 +5168,7 @@ def get_shortcuts():
     return ks[:2]
 
 def keyboard():
-    return {"keyboard": [[MENU_BUTTON]], "resize_keyboard": True, "is_persistent": True, "input_field_placeholder": "Coin (SOL) or: gainers, losers, early entry, looking good"}
+    return {"keyboard": [[MENU_BUTTON] + [SHORTCUT_CATALOG[k][0] for k in get_shortcuts()]], "resize_keyboard": True, "is_persistent": True, "input_field_placeholder": "Coin (SOL) or: gainers, losers, early entry, looking good"}
 
 # ---- editable settings (saved in the database, applied live, always inside safe limits) ----
 CFG = {   # key: (label, global name, step, min, max, type)
@@ -6654,6 +6680,8 @@ def run_bot():
         try: sweep_chat()
         except Exception as e: log(f"startup sweep err {e}")
     reset_display_layers()
+    if not (STATE.get("stray_thread") and STATE["stray_thread"].is_alive()):
+        STATE["stray_thread"] = threading.Thread(target=_stray_loop, daemon=True); STATE["stray_thread"].start()
     if not (STATE.get("catalog_thread") and STATE["catalog_thread"].is_alive()):
         STATE["catalog_thread"] = threading.Thread(target=_catalog_loop, daemon=True); STATE["catalog_thread"].start()
     if gh_on() and not (STATE.get("backup_thread") and STATE["backup_thread"].is_alive()):
