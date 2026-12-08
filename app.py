@@ -471,7 +471,10 @@ def keyboard_alive():
     if not str(mid or "").isdigit(): return False
     r = tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": carrier_text()}, quiet=True)
     if not r: return True
-    return bool(r.get("ok")) or "not modified" in str(r.get("description", "")).lower()
+    if r.get("ok"): return True
+    d = str(r.get("description", "")).lower()
+    # V82: only a really missing carrier counts as dead; rate limits / network errors must not delete and re-create the keyboard (that made the buttons flicker or stop)
+    return not any(k in d for k in ("message to edit not found", "message can't be edited", "message_id_invalid", "chat not found"))
 
 def ensure_keyboard(force=False):
     """Install the bottom keyboard (Menu + 2 shortcuts) on a permanent carrier message at the top of the chat.
