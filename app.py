@@ -2778,7 +2778,8 @@ def screen_pack(sym, x):
 def trend_check(sym, x):
     """Three-AI 10-point screen for a fresh USER-REQUESTED manual buy only."""
     fl = verdict_flag(x, x.get("change24"))
-    if fl: return "KNIFE", f"Bot technical safety verdict: {fl}", 0
+    if fl in ("FALLING KNIFE", "OVERBOUGHT"):
+        return "KNIFE", f"Non-overridable bot safety gate: {fl}", 0
     voices = chat_voices(); res = {}
     base = sym.split("/")[0]; facts = ""
     try: facts = coin_facts(base)
@@ -4479,7 +4480,7 @@ def parse_trade_text(raw):
     a = m.group(1).lower(); return ("buy" if a == "add" else a), m.group(2).upper(), (m.group(3) or "").lower().replace(",", "") or None
 
 def trade_text(tc, raw=""):
-    """Run a typed trade command. Goes through the same checks as the buttons: blocked when the verdict is falling knife / SELL / overbought."""
+    """Run a typed trade command. AI votes are advisory; falling-knife and overbought safety checks remain blocking."""
     act, coin, amt = tc; sym = f"{coin}/USDT"; note = ""
     try:
         if act in ("buy", "dca"):
@@ -4490,13 +4491,12 @@ def trade_text(tc, raw=""):
                 held = any(p["symbol"] == sym for p in get_positions())
                 if act == "dca" and not held: note = f"You hold no {coin} position, so there is nothing to DCA into. Use: buy {coin} {amt}"
                 else:
-                    if APPROVAL_MODE and not held:                      # your own find: the AIs check it first. Uptrend = the bot buys, anything else = blocked
-                        if STATE.get("chat_mode"): chat_layer(text=f"💬 AI ROOM\nYou: {coin}\n\n⏳ AIs are checking {coin}…")
+                    if APPROVAL_MODE and not held:
+                        # Explicit owner-typed BUY overrides AI consensus; only hard market-safety checks may stop it.
+                        if STATE.get("chat_mode"): chat_layer(text=f"💬 AI ROOM\nYou: {coin}\n\n⏳ AIs are reviewing {coin}…")
                         x = entry_timing(sym, None, force=True); verdict, why, n_ = trend_check(sym, x)
-                        if verdict != "UPTREND":
-                            send_alert(f"⛔ BUY BLOCKED by the AI check: {coin}/USDT is {verdict.replace('KNIFE', 'a falling knife')}.\n{why}\nNothing bought.", layer="alert")
-                            raise StopIteration(f"⛔ Blocked: {why}")
-                        send_alert(f"✅ AI check passed for {coin}/USDT: {why}. Buying ${v:g}.", layer="alert"); _L.approved = True
+                        send_alert(f"🧠 AI opinion for {coin}/USDT: {verdict} ({n_}/3 responses).\n{why}\nYour explicit BUY overrides AI disagreement; falling-knife and overbought protections still apply. Requested ${v:g}.", layer="alert")
+                        _L.approved = True
                     try: note = ("✅ Order sent. Result is in the Alerts layer." if execute_manual_buy(sym, v) else "⛔ Not bought. Reason is in the Alerts layer.")
                     finally: _L.approved = False
         else:
@@ -4593,7 +4593,7 @@ def execute_manual_buy(sym, amount_usdt=None):
         if sym not in exchange.markets or not exchange.markets[sym].get("active", True):
             raise ValueError(f"{sym} is not an active exchange market")
         cur = next((p for p in get_positions() if p["symbol"] == sym), None)
-        if APPROVAL_MODE and not cur and not getattr(_L, "approved", False): raise ValueError("buying here is off in approval mode. Type: buy COIN 5 (the AIs check it first), or wait for the bot's YES/NO proposals. DCA into a held coin works directly")
+        if APPROVAL_MODE and not cur and not getattr(_L, "approved", False): raise ValueError("manual buying is disabled in approval mode. Turn off Ask me YES/NO to place an owner-directed manual BUY; DCA into a held coin remains available.")
         if not cur and len(get_positions()) >= MAX_OPEN_POSITIONS:
             raise ValueError(f"Maximum open positions reached ({MAX_OPEN_POSITIONS})")
         t = exchange.fetch_ticker(sym); price = float(t.get("last") or 0)
@@ -4602,10 +4602,12 @@ def execute_manual_buy(sym, amount_usdt=None):
         # Missing/insufficient candle data is not treated as proof of overbought.
         timing = entry_timing(sym, t, force=True)
         flag = verdict_flag(timing, timing.get("change24"))
-        if flag:
+        if flag in ("FALLING KNIFE", "OVERBOUGHT"):
             advice, advice_reason = manual_ai_comment(sym, t)
-            send_alert(f"⛔ BUY BLOCKED: {sym} verdict is {flag}\nRSI {float(timing['rsi']):.0f} · 24H {float(timing.get('change24') or 0):+.1f}% · price {price:.8g}\n"
-                       f"AI view: {advice} — {advice_reason}\nThis block also applies to DCA. Wait until the verdict is no longer {flag}.", layer="alert")
+            rsi_now = timing.get("rsi")
+            send_alert(f"⛔ BUY BLOCKED: {sym} is flagged {flag}\n"
+                       f"RSI {float(rsi_now):.0f} · 24H {float(timing.get('change24') or 0):+.1f}% · price {price:.8g}\n"
+                       f"AI view: {advice} — {advice_reason}\nThis safety block also applies to DCA. Reassess after the condition clears.", layer="alert")
             return False
         rsi_value = timing.get("rsi")
         if rsi_value is not None and float(rsi_value) >= MANUAL_OVERBOUGHT_RSI:
@@ -4617,22 +4619,17 @@ def execute_manual_buy(sym, amount_usdt=None):
                        f"Price: {price:.8g}\nAI view: {advice} — {advice_reason}\n"
                        "Wait for RSI to cool and reassess before buying.", layer="alert")
             return False
-        # Fresh manual BUYs require a live consensus from the three AIs before an order is placed.
-        # Explicitly requested DCA into an existing position remains under the owner's command and
-        # keeps the existing bot-side technical/risk checks; it is not an automatic DCA operation.
+        # AI consensus is advisory, not a veto: the owner may override weak, split or unavailable votes.
+        # Only the explicit falling-knife and overbought technical protections above can block a manual buy.
         if not cur:
-            health_scores()                     # AI health is informational: the screen itself needs 2 usable AI answers, so one AI down does not stop you
+            health_scores()
             try:
                 ai_verdict, ai_reason, ai_count = trend_check(sym, timing)
             except Exception as e:
-                ai_verdict, ai_reason, ai_count = "UNCLEAR", f"AI screening failed: {str(e)[:100]}", 0
-            if ai_verdict != "UPTREND":
-                send_alert(f"⛔ MANUAL BUY BLOCKED BY AI: {sym}\n"
-                           f"Verdict: {ai_verdict} · {ai_count}/3 AI responses\n{ai_reason}\n"
-                           "No order was placed. Reassess when the AIs confirm an uptrend.", layer="alert")
-                return False
-            send_alert(f"✅ AI pre-buy check passed: {sym}\n{ai_count}/3 AI responses confirm an uptrend.\n"
-                       f"{ai_reason}\nThe bot's existing order-size, balance, stop and risk rules now apply.", layer="alert")
+                ai_verdict, ai_reason, ai_count = "UNCLEAR", f"AI screening unavailable: {str(e)[:100]}", 0
+            send_alert(f"🧠 MANUAL BUY AI REVIEW: {sym}\n"
+                       f"Opinion: {ai_verdict} · {ai_count}/3 AI responses\n{ai_reason}\n"
+                       "AI disagreement does not block your explicit manual BUY. Falling-knife and overbought safety checks remain active; normal sizing, balance, stop and risk rules apply.", layer="alert")
         free = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
         requested = float(amount_usdt) if amount_usdt is not None else float(position_size() or 0.0)
         if not math.isfinite(requested) or requested <= 0:
@@ -5627,11 +5624,11 @@ def menu_callback(data, use):
         except Exception as e: msg = f"❌ Data reset failed: {str(e)[:120]}"
         show(msg + "\n" + price_technical_reset_status(), inline([[("⚙️ Settings", "m:setting")]]), None, use)
     elif data == "rt:confirm":
-        show("START DAILY PRICE + TECHNICAL RESET?\\nRefreshes coin prices and technical indicators now, then every 24 hours from confirmation. It does NOT reset phone settings, trading settings, positions, trade history, or coin-exclusion filters.",
+        show("START DAILY PRICE + TECHNICAL RESET?\nRefreshes coin prices and technical indicators now, then every 24 hours from confirmation. It does NOT reset phone settings, trading settings, positions, trade history, or coin-exclusion filters.",
              inline([[("Confirm and start", "rt:start"), ("Cancel", "a:coins")]]), None, use)
     elif data == "rt:start":
         status = start_price_technical_reset()
-        show("Price and technical refresh started.\\n" + status, inline([[("Coin Database", "a:coins"), ("System", "m:system")]]), None, use)
+        show("Price and technical refresh started.\n" + status, inline([[("Coin Database", "a:coins"), ("System", "m:system")]]), None, use)
     elif data.startswith("pp:"):
         a = data[3:]
         if a == "on": ok, msg = set_paper(True); paper_screen(use, msg)
