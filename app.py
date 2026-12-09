@@ -52,7 +52,7 @@ RISK_PER_TRADE_PCT = 0.5  # maximum combined risk for the whole coin holding cyc
 INITIAL_ENTRY_RISK_PCT = RISK_PER_TRADE_PCT / 2.0  # reserve the other half for the one permitted DCA
 MAX_TRADE_PCT_OF_EQUITY = 20.0
 BOT_RESERVE_ALLOCATION_PCT = 100.0  # bot may allocate up to the full USDT reserve; per-trade risk and reward/risk gates still apply
-MANUAL_RESERVE_ALLOCATION_PCT = 100.0  # manual buys may use all non-protected cash, subject to risk limits
+MANUAL_RESERVE_ALLOCATION_PCT = 20.0  # owner-directed manual exposure is capped at 20% of total USDT reserve
 RESERVE_PROTECTED_PCT = 20.0  # permanently inaccessible share of uncommitted USDT cash; never used for buys or DCA
 MAX_PORTFOLIO_EXPOSURE_PCT = max(20.0, min(90.0, _efloat("MAX_PORTFOLIO_EXPOSURE_PCT", "75")))
 MAX_PORTFOLIO_DOWNSIDE_RISK_PCT = max(0.5, min(2.0, _efloat("MAX_PORTFOLIO_DOWNSIDE_RISK_PCT", "1.5")))  # keep planned stop loss below the 2% daily lock
@@ -485,7 +485,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "84.6"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "84.7"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -832,13 +832,13 @@ def show(text, kb=None, mode=None, mid=None, page=None):
 
 # ---- "working" text: never wait silently, never show old buttons while processing ----
 _WORK_N = [0]
-WORK_LABELS = {"/tracked": "Tracked coins / recoveries", "/portfolio": "Holdings", "/holdings": "Holdings", "/status": "Holdings", "/reserve": "Reserve", "/release_reserve": "Release reserve", "/lock_reserve": "Lock reserve", "/markets": "Markets", "/system": "System panel", "/positions": "Holdings & positions", "/pnl": "Profit & Loss",
+WORK_LABELS = {"/tracked": "Tracked coins / recoveries", "/portfolio": "Holdings", "/holdings": "Holdings", "/status": "Holdings", "/reserve": "Reserve", "/release_reserve": "Release reserve", "/lock_reserve": "Lock reserve", "/markets": "Markets", "/dust": "Convert small balances to BGB", "/convertbgb": "Convert small balances to BGB", "/system": "System panel", "/positions": "Holdings & positions", "/pnl": "Profit & Loss",
                "/history": "Trade history", "/audit": "Audit", "/health": "AI health", "/doctor": "AI Doctor", "/fixai": "AI repair", "/momentum": "Momentum scan", "/gates": "Market gates",
                "/stats": "Statistics", "/buy": "Buy menu", "/sell": "Sell menu", "/start": "Start", "/pause": "Pause", "/resume": "Resume", "/break": "Emergency break", "/search": "Coin search"}
 FAST_CMDS = ("/menu", "/exit", "/next", "/prev", "/chat", "/newchat", "/clearchat", "/sell", "/pause", "/resume")
 FAST_CB = ("x:", "dr:ask", "m:", "cg:", "cf:", "sc:", "pr:", "pg:", "bz:", "sl:", "ap:", "al:", "chat:", "cp:", "ci:", "ip:", "pp:off", "pp:reset", "sys:pause", "sys:resume")
 CB_LABELS = {"pf:r": "Holdings", "sys:status": "Holdings", "sys:panel": "System panel", "sys:audit": "Audit", "sys:health": "AI health", "sys:doctor": "AI Doctor", "sys:fixai": "AI repair",
-             "sys:stats": "Statistics", "sys:gates": "Market gates", "sys:break": "Emergency break", "moms": "Momentum list", "m:paper": "Paper mode", "cx:go": "Cancelling orders"}
+             "sys:stats": "Statistics", "sys:gates": "Market gates", "sys:break": "Emergency break", "moms": "Momentum list", "m:paper": "Paper mode", "cx:go": "Cancelling orders", "du:confirm": "Converting small balances to BGB", "a:dust": "Eligible BGB dust balances"}
 
 def _cb_label(data):
     if data in CB_LABELS: return CB_LABELS[data]
@@ -1685,8 +1685,10 @@ def coin_brief(sym, t=None, extra=""):
     L = []
     try:
         t = t or exchange.fetch_ticker(sym)
-        o1 = exchange.fetch_ohlcv(sym, '1h', limit=60); o4 = exchange.fetch_ohlcv(sym, '4h', limit=30)
-        cl = [c[4] for c in o1]; price = cl[-1]
+        o1, src1, ts1 = _market_candles_with_fallback(sym, "1h", 60, 21)
+        o4, src4, ts4 = _market_candles_with_fallback(sym, "4h", 30, 16)
+        if len(o1) < 21: raise ValueError("validated 1h candles unavailable from Bitget and fallback exchanges")
+        cl = [c[4] for c in o1]; price = float(t.get("last") or cl[-1])
         ma = lambda n: sum(cl[-n:]) / n if len(cl) >= n else None
         r1 = rsi_wilder(cl); r4 = rsi_wilder([c[4] for c in o4]) if len(o4) >= 16 else None
         atr = _atr(o1, 14); vols = [c[5] for c in o1]
@@ -1694,7 +1696,8 @@ def coin_brief(sym, t=None, extra=""):
         hi24 = max(c[2] for c in o1[-24:]); lo12 = min(c[3] for c in o1[-12:]); chg4 = (cl[-1] / cl[-5] - 1) * 100 if len(cl) >= 5 else None
         bid, ask = t.get('bid'), t.get('ask'); sp = (ask - bid) / ask * 100 if bid and ask else None
         L.append(f"{sym} price {price:.6g} | 24H {t.get('percentage') or 0:+.1f}% | vol ${(t.get('quoteVolume') or 0)/1e6:.1f}M" + (f" | spread {sp:.2f}%" if sp is not None else ""))
-        L.append(f"RSI 1h {r1:.0f}" + (f", 4h {r4:.0f}" if r4 is not None else "") + (f" | ATR {atr/price*100:.2f}% of price" if atr else "") + (f" | 4h move {chg4:+.1f}%" if chg4 is not None else ""))
+        L.append(f"RSI 1h {r1:.0f}" + (f", 4h {r4:.0f}" if r4 is not None else ", 4h RSI unavailable after fallback checks") + (f" | ATR {atr/price*100:.2f}% of price" if atr else "") + (f" | 4h move {chg4:+.1f}%" if chg4 is not None else ""))
+        L.append(f"Validated candle sources: 1h {src1} @ {ts1 or 'timestamp unavailable'}; 4h {src4} @ {ts4 or 'timestamp unavailable'}")
         if ma(5) and ma(10): L.append(f"MA5 {ma(5):.6g} MA10 {ma(10):.6g}" + (f" MA20 {ma(20):.6g}" if ma(20) else "") + f" | price vs MA10 {(price/ma(10)-1)*100:+.2f}% | " + ("uptrend stack" if price > ma(5) > ma(10) else "no clean stack"))
         if hi24 > 0 and lo12 > 0: L.append(f"24h high {hi24:.6g} ({(price/hi24-1)*100:+.1f}% away) | 12h swing low {lo12:.6g} ({(price/lo12-1)*100:+.1f}% above)" + (f" | recent volume x{v_ratio:.1f} of 24h avg" if v_ratio else ""))
     except Exception as e: L.append(f"{sym}: market data partly unavailable ({str(e)[:50]})")
@@ -1976,15 +1979,17 @@ def bot_reserve_room(free_usdt):
 
 
 def manual_reserve_room(free_usdt):
-    """USDT available for owner-directed buys after pending buybacks and the protected reserve.
+    """Spendable USDT for manual buys, capped at 20% of total USDT reserve.
 
-    The owner may use all spendable cash; the persistent protected 20% cash floor is excluded.
+    The cap counts existing manual/adopted holdings as part of the owner's allocation;
+    bot-managed holdings remain in the total-reserve denominator. Pending buybacks and
+    the persistent protected-cash floor remain unavailable unless explicitly released.
     Any valuation failure closes manual buying rather than guessing.
     """
     try:
-        free = float(free_usdt)
-        if not math.isfinite(free) or free < 0: return 0.0
-        free = _usable_free(free, manual=True)  # pending buy-back money excluded; owner-released reserve is manual-only
+        raw_free = float(free_usdt)
+        if not math.isfinite(raw_free) or raw_free < 0: return 0.0
+        spendable = _usable_free(raw_free, manual=True)
         total_exposure = manual_exposure = 0.0
         for pos in get_positions():
             sym = pos.get("symbol")
@@ -1997,9 +2002,11 @@ def manual_reserve_room(free_usdt):
             total_exposure += value
             if str(pos.get("kind") or "manual").lower() in ("manual", "adopted"):
                 manual_exposure += value
-        reserve = free + total_exposure
+        # Use the unadjusted wallet free balance in the denominator so the protected
+        # cash floor does not accidentally shrink the agreed 20%-of-reserve allowance.
+        reserve = raw_free + total_exposure
         cap = reserve * MANUAL_RESERVE_ALLOCATION_PCT / 100.0
-        return max(0.0, min(free, cap - manual_exposure))
+        return max(0.0, min(spendable, cap - manual_exposure))
     except Exception as e:
         log(f"manual reserve allocation failed closed: {str(e)[:100]}")
         return 0.0
@@ -2936,7 +2943,13 @@ def momentum_screener():
         except Exception as e: log(f"momentum score {sym}: {e}")
     scan_map(_work, cheap[:MOMENTUM_MAX_CANDIDATES])                       # every candidate scored in parallel
     STATE.setdefault("scanstat", {})["mo"] = {"universe": universe, "n": len(cheap[:MOMENTUM_MAX_CANDIDATES]), "secs": time.time() - t0, "workers": min(SCAN_WORKERS, max(1, len(cheap))), "rps_cap": SCAN_RPS, "candidate_cap": MOMENTUM_MAX_CANDIDATES}
-    out.sort(key=lambda x: x["score"], reverse=True)
+    # Transparent tie-breaks: strongest score first, then lower manipulation risk,
+    # stronger relative strength and deeper liquidity. No risk limit is bypassed.
+    def _rank_key(x):
+        rs = x.get("rs")
+        return (float(x.get("score") or 0), -float(x.get("risk") or 0),
+                float(rs) if rs is not None else -1e9, float(x.get("vol") or 0))
+    out.sort(key=_rank_key, reverse=True)
     to_check = out[:min(MOMENTUM_AI_POOL, len(out))]
 
     if MOMENTUM_AI_GATE and to_check:
@@ -2958,7 +2971,7 @@ def momentum_screener():
             r["ai_reason"] = "gate off" if not MOMENTUM_AI_GATE else ""
 
     approved = [r for r in to_check if r.get("ai_approved") is True]
-    approved.sort(key=lambda x: x["score"], reverse=True)
+    approved.sort(key=_rank_key, reverse=True)
     # scanner monitor: the best coins scanned this round, whether or not they passed every filter
     done = {r["sym"]: r for r in out}; pool = {r["sym"] for r in to_check}
     for m in mon:
@@ -3002,6 +3015,9 @@ def scan_and_buy_momentum():
     except Exception: count = 0
     if count >= MOMENTUM_MAX_PER_DAY: _scan_note("mo_buy", f"daily limit used {count}/{MOMENTUM_MAX_PER_DAY}"); return False
     candidates = [r for r in (STATE.get("momentum") or []) if _is_buy_advice(r)]
+    candidates.sort(key=lambda r: (float(r.get("score") or 0), -float(r.get("risk") or 0),
+                                   float(r.get("rs")) if r.get("rs") is not None else -1e9,
+                                   float(r.get("vol") or 0)), reverse=True)
     if not candidates: _scan_note("mo_buy", "no buy-advice coins"); return False
     held = {p['symbol'] for p in get_positions()}
     btc_down = bool(STATE.get("btc_blocked"))
@@ -3577,6 +3593,102 @@ def held_coins(bal=None, min_value=1.0):
         if amount * price >= max(0.0, float(min_value)): out.append((sym, coin, float(amount), price))
     return out
 
+def _bitget_private_call(names, params=None):
+    """Call a Bitget private implicit CCXT endpoint across CCXT naming variants."""
+    last = None
+    for name in names:
+        fn = getattr(exchange, name, None)
+        if callable(fn):
+            return fn(params or {})
+    raise RuntimeError("Your installed CCXT version does not expose Bitget's BGB-convert API; update ccxt and redeploy.")
+
+def bgb_convert_eligible():
+    """Read Bitget's authoritative small-balance conversion list (Classic Spot account)."""
+    if PAPER.get("on"):
+        raise RuntimeError("BGB dust conversion is disabled in Paper Mode; switch to Live Mode first.")
+    response = _bitget_private_call(
+        ("privateConvertGetV2ConvertBgbConvertCoinList", "private_convert_get_v2_convert_bgb_convert_coin_list")
+    ) or {}
+    if str(response.get("code", "00000")) != "00000":
+        raise RuntimeError(str(response.get("msg") or response.get("code") or "Bitget rejected the eligibility request"))
+    data = response.get("data") or {}
+    rows = data.get("coinList", []) if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        raise RuntimeError("Bitget returned an unexpected BGB conversion list.")
+    active = {str(x.get("symbol", "")).split("/")[0].upper() for x in get_positions() if x.get("symbol")}
+    eligible, skipped = [], []
+    for row in rows:
+        if not isinstance(row, dict): continue
+        coin = str(row.get("coin") or "").upper()
+        if not coin or coin == "BGB": continue
+        if coin in active:
+            skipped.append(coin); continue  # do not invalidate an open bot-managed position or its protective stop
+        try: available = float(row.get("available") or 0)
+        except Exception: available = 0.0
+        if available <= 0: continue
+        try: est = float(row.get("bgbEstAmount") or 0)
+        except Exception: est = 0.0
+        fee_rows = row.get("feeDetail") or []
+        fee_rate = None
+        if isinstance(fee_rows, list) and fee_rows:
+            try: fee_rate = float(fee_rows[0].get("feeRate")) * 100
+            except Exception: pass
+        eligible.append({"coin": coin, "available": available, "bgb_est": est, "fee_pct": fee_rate})
+    return eligible, skipped
+
+def bgb_dust_screen(mid=None):
+    try:
+        rows, skipped = bgb_convert_eligible()
+        if not rows:
+            msg = "🪙 CONVERT SMALL BALANCES TO BGB\n\nBitget reports no eligible small balances right now."
+            if skipped: msg += "\nSkipped active bot positions: " + ", ".join(skipped)
+            show(msg, inline([[ ("🔄 Refresh", "a:dust"), ("🛠 Tools", "m:tool") ]]), None, mid); return
+        STATE["bgb_dust_pending"] = {"coins": [x["coin"] for x in rows], "time": time.time()}
+        lines = ["🪙 CONVERT SMALL BALANCES TO BGB", "━━━━━━━━━━━━━━━━", "Bitget-eligible assets:"]
+        for x in rows[:30]:
+            fee = f" · fee {x['fee_pct']:.2f}%" if x["fee_pct"] is not None else ""
+            lines.append(f"• {x['coin']}: {x['available']:.8g} → ~{x['bgb_est']:.8g} BGB{fee}")
+        if len(rows) > 30: lines.append(f"…and {len(rows)-30} more eligible assets")
+        lines += ["", f"Total eligible assets: {len(rows)}", "Conversion is final and cannot be reversed. Bitget calculates the live BGB amount at execution."]
+        if skipped: lines.append("\nSkipped active bot positions: " + ", ".join(skipped))
+        show("\n".join(lines), inline([[ ("✅ Confirm convert to BGB", "du:confirm") ], [ ("🔄 Refresh", "a:dust"), ("✖ Cancel", "du:cancel") ]]), None, mid)
+    except Exception as e:
+        msg = str(e)
+        if any(k in msg.lower() for k in ("permission", "access", "api key", "unauthorized", "forbidden")):
+            msg += "\nCheck that the Bitget API key has the required Spot/Convert trading permission; do not enable withdrawals for this feature."
+        show("❌ Could not load Bitget's eligible dust list.\n" + msg[:700], inline([[ ("🔄 Retry", "a:dust"), ("🛠 Tools", "m:tool") ]]), None, mid)
+
+def bgb_dust_convert(mid=None):
+    pending = STATE.get("bgb_dust_pending") or {}
+    coins = pending.get("coins") or []
+    if not coins or time.time() - float(pending.get("time", 0)) > 300:
+        STATE.pop("bgb_dust_pending", None)
+        show("⌛ The conversion preview expired. Refresh the eligible list before confirming.", inline([[ ("🪙 Refresh dust list", "a:dust") ]]), None, mid); return
+    if PAPER.get("on"):
+        show("⛔ Dust conversion is unavailable in Paper Mode.", inline([[ ("🛠 Tools", "m:tool") ]]), None, mid); return
+    try:
+        with EXEC_LOCK:
+            fresh, _ = bgb_convert_eligible()
+            fresh_coins = {x["coin"] for x in fresh}
+            selected = [c for c in coins if c in fresh_coins]
+            if not selected:
+                STATE.pop("bgb_dust_pending", None)
+                show("No previewed assets remain eligible. Refresh the list.", inline([[ ("🔄 Refresh", "a:dust") ]]), None, mid); return
+            response = _bitget_private_call(
+                ("privateConvertPostV2ConvertBgbConvert", "private_convert_post_v2_convert_bgb_convert"),
+                {"coinList": selected}
+            ) or {}
+            if str(response.get("code", "00000")) != "00000":
+                raise RuntimeError(str(response.get("msg") or response.get("code") or "Bitget rejected the conversion"))
+        STATE.pop("bgb_dust_pending", None)
+        data = response.get("data") or {}
+        orders = data.get("orderList", []) if isinstance(data, dict) else []
+        done = [str(x.get("coin")) for x in orders if isinstance(x, dict) and x.get("coin")]
+        detail = ", ".join(done or selected)
+        show("✅ Bitget accepted the BGB conversion request.\nAssets: " + detail + "\nRefresh Holdings after Bitget completes settlement.", inline([[ ("💼 Holdings", "pf:r"), ("🪙 Convert more dust", "a:dust") ], [ ("🛠 Tools", "m:tool") ]]), None, mid)
+    except Exception as e:
+        show("❌ BGB conversion failed: " + str(e)[:500] + "\nNo success is assumed; check Bitget conversion history before retrying.", inline([[ ("🔄 Refresh eligible list", "a:dust"), ("🛠 Tools", "m:tool") ]]), None, mid)
+
 def sell_existing_coins():
     with EXEC_LOCK:
         return _sell_existing_coins_locked()
@@ -3662,27 +3774,70 @@ def _ngn(v, r, signed=False):
     return "" if not r else f" (₦{v*r:+,.0f})" if signed else f" (₦{v*r:,.0f})"
 
 _ATHATL_CACHE = {}
+_ATHATL_META = {}
 _ATHATL_LOCK = threading.Lock()
 _ATHATL_TTL = 86400
+_CG_COIN_CACHE = {}
+_CG_DATA_LOCK = threading.Lock()
+
+def _coingecko_ath_atl(sym, live_price=None):
+    """Resolve an exact ticker-symbol match on CoinGecko and validate it against Bitget price."""
+    base = str(sym).split("/")[0].upper()
+    now = time.time()
+    cached = _CG_COIN_CACHE.get(base)
+    if cached and now - cached[0] < (_ATHATL_TTL if cached[1] else 300): return cached[1]
+    if not cg_ready(): return None
+    try:
+        with _CG_DATA_LOCK:
+            r = requests.get("https://api.coingecko.com/api/v3/search", params={"query": base}, timeout=8)
+            if r.status_code == 429: cg_hit(r); return None
+            r.raise_for_status()
+            rows = [x for x in (r.json().get("coins") or []) if str(x.get("symbol", "")).upper() == base]
+            rows.sort(key=lambda x: int(x.get("market_cap_rank") or 10**9))
+            for coin in rows[:3]:
+                cid = coin.get("id")
+                if not cid: continue
+                d = requests.get(f"https://api.coingecko.com/api/v3/coins/{cid}", params={
+                    "localization": "false", "tickers": "false", "market_data": "true",
+                    "community_data": "false", "developer_data": "false", "sparkline": "false"}, timeout=10)
+                if d.status_code == 429: cg_hit(d); return None
+                d.raise_for_status()
+                j = d.json(); md = j.get("market_data") or {}
+                prices = md.get("current_price") or {}
+                cg_price = float(prices.get("usd") or 0)
+                if live_price and cg_price and not (0.5 <= cg_price / float(live_price) <= 2.0):
+                    continue
+                ath = float((md.get("ath") or {}).get("usd") or 0)
+                atl = float((md.get("atl") or {}).get("usd") or 0)
+                if ath > 0 and atl > 0 and atl <= ath:
+                    updated = j.get("last_updated") or md.get("last_updated") or "CoinGecko response time"
+                    result = (ath, atl, updated)
+                    _CG_COIN_CACHE[base] = (now, result)
+                    return result
+    except Exception as e:
+        log(f"CoinGecko ATH/ATL {base}: {str(e)[:90]}")
+    _CG_COIN_CACHE[base] = (now, None)
+    return None
 
 def ath_atl(sym):
-    """Return historical high/low from explicit ticker fields or available daily candle history; cache for 24h."""
+    """Return validated ATH/ATL from Bitget first, then CoinGecko; cache values and source metadata."""
     now = time.time()
     with _ATHATL_LOCK:
         cached = _ATHATL_CACHE.get(sym)
         if cached and now - cached[0] < cached[2]: return cached[1]
     ath = atl = None
+    source_parts = []
     try:
         ticker = exchange.fetch_ticker(sym) or {}; info = ticker.get("info") or {}
         for key in ("ath", "allTimeHigh", "all_time_high", "highestPriceAllTime", "maxPriceAllTime"):
             try:
                 value = float(info.get(key) or ticker.get(key) or 0)
-                if value > 0: ath = value; break
+                if value > 0: ath = value; source_parts.append("Bitget ticker ATH"); break
             except Exception as _e: _swallow(_e)
         for key in ("atl", "allTimeLow", "all_time_low", "lowestPriceAllTime", "minPriceAllTime"):
             try:
                 value = float(info.get(key) or ticker.get(key) or 0)
-                if value > 0: atl = value; break
+                if value > 0: atl = value; source_parts.append("Bitget ticker ATL"); break
             except Exception as _e: _swallow(_e)
     except Exception as _e: _swallow(_e)
     # Bitget's ticker has no all-time fields, so walk the candle history BACKWARDS from today (weekly candles first: 1000 weeks ~ 19 years per call),
@@ -3695,7 +3850,13 @@ def ath_atl(sym):
             except Exception as e:
                 if until is None: raise
                 log(f"ATH/ATL {sym} {tf} page: {str(e)[:70]}"); break
-            valid = [c for c in (batch or []) if c and len(c) >= 5 and float(c[2] or 0) > 0 and float(c[3] or 0) > 0]
+            valid = []
+            for c in (batch or []):
+                try:
+                    ts, high, low = int(c[0]), float(c[2]), float(c[3])
+                    if ts > 0 and math.isfinite(high) and math.isfinite(low) and low > 0 and high >= low:
+                        valid.append(c)
+                except Exception: continue
             if not valid: break
             highs.extend(float(c[2]) for c in valid); lows.extend(float(c[3]) for c in valid)
             oldest = min(int(c[0]) for c in valid)
@@ -3710,6 +3871,7 @@ def ath_atl(sym):
                 if highs and lows:
                     if ath is None: ath = max(highs)
                     if atl is None: atl = min(lows)
+                    source_parts.append(f"Bitget {tf} candles")
                     break
             except Exception as e: log(f"ATH/ATL history {sym} {tf}: {str(e)[:100]}")
     if (ath is None or atl is None):
@@ -3718,10 +3880,111 @@ def ath_atl(sym):
             if rec:
                 if ath is None: ath = max(float(c[2]) for c in rec)
                 if atl is None: atl = min(float(c[3]) for c in rec)
+                source_parts.append("Bitget recent daily candles")
         except Exception as e: log(f"ATH/ATL recent {sym}: {str(e)[:100]}")
+    if ath is None or atl is None:
+        try:
+            live = float((exchange.fetch_ticker(sym) or {}).get("last") or 0)
+        except Exception: live = 0.0
+        fallback = _coingecko_ath_atl(sym, live if live > 0 else None)
+        if fallback:
+            cg_ath, cg_atl, cg_updated = fallback
+            if ath is None: ath = cg_ath
+            if atl is None: atl = cg_atl
+            source_parts.append("CoinGecko")
+            source_time = cg_updated
+        else:
+            source_time = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(now))
+    else:
+        source_time = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(now))
+    if ath is not None and atl is not None and (not math.isfinite(float(ath)) or not math.isfinite(float(atl)) or float(ath) < float(atl)):
+        log(f"ATH/ATL {sym}: inconsistent extremes rejected")
+        ath = atl = None
+        source_parts = []
     result = (ath, atl)
     ttl = _ATHATL_TTL if ath is not None and atl is not None else 300
-    with _ATHATL_LOCK: _ATHATL_CACHE[sym] = (now, result, ttl)
+    with _ATHATL_LOCK:
+        _ATHATL_CACHE[sym] = (now, result, ttl)
+        _ATHATL_META[sym] = {"source": " + ".join(dict.fromkeys(source_parts)) or "Bitget unavailable; CoinGecko unavailable",
+                             "timestamp": source_time}
+    return result
+
+_DISPLAY_EXCHANGES = {}
+_DISPLAY_EXCHANGE_LOCK = threading.Lock()
+_DISPLAY_CANDLE_CACHE = {}
+_DISPLAY_CANDLE_CACHE_LOCK = threading.Lock()
+
+def _display_exchange(name):
+    with _DISPLAY_EXCHANGE_LOCK:
+        ex = _DISPLAY_EXCHANGES.get(name)
+        if ex is None:
+            cls = getattr(ccxt, name)
+            ex = cls({"enableRateLimit": True, "timeout": 8000})
+            ex.load_markets()
+            _DISPLAY_EXCHANGES[name] = ex
+        return ex
+
+def _validated_display_candles(rows, timeframe="1h", minimum=21):
+    """Reject malformed, duplicate, forming or stale candles before calculating displayed indicators."""
+    seconds = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400}.get(timeframe, 3600)
+    now_ms = int(time.time() * 1000)
+    valid = []; previous = 0
+    for c in rows or []:
+        try:
+            if len(c) < 6: continue
+            ts = int(c[0]); o, h, lo, close, vol = map(float, c[1:6])
+            if ts <= previous or ts + seconds * 1000 > now_ms: continue
+            if ts <= 0 or ts > now_ms: continue
+            if not all(math.isfinite(v) for v in (o, h, lo, close, vol)): continue
+            if min(o, h, lo, close) <= 0 or vol < 0 or h < max(o, lo, close) or lo > min(o, h, close): continue
+            valid.append([ts, o, h, lo, close, vol]); previous = ts
+        except Exception: continue
+    if len(valid) < minimum: return []
+    # Older candles are expected; only the newest completed candle must be recent.
+    if now_ms - valid[-1][0] > seconds * 1000 * 3: return []
+    return valid
+
+def _market_candles_with_fallback(sym, timeframe="1h", limit=40, minimum=21):
+    """Fetch completed, validated spot candles from Bitget first, then public spot exchanges."""
+    providers = [("Bitget", exchange, False)]
+    for label, ex, fallback in providers:
+        try:
+            raw = ex.fetch_ohlcv(sym, timeframe, limit=limit)
+            candles = _validated_display_candles(raw, timeframe, minimum)
+            if candles:
+                ts = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(candles[-1][0] / 1000))
+                return candles, label, ts
+        except Exception as e:
+            log(f"market candles {label} {sym} {timeframe}: {str(e)[:80]}")
+    for name in ("binance", "okx", "kucoin"):
+        label = name.capitalize()
+        try:
+            ex = _display_exchange(name)
+            market = (getattr(ex, "markets", {}) or {}).get(sym)
+            if not market or market.get("active") is False or market.get("spot") is False: continue
+            with _DISPLAY_EXCHANGE_LOCK:
+                raw = ex.fetch_ohlcv(sym, timeframe, limit=limit)
+            candles = _validated_display_candles(raw, timeframe, minimum)
+            if candles:
+                ts = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(candles[-1][0] / 1000))
+                return candles, label, ts
+        except Exception as e:
+            log(f"market candles {label} {sym} {timeframe}: {str(e)[:80]}")
+    return [], "Bitget/Binance/OKX/KuCoin unavailable", None
+
+def holdings_technical_metrics(sym):
+    """Display-only RSI/MA metrics; Bitget first, then validated Binance/OKX/KuCoin spot candles."""
+    now = time.time()
+    with _DISPLAY_CANDLE_CACHE_LOCK:
+        cached = _DISPLAY_CANDLE_CACHE.get(sym)
+        if cached and now - cached[0] < 120: return cached[1]
+    candles, source, timestamp = _market_candles_with_fallback(sym, "1h", 40, 21)
+    result = {"rsi": None, "ma5": None, "ma10": None, "source": source, "timestamp": timestamp}
+    if candles:
+        closes = [c[4] for c in candles]
+        result.update(rsi=rsi_wilder(closes), ma5=sum(closes[-5:]) / 5,
+                      ma10=sum(closes[-10:]) / 10)
+    with _DISPLAY_CANDLE_CACHE_LOCK: _DISPLAY_CANDLE_CACHE[sym] = (now, result)
     return result
 
 def reserve_breakdown(free_usdt):
@@ -3785,9 +4048,9 @@ def holdings_text():
     dust = [x for x in held_coins(bal, min_value=0.0) if x[2] * x[3] < 1.0]
     with CtxPool(max_workers=min(8, max(1, len(coins)))) as ex:
         verdicts = list(ex.map(lambda c: position_advice(c[0]), coins)) if coins else []
-        timings = list(ex.map(lambda c: entry_timing(c[0], None, force=True), coins)) if coins else []
+        technicals = list(ex.map(lambda c: holdings_technical_metrics(c[0]), coins)) if coins else []
         extremes = list(ex.map(lambda c: ath_atl(c[0]), coins)) if coins else []
-    for (sym, coin, amount, price), (v, rsi), timing, (ath, atl) in zip(coins, verdicts, timings, extremes):
+    for (sym, coin, amount, price), (v, _advice_rsi), technical, (ath, atl) in zip(coins, verdicts, technicals, extremes):
         val = amount * price; coins_val += val; p = pos.get(sym)
         if p:
             pnl = (price - p['entry_price']) * amount
@@ -3813,12 +4076,21 @@ def holdings_text():
             top, ent, stp = f"⚪ {coin} · Live total ${val:,.2f} (not tracked by the bot)", "—", "—"
             dca_line = "DCA indicator: not an open bot-managed position"
             stop_line = "STOP-LOSS indicator: not an open bot-managed position"
-        rsi_text = f"{rsi:.0f}" if rsi is not None else "n/a"
-        ma5 = timing.get("ma5"); ma10 = timing.get("ma10")
-        ma_text = f"MA5 {ma5:.6g} | MA10 {ma10:.6g}" if ma5 is not None and ma10 is not None else "MA5/MA10 n/a"
-        ath_text = f"ATH ${ath:.8g}" if ath is not None else "ATH n/a"
-        atl_text = f"ATL ${atl:.8g}" if atl is not None else "ATL n/a"
-        lines += [top, f"Entry: {ent}", f"Stop: {stp}", f"Qty: {amount:.8g}", dca_line, stop_line, f"Price: ${price:.8g} | RSI {rsi_text} | {ma_text}", f"Market view: {v} | {ath_text} | {atl_text} (from available candle history)", ""]
+        rsi = technical.get("rsi"); rsi_text = f"{rsi:.0f}" if rsi is not None else "unavailable after fallback checks"
+        ma5 = technical.get("ma5"); ma10 = technical.get("ma10")
+        ma_text = f"MA5 {ma5:.6g} | MA10 {ma10:.6g}" if ma5 is not None and ma10 is not None else "MA5/MA10 unavailable after fallback checks"
+        ath_text = f"ATH ${ath:.8g}" if ath is not None else "ATH unavailable (Bitget/CoinGecko checks failed)"
+        atl_text = f"ATL ${atl:.8g}" if atl is not None else "ATL unavailable (Bitget/CoinGecko checks failed)"
+        tech_source = technical.get("source") or "source unavailable"
+        tech_time = technical.get("timestamp") or "timestamp unavailable"
+        ath_meta = _ATHATL_META.get(sym) or {}
+        ath_source = ath_meta.get("source") or "source unavailable"
+        ath_time = ath_meta.get("timestamp") or "timestamp unavailable"
+        lines += [top, f"Entry: {ent}", f"Stop: {stp}", f"Qty: {amount:.8g}", dca_line, stop_line,
+                  f"Price: ${price:.8g} | RSI {rsi_text} | {ma_text}",
+                  f"Technical source: {tech_source} · candle {tech_time}",
+                  f"Market view: {v} | {ath_text} | {atl_text}",
+                  f"ATH/ATL source: {ath_source} · checked {ath_time}", ""]
     if dust:
         dust_value = sum(amount * price for _, _, amount, price in dust)
         coins_val += dust_value
@@ -6059,7 +6331,7 @@ def _grid(items, per=2): return [items[i:i + per] for i in range(0, len(items), 
 MENUS = {
     # Core screens stay short; low-frequency diagnostics live under Advanced.
     "menu": ("📋 DASHBOARD", [("📊 Dashboard", "a:dash"), ("💼 Holdings & Positions", "pf:r"), ("👀 Tracked / Recovery", "a:tracked"), ("🧾 Trade History", "a:hist"), ("🤖 Ask AI", "a:ask")]),
-    "tool": ("🛠 TOOLS", [("🩺 Audit", "sys:audit"), ("🔬 Coin Analysis", "a:coin"), ("🧹 Cancel Stray Orders", "a:cancel")]),
+    "tool": ("🛠 TOOLS", [("🩺 Audit", "sys:audit"), ("🔬 Coin Analysis", "a:coin"), ("🪙 Convert Dust to BGB", "a:dust"), ("🧹 Cancel Stray Orders", "a:cancel")]),
     "system": ("🖥 SYSTEM", [("📟 Bot Status", "sys:panel"), ("🔌 Exchange Connection", "a:exch"), ("🚨 Emergency Status", "a:emerg"), ("📋 Trading Activity", "a:act"), ("🧯 Error Logs", "a:err"), ("⏸ Pause trading", "sys:pause"), ("🛑 Emergency Break", "sys:break")]),
     "market": ("🌐 MARKET", [("🔍 Search Coin", "a:search"), ("🧭 Ask Market", "a:qhelp"), ("🆕 New Listings", "a:newl")]),
     "setting": ("⚙️ SETTINGS", [("🤖 Auto-Trading", "cg:auto"), ("🖐 Manual Trading", "cg:manual"), ("🛡 Risk Management", "cg:risk"), ("🛑 Stop-Loss", "cg:sl"), ("📏 Position Limits", "cg:limits"), ("📉 Daily Loss Limit", "cg:dll"), ("🎚 Trade Frequency", "cg:freq"), ("🧠 AI Configuration", "cg:ai"), ("🔔 Notifications", "cg:notif"), ("🆕 New Tokens", "cg:newtok"), ("📝 Paper Mode", "m:paper")]),
@@ -6664,6 +6936,7 @@ def menu_callback(data, use):
         elif a in screens:
             fn, back, mode = screens[a]; show(fn(), _BACK(back), mode, use)
         elif a == "newl": newtok_screen(use)
+        elif a == "dust": bgb_dust_screen(use)
         elif a == "qhelp": show(QUERY_HELP, inline([[("🌐 Market", "m:market"), ("💼 Holdings", "pf:r")]]), None, use)
         elif a == "ask": handle_command("/chat")
         elif a == "search":
@@ -6751,6 +7024,14 @@ def handle_command(txt):
         result = lock_protected_reserve()
         show(result + "\n\n" + holdings_text(), inline([[("🔓 Release reserve", "rs:release"), ("🔄 Refresh", "pf:r")], [("⚙️ System", "sys:panel")]]), None)
     elif cmd == "/markets": buy_menu()
+    elif cmd in ("/dust", "/convertbgb"):
+        if arg.strip().lower() in ("confirm", "yes"):
+            bgb_dust_convert()
+        elif arg.strip().lower() == "cancel":
+            STATE.pop("bgb_dust_pending", None)
+            show("BGB conversion cancelled. No assets were converted.", inline([[ ("🛠 Tools", "m:tool"), ("📋 Menu", "m:main") ]]))
+        else:
+            bgb_dust_screen()
     elif cmd == "/system": system_panel()
     elif cmd in ("/next", "/prev", "next", "prev"):
         pg = STATE.get("pg")
@@ -6935,7 +7216,11 @@ def handle_callback(data, mid=None):
     finally: work_end(w)
 
 def _handle_callback(data, mid, use):
-    if data.startswith(("m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:", "dr:", "rt:")) and menu_callback(data, use): return
+    if data.startswith(("m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:", "dr:", "rt:", "du:")) and menu_callback(data, use): return
+    if data == "du:confirm": bgb_dust_convert(use); return
+    if data == "du:cancel":
+        STATE.pop("bgb_dust_pending", None)
+        show("BGB conversion cancelled. No assets were converted.", inline([[ ("🛠 Tools", "m:tool"), ("📋 Menu", "m:main") ]]), None, use); return
     if data.startswith("nb:"):
         try: _, b, amt = data.split(":"); b = b.upper(); amt = float(amt)
         except Exception: return
@@ -7221,7 +7506,14 @@ def open_new_token(sym, spend, auto=False):
         sl = px * (1 - NEW_STOP_PCT / 100)
         risk_distance = px - sl
         if risk_distance <= 0: raise RuntimeError("new-token stop distance is invalid")
-        tp1 = px + risk_distance * NEW_MIN_RR
+        # Keep the configured minimum reward/risk after estimated round-trip fees and spread.
+        live_bid = float(t.get("bid") or px); live_ask = float(t.get("ask") or px)
+        spread_cost_pct = max(0.0, (live_ask - live_bid) / live_ask * 100.0) if live_ask > 0 else 0.0
+        round_trip_cost_pct = 2.0 * _fee_rate(sym) * 100.0 + spread_cost_pct
+        stop_pct_actual = risk_distance / px * 100.0
+        net_risk_pct = stop_pct_actual + round_trip_cost_pct
+        gross_target_pct = NEW_MIN_RR * net_risk_pct + round_trip_cost_pct
+        tp1 = px * (1.0 + gross_target_pct / 100.0)
         add_position(sym, px, qty, sl, tp1_price=tp1, trail_pct=NEW_TRAIL_PCT, kind="new", entry_fee_usdt=entry_fee, entry_fee_estimated=fee_est)
         stop_ok = False
         try: stop_ok = bool(ensure_stop(next((p for p in get_positions() if p["symbol"] == sym), None)))
