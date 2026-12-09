@@ -48,16 +48,20 @@ EXCLUDE_COINS = {c.strip().upper() for c in os.getenv("EXCLUDE_COINS", "BGB").sp
 # ---------------- STRATEGY ----------------
 MIN_TRADE_USDT = 5.0
 MIN_ORDER_USDT = 1.02
-RISK_PER_TRADE_PCT = 0.5
+RISK_PER_TRADE_PCT = 0.5  # maximum combined risk for the whole coin holding cycle, including its one DCA
+INITIAL_ENTRY_RISK_PCT = RISK_PER_TRADE_PCT / 2.0  # reserve the other half for the one permitted DCA
 MAX_TRADE_PCT_OF_EQUITY = 20.0
 BOT_RESERVE_ALLOCATION_PCT = 100.0  # bot may allocate up to the full USDT reserve; per-trade risk and reward/risk gates still apply
-MANUAL_RESERVE_ALLOCATION_PCT = 20.0  # owner-directed manual buys may use at most 20% of total spot reserve
+MANUAL_RESERVE_ALLOCATION_PCT = 100.0  # manual buys may use all non-protected cash, subject to risk limits
+RESERVE_PROTECTED_PCT = 20.0  # permanently inaccessible share of uncommitted USDT cash; never used for buys or DCA
 MAX_PORTFOLIO_EXPOSURE_PCT = max(20.0, min(90.0, _efloat("MAX_PORTFOLIO_EXPOSURE_PCT", "75")))
 MAX_PORTFOLIO_DOWNSIDE_RISK_PCT = max(0.5, min(2.0, _efloat("MAX_PORTFOLIO_DOWNSIDE_RISK_PCT", "1.5")))  # keep planned stop loss below the 2% daily lock
-# DCA is owner-initiated only; automated DCA is disabled regardless of deployment env vars.
-AUTO_DCA_ENABLED = False
+# One DCA per position cycle; a stop-out/buyback starts a fresh cycle.
+AUTO_DCA_ENABLED = True
+DCA_TRIGGER_PCT = max(0.5, min(20.0, _efloat("DCA_TRIGGER_PCT", "4.0")))
+DCA_MIN_STOP_PCT = max(DCA_TRIGGER_PCT + 0.5, min(30.0, _efloat("DCA_MIN_STOP_PCT", "6.0")))
 MAX_OPEN_POSITIONS = _eint("MAX_OPEN_POSITIONS", 20)      # up to 20 coins at once (Setting > Max open positions changes it)
-STOP_LOSS_PCT = 5.0          # was 1.5: knocked good trades out on normal dips
+STOP_LOSS_PCT = 6.0          # DCA at -4% must precede a stop no tighter than -6%
 TRAIL_PCT = 8.0
 EXCHANGE_TRAIL_STEP_PCT = _efloat("EXCHANGE_TRAIL_STEP_PCT", "1.0")   # move the Bitget stop up only when the trail is at least this % above it
 DAILY_LOSS_LIMIT_PCT = 2.0
@@ -118,7 +122,7 @@ NEWSTRAT_SCAN_SECONDS   = max(60, _eint("NEWSTRAT_SCAN_SECONDS", "120"))
 NEWSTRAT_CANDIDATES     = _eint("NEWSTRAT_CANDIDATES", "80")      # top coins by volume checked each round
 MOMENTUM_ATR_STOP_MULT  = 2.0
 MOMENTUM_ATR_TP1_MULT   = 3.0
-MOMENTUM_MAX_STOP_PCT   = 5.0
+MOMENTUM_MAX_STOP_PCT   = 8.0  # widened to keep the -4% DCA trigger safely ahead of the -6% stop
 MOMENTUM_MIN_RR         = 1.2
 MOMENTUM_MAX_PER_DAY    = 2
 MOMENTUM_TRAIL_PCT      = 2.0
@@ -1972,16 +1976,15 @@ def bot_reserve_room(free_usdt):
 
 
 def manual_reserve_room(free_usdt):
-    """USDT still available for owner-directed buys within the 20% reserve share.
+    """USDT available for owner-directed buys after pending buybacks and the protected reserve.
 
-    Total reserve is marked free USDT plus the live value of tracked spot positions.
-    Existing manual/adopted positions count against the owner's cumulative 20% cap.
+    The owner may use all spendable cash; the persistent protected 20% cash floor is excluded.
     Any valuation failure closes manual buying rather than guessing.
     """
     try:
         free = float(free_usdt)
         if not math.isfinite(free) or free < 0: return 0.0
-        free = _usable_free(free)      # pending buy-back money is not reserve
+        free = _usable_free(free, manual=True)  # pending buy-back money excluded; owner-released reserve is manual-only
         total_exposure = manual_exposure = 0.0
         for pos in get_positions():
             sym = pos.get("symbol")
@@ -2072,7 +2075,7 @@ def ensure_day_reset():
     if eq <= 0: return False
     kv_set("day_reset", day)
     if not first:
-        send_alert(f"NEW DAY: portfolio equity baseline refreshed to ${eq:,.2f}. Position sizes continue to follow the configured risk-per-trade percentage.", layer="alert")
+        send_alert(f"NEW DAY: portfolio equity baseline refreshed to ${eq:,.2f}. New entries reserve half of the 0.5% cycle-risk budget for the one permitted DCA.", layer="alert")
     log(f"daily equity baseline reset {day}: portfolio {eq:.2f}; risk sizing remains percentage-based")
     return True
 
@@ -2087,23 +2090,23 @@ def _day_loop():
         threading.Event().wait(60)
 
 def position_size():
-    """Pullback/manual-default notional sized to risk 0.5% of equity at STOP_LOSS_PCT."""
+    """Initial entry uses half the 0.5% cycle risk, reserving the other half for one DCA."""
     eq = equity()
     if eq <= 0: return 0.0
     try: free = float(exchange.fetch_balance()['free'].get('USDT', 0) or 0)
     except Exception as e: log(f"risk sizing balance unavailable: {e}"); return 0.0
-    budget = risk_position_budget(eq, free, STOP_LOSS_PCT, RISK_PER_TRADE_PCT)
+    budget = risk_position_budget(eq, free, STOP_LOSS_PCT, INITIAL_ENTRY_RISK_PCT)
     if budget < MIN_ORDER_USDT: return 0.0
     spend = math.floor(budget * 100) / 100  # cent precision; no coarse $5 quantisation that distorts risk sizing
     return round(spend, 2) if spend >= MIN_ORDER_USDT else 0.0
 
 def position_size_momentum(sl_pct, btc_down=False):
-    """ATR-stop-aware sizing; 0.5% base risk, reduced to 0.2% when BTC safety is active."""
+    """ATR-stop-aware initial sizing; half-cycle risk, further reduced when BTC safety is active."""
     eq = equity()
     if eq <= 0: return 0.0
     try: free = float(exchange.fetch_balance()['free'].get('USDT', 0) or 0)
     except Exception as e: log(f"momentum sizing balance unavailable: {e}"); return 0.0
-    risk_pct = MOMENTUM_RISK_PCT_BTC_DOWN if (btc_down and MOMENTUM_BTC_DOWN_SAFETY) else RISK_PER_TRADE_PCT
+    risk_pct = min(MOMENTUM_RISK_PCT_BTC_DOWN, INITIAL_ENTRY_RISK_PCT) if (btc_down and MOMENTUM_BTC_DOWN_SAFETY) else INITIAL_ENTRY_RISK_PCT
     return risk_position_budget(eq, free, sl_pct, risk_pct)
 
 # ---------------- COINS THE BOT'S API CANNOT BUY ----------------
@@ -2382,19 +2385,19 @@ def open_trade(sym, chg, rsi, reason, rebuy=False):
             _scan_note("pb_entry", f"blocked {sym}: ATR/support data unavailable")
             return False
         support = min(float(x[3]) for x in closed[-20:])
-        structure_stop = min(ref_price - 1.5 * atr, support - 0.25 * atr)
+        structure_stop = min(ref_price - 1.5 * atr, support - 0.25 * atr, ref_price * (1 - DCA_MIN_STOP_PCT / 100.0))
         sl_pct = (ref_price - structure_stop) / ref_price * 100
         if not (0.6 <= sl_pct <= 8.0):
             _scan_note("pb_entry", f"blocked {sym}: structure stop {sl_pct:.1f}% outside 0.6-8% risk range")
             return False
         try: free = float(exchange.fetch_balance().get("free", {}).get("USDT", 0) or 0)
         except Exception as e: log(f"pullback sizing balance unavailable: {e}"); return False
-        risk_budget = risk_position_budget(equity(), free, sl_pct, RISK_PER_TRADE_PCT)
+        risk_budget = risk_position_budget(equity(), free, sl_pct, INITIAL_ENTRY_RISK_PCT)
         spend = math.floor(min(risk_budget, bot_reserve_room(free)) * 100) / 100
         if rebuy:
             _cap = _rebuy_pending_for(sym)
             if _cap is not None: spend = math.floor(min(spend, _cap) * 100) / 100      # never more than the money that came out of the stop-loss
-        if spend < MIN_ORDER_USDT: log("Not enough USDT after risk sizing and 20% bot-reserve allocation cap"); return False
+        if spend < MIN_ORDER_USDT: log("Not enough USDT after risk sizing and protected-reserve allocation"); return False
         try: o = place_market_buy(sym, spend)
         except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
         px, filled, fee = fill_info(o, sym, spend / exchange.fetch_ticker(sym)['last'])
@@ -2524,7 +2527,7 @@ def exit_position(p, price, why, qty=None):
         pnl = gross_pnl - entry_fee_alloc - exit_fee
         record_pnl(daily_realised_net(p, px, filled, entry_fee_alloc, exit_fee))
         log_trade(sym, p['entry_price'], px, filled, pnl, why, gross_pnl, entry_fee_alloc, exit_fee, True, fee_estimated or bool(p.get('entry_fee_estimated')), p.get('kind'))
-        if pnl < 0 and why.startswith("STOP"):
+        if why.startswith("STOP"):
             kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
             _rebuy_note(sym, px, p['entry_price'], why, usdt=max(0.0, px * filled - exit_fee))
         if why.startswith(("STOP", "TRAILING")):
@@ -2632,9 +2635,8 @@ def _manage_positions_locked():
                 entry_fee_alloc = entry_fee
                 pnl = (fill_px - p['entry_price']) * fill_qty - entry_fee_alloc - exit_fee
                 record_pnl(daily_realised_net(p, fill_px, fill_qty, entry_fee_alloc, exit_fee)); log_trade(sym, p['entry_price'], fill_px, fill_qty, pnl, "exchange stop", (fill_px-p['entry_price'])*fill_qty, entry_fee_alloc, exit_fee, exact, fee_estimated or bool(p.get('entry_fee_estimated')), p.get('kind'))
-                if pnl < 0:
-                    kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
-                    _rebuy_note(sym, fill_px, p['entry_price'], "exchange stop", usdt=max(0.0, fill_px * fill_qty - exit_fee))
+                kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
+                _rebuy_note(sym, fill_px, p['entry_price'], "exchange stop", usdt=max(0.0, fill_px * fill_qty - exit_fee))
                 remove_position(sym, "exchange stop")
                 tag = "actual exchange fill" if exact else "ESTIMATE: Bitget fill history unavailable; slippage may differ"
                 send_alert(f"🔴 *EXCHANGE STOP* {sym}\nExit {fill_px:.8g} | Net PnL {pnl:+.2f} USDT (entry fee ${entry_fee_alloc:.4f}, exit fee ${exit_fee:.4f})\n{tag}", layer="alert"); continue
@@ -3027,7 +3029,7 @@ def scan_and_buy_momentum():
             atr = _atr(o1h, 14)
             if not atr or atr <= 0: continue
             stop_mult = MOMENTUM_ATR_STOP_MULT_BTC_DOWN if (btc_down and MOMENTUM_BTC_DOWN_SAFETY) else MOMENTUM_ATR_STOP_MULT
-            sl = price - stop_mult * atr
+            sl = min(price - stop_mult * atr, price * (1 - DCA_MIN_STOP_PCT / 100.0))
             tp1 = price + MOMENTUM_ATR_TP1_MULT * atr
             sl_pct = (price - sl) / price * 100
             tp_pct = (tp1 - price) / price * 100
@@ -3310,6 +3312,8 @@ def _bounce_signal(o1h, sym):
     return {"rsi": rsi, "low": min(float(x[3]) for x in o1h[-7:-1]), "ma10": sum(closes[-10:]) / 10}
 
 def _open_new_kind(sym, price, sl, tp1, trail, kind, count_key, count, head, detail):
+    # Keep the DCA trigger (-4%) safely ahead of the exchange stop (at least -6%).
+    sl = min(float(sl), float(price) * (1 - DCA_MIN_STOP_PCT / 100.0))
     sl_pct = (price - sl) / price * 100; tp_pct = (tp1 - price) / price * 100
     btc_down = bool(STATE.get("btc_blocked"))
     with EXEC_LOCK:
@@ -3720,6 +3724,40 @@ def ath_atl(sym):
     with _ATHATL_LOCK: _ATHATL_CACHE[sym] = (now, result, ttl)
     return result
 
+def reserve_breakdown(free_usdt):
+    """Current uncommitted reserve, split into bot-accessible and owner-only amounts."""
+    try:
+        free = max(0.0, float(free_usdt))
+        pending = min(free, pending_rebuy_usdt())
+        uncommitted = max(0.0, free - pending)
+        protected = _protected_reserve_amount(uncommitted)
+        released = min(protected, max(0.0, float(kv_get("protected_reserve_released_usdt", "0") or 0)))
+        protected_locked = max(0.0, protected - released)
+        bot_accessible = max(0.0, uncommitted - protected)
+        return {"total": uncommitted, "protected": protected_locked,
+                "released": released, "bot_accessible": bot_accessible,
+                "pending": pending}
+    except Exception as e:
+        log(f"reserve breakdown failed closed: {str(e)[:80]}")
+        return {"total": 0.0, "protected": 0.0, "released": 0.0,
+                "bot_accessible": 0.0, "pending": 0.0}
+
+
+def release_protected_reserve():
+    """Release the currently protected reserve to owner-directed manual buys only."""
+    bal = exchange.fetch_balance() or {}
+    free = float((bal.get("free") or {}).get("USDT", 0) or 0)
+    snap = reserve_breakdown(free)
+    newly_released = snap["protected"]
+    if newly_released < 0.01:
+        return "No protected reserve is currently available to release."
+    old = max(0.0, float(kv_get("protected_reserve_released_usdt", "0") or 0))
+    kv_set("protected_reserve_released_usdt", round(old + newly_released, 8))
+    return (f"✅ ${newly_released:.2f} released to MANUAL-ONLY funds. "
+            "Automatic buys and DCA cannot use this released amount. "
+            "Refresh Holdings to see the updated breakdown.")
+
+
 def holdings_text():
     try: bal = exchange.fetch_balance()
     except Exception as e: return f"❌ Could not read the account: {str(e)[:120]}"
@@ -3753,8 +3791,15 @@ def holdings_text():
     d = daily_row(); r = ngn_rate()
     head = lines[:2 + (1 if PAPER["on"] else 0)]
     total_spot = total_usdt + coins_val
-    summary = [f"USDT: ${total_usdt:,.2f} total · ${free:,.2f} free", f"Total live spot balance: ${total_spot:,.2f}{_ngn(total_spot, r)}", f"Coins: ${coins_val:,.2f}",
-               f"Today's PnL: {d['pnl']:+,.2f} USDT"] + ([f"Rate: $1 = ₦{r:,.0f}"] if r else []) + ["━━━━━━━━━━"]
+    reserve = reserve_breakdown(free)
+    summary = [f"USDT: ${total_usdt:,.2f} total · ${free:,.2f} free",
+               f"RESERVE TOTAL: ${reserve['total']:,.2f} (excludes pending buybacks)",
+               f"Protected 20% locked: ${reserve['protected']:,.2f}",
+               f"Released for MANUAL buys only: ${reserve['released']:,.2f}",
+               f"Bot-accessible reserve: ${reserve['bot_accessible']:,.2f}"]
+    if reserve['pending'] > 0: summary.append(f"Pending coin buybacks (ring-fenced): ${reserve['pending']:,.2f}")
+    summary += [f"Total live spot balance: ${total_spot:,.2f}{_ngn(total_spot, r)}", f"Coins: ${coins_val:,.2f}",
+                f"Today's PnL: {d['pnl']:+,.2f} USDT"] + ([f"Rate: $1 = ₦{r:,.0f}"] if r else []) + ["━━━━━━━━━━"]
     return "\n".join(head + summary + lines[len(head):])
 
 def _px(p): return f"{p:,.2f}" if p >= 100 else (f"{p:.4f}" if p >= 0.1 else f"{p:.6f}")
@@ -3870,7 +3915,7 @@ def gates_text():
     regime_line = f"\n🌐 Market regime: {rg.get('name', 'pending')} — {rg.get('reason', 'waiting for scan')}" if REGIME_ROUTER_ENABLED else "\n🌐 Market regime router: OFF"
     return f"{line}\nVolume: watch ≥${VOLUME_MONITOR_USDT:,.0f} · standard entry ≥${MIN_VOLUME_USDT:,.0f} · strong confirmation ≥${VOLUME_STRONG_CONFIRM_USDT:,.0f}\n{head}\n{body}" + (f"\n₿ RSI {bt[0]:.0f} {'BLOCKING' if STATE['btc_blocked'] else 'ok'}" if bt else "") + regime_line
 
-def show_portfolio(mid=None): show(holdings_text(), inline([[("🔄 Refresh", "pf:r"), ("⚙️ System", "sys:panel")]]), None, mid)
+def show_portfolio(mid=None): show(holdings_text(), inline([[ ("🔓 Release protected reserve to manual buys", "rs:release")], [("🔄 Refresh", "pf:r"), ("⚙️ System", "sys:panel")]]), None, mid)
 
 def momentum_text():
     rows = STATE.get("momentum") or []
@@ -4118,7 +4163,7 @@ ARCH_KNOWLEDGE = (
  "- Inside app.py: Flask thread; supervisor thread (restarts dead engine/Telegram threads, exits the process if the engine hangs >10 min so Render restarts it); engine heartbeat manages positions/stops every 20s; a separate rate-limited background scan cycle runs pullback + momentum discovery without blocking position management; self-audit/heal and AI doctor run periodically; Telegram thread long-polls getUpdates.\n"
  "- Data: SQLite at DB_PATH (positions, fee-aware trades, daily equity/PnL and kv safety state). Configure a Render persistent disk and RENDER_DISK_PATH=/var/data (or DB_PATH=/var/data/sniper.db); ephemeral storage loses position and safety history on restart. Pause and circuit-breaker states are restored from SQLite.\n"
  "- Exchange: Bitget spot via ccxt, three clients (engine, Telegram UI, scan workers behind a shared rate limiter). Protective stops are exchange-side trigger orders; trailing stops ratchet the exchange trigger upward after verification.\n"
- "- AIs: the three trading AIs are advisory for user-requested manual buys; they do not choose automatic strategies. Bot rules own automatic scans and entries. Automatic DCA is a one-shot, rule-based recovery add with strict risk and exchange-stop verification. AI services also support system health checks and safe model self-repair.\n"
+ "- AIs: the three trading AIs are advisory for user-requested manual buys; they do not choose automatic strategies. Bot rules own automatic scans and entries. Automatic DCA is one add per holding cycle at the configured pullback trigger, provided the stop is below the trigger and falling-knife/risk checks pass. AI services also support system health checks and safe model self-repair.\n"
  "- Typical faults: Telegram 409 = a second process polls the same token (old GitHub Actions bot, overlapping deploy); no UptimeRobot pings = Render sleeping; DB reset = no persistent disk; 429 = rate limit (self-throttles); 404 model gone = AI self-repair switches model; 401/403 from an AI = bad key (owner must replace it in Render); breaker tripped = 5 errors in 10 min; messages older than 48h cannot be deleted by the bot.")
 
 def runtime_facts():
@@ -4878,7 +4923,7 @@ def chat_room(text):
     system = ("You are one of three AIs in the owner's crypto trading control room. You can SEE the bot live (snapshot and database view below) and the coins named. "
               f"Answer ALONE in at most {CHAT_WORDS} words, one short paragraph, with real numbers. Do not talk to or about the other AIs. For buy/sell/hold give: lean, one reason, one risk. "
               "Buying is blocked by the bot when a coin's verdict is FALLING KNIFE, SELL or OVERBOUGHT; a BUY verdict needs 1H and 4H both up with normal volume. "
-              "The AIs are used for user-requested manual-buy screening only. Automatic trade scanning and strategy decisions belong to the bot, not the AIs. Automatic DCA is one-shot per position after a 4% pullback and confirmed MA5/MA10 plus RSI recovery; each add risks at most 0.5% equity and the portfolio downside cap still applies. Never promise profit. "
+              "The AIs are used for user-requested manual-buy screening only. Automatic trade scanning and strategy decisions belong to the bot, not the AIs. Automatic DCA is one add per holding cycle at a 4% pullback, only when the stop is at least 6% below entry and the coin is not a falling knife; downtrend alone is not a veto. Each add remains subject to whole-position and portfolio risk limits. Never promise profit. "
               "If a safe system fix would help, end with a line 'ACTION: NAME' using only: " + ", ".join(SAFE_ACTIONS) + ". Otherwise add no ACTION line.\n"
               f"{ARCH_KNOWLEDGE}\nLIVE SNAPSHOT:\n{snapshot_cached()}\n{db_view()}" + (f"\nCOINS ASKED ABOUT (live):\n{facts}" if facts else ""))
     try: tg_api("sendChatAction", {"chat_id": TG_CHAT_ID, "action": "typing"})
@@ -4974,21 +5019,26 @@ def _dca_risk_budget(eq, free, price, entry, qty, stop):
         return 0.0
 
 def _dca_recovery_ok(sym, ticker, price, entry, require_pullback=True):
-    """Require fresh recovery structure; watchlist presence alone never authorises a DCA."""
+    """A downtrend alone is not a DCA veto; reject falling knives and require stabilisation."""
     x = entry_timing(sym, ticker, force=True)
     if any(x.get(k) is None for k in ("rsi", "ma5", "ma10", "price", "change24")):
         return False, x, "fresh 1H technical data unavailable"
-    if price <= float(x["ma5"]) or float(x["ma5"]) <= float(x["ma10"]):
-        return False, x, "price has not reclaimed MA5 above MA10"
-    if not 45 <= float(x["rsi"]) <= 65:
-        return False, x, f"RSI {float(x['rsi']):.1f} is outside the 45-65 recovery range"
+    rsi = float(x["rsi"])
+    if not 30 <= rsi <= 70:
+        return False, x, f"RSI {rsi:.1f} is outside the 30-70 safety range"
     flag = verdict_flag(x, x.get("change24"))
-    if flag in ("FALLING KNIFE", "OVERBOUGHT"):
-        return False, x, flag
+    if flag == "FALLING KNIFE":
+        return False, x, "FALLING KNIFE"
+    if flag == "OVERBOUGHT":
+        return False, x, "OVERBOUGHT"
+    # A small reclaim or non-collapsing price action is enough; a broad downtrend is not itself disqualifying.
+    stabilising = float(price) >= float(x["ma5"]) * 0.985 or rsi >= 40
+    if not stabilising:
+        return False, x, "price/RSI has not shown stabilisation yet"
     pullback = (float(entry) - float(price)) / float(entry) * 100 if entry > 0 else 0.0
-    if require_pullback and pullback < 4.0:
-        return False, x, f"weighted-average-entry pullback is only {pullback:.2f}% (required trigger: 4%)"
-    return True, x, f"{pullback:.2f}% pullback + confirmed recovery"
+    if require_pullback and pullback < DCA_TRIGGER_PCT:
+        return False, x, f"weighted-average-entry pullback is only {pullback:.2f}% (required trigger: {DCA_TRIGGER_PCT:g}%)"
+    return True, x, f"{pullback:.2f}% pullback; coin is not classified as a falling knife"
 
 def _unwind_dca_addition(sym, add_qty, old_position, fill_price, fee=0.0, fee_estimated=False, source="DCA"):
     """Sell only the add-on where possible; never intentionally cancel the original stop."""
@@ -5062,6 +5112,10 @@ def execute_manual_buy(sym, amount_usdt=None):
             old_stop = float(cur.get("stop_loss") or 0)
             if min(old_entry, old_qty, old_stop) <= 0:
                 raise ValueError("DCA blocked: existing position entry, quantity or protective stop is invalid")
+            if int(cur.get("dca_done") or 0):
+                raise ValueError("DCA blocked: this coin has already used its one DCA for the current holding cycle")
+            if old_stop > old_entry * (1 - DCA_MIN_STOP_PCT / 100.0):
+                raise ValueError(f"DCA blocked: stop must be at least {DCA_MIN_STOP_PCT:g}% below entry before the {DCA_TRIGGER_PCT:g}% DCA trigger")
         t = exchange.fetch_ticker(sym) or {}
         price = float(t.get("last") or 0)
         if price <= 0:
@@ -5107,11 +5161,12 @@ def execute_manual_buy(sym, amount_usdt=None):
         if cur:
             add_cap = _dca_risk_budget(eq, free, price, old_entry, old_qty, old_stop)
         else:
-            add_cap = risk_position_budget(eq, free, STOP_LOSS_PCT, RISK_PER_TRADE_PCT)
+            add_cap = risk_position_budget(eq, free, STOP_LOSS_PCT, INITIAL_ENTRY_RISK_PCT)
         requested = (free if manual_all else (float(amount_usdt) if amount_usdt is not None else (float(add_cap) if cur else float(position_size() or 0.0))))
         if not math.isfinite(requested) or requested <= 0:
             raise ValueError("Requested USDT amount must be a positive finite number")
-        spend_cap = min(manual_room, free) if manual_all else min(add_cap, manual_room, free)
+        # ALL/MAX is a request ceiling, never a bypass of per-cycle risk sizing or the protected reserve.
+        spend_cap = min(add_cap, manual_room, free)
         spend = math.floor(min(requested, spend_cap, free) * 100) / 100
         if spend < MIN_ORDER_USDT:
             raise ValueError(f"Risk limit leaves less than the minimum order (${MIN_ORDER_USDT:.2f}); requested ${requested:.2f}, risk-approved ${spend:.2f}")
@@ -5121,6 +5176,8 @@ def execute_manual_buy(sym, amount_usdt=None):
         if live_price <= 0:
             raise ValueError("DCA/BUY blocked: final live price unavailable")
         if cur:
+            if old_stop > old_entry * (1 - DCA_MIN_STOP_PCT / 100.0):
+                raise ValueError(f"DCA blocked: protective stop is not at least {DCA_MIN_STOP_PCT:g}% below entry")
             if live_price <= old_stop:
                 raise ValueError("DCA blocked: final live price is at/below the existing protective stop")
             ok, live_x, why = _dca_recovery_ok(sym, live_t, live_price, old_entry, require_pullback=True)
@@ -5145,7 +5202,7 @@ def execute_manual_buy(sym, amount_usdt=None):
             bal = exchange.fetch_balance() or {}
             free = float((bal.get("free") or {}).get("USDT", 0) or 0)
             final_manual_room = manual_reserve_room(free)
-            final_cap = min(free, final_manual_room) if manual_all else min(risk_position_budget(equity(), free, STOP_LOSS_PCT, RISK_PER_TRADE_PCT), final_manual_room)
+            final_cap = min(risk_position_budget(equity(), free, STOP_LOSS_PCT, INITIAL_ENTRY_RISK_PCT), final_manual_room)
             spend = math.floor(min(spend, final_cap, free) * 100) / 100
             if spend < MIN_ORDER_USDT:
                 raise ValueError("Manual BUY blocked on final balance/exposure/risk recheck")
@@ -5189,7 +5246,7 @@ def execute_manual_buy(sym, amount_usdt=None):
             update_position(sym, dca_done=1, last_dca_at=int(time.time()))
             now_p = next(z for z in get_positions() if z["symbol"] == sym)
             qty = float(now_p["quantity"]); avg = float(now_p["entry_price"])
-            send_alert(f"🟢 MANUAL DCA ADDED: {sym}\nAdded ${_spent(order, spend):.2f} @ {px:.8g}\nCombined position {qty:.8g}; average entry {avg:.8g}\nExchange stop verified for full combined quantity at {sl:.8g}. One-time DCA marked used.", layer="alert")
+            send_alert(f"🟢 MANUAL DCA ADDED: {sym}\nAdded ${_spent(order, spend):.2f} @ {px:.8g}\nCombined position {qty:.8g}; average entry {avg:.8g}\nExchange stop verified for full combined quantity at {sl:.8g}. One DCA marked used for this holding cycle.", layer="alert")
         else:
             sl = px * (1 - STOP_LOSS_PCT / 100)
             add_position(sym, px, qty, sl, kind="manual", entry_fee_usdt=entry_fee, entry_fee_estimated=fee_estimated)
@@ -5261,11 +5318,11 @@ def tracked_coins_text():
         age = max(0, int(time.time()-int(r.get("last_seen") or 0)))
         lines.append(f"{r['symbol'].split('/')[0]} · {r.get('status') or 'WATCH'} · ${float(r.get('price') or 0):.6g} · RSI {float(r.get('rsi') or 0):.0f} · {age}s ago")
         lines.append(f"  {str(r.get('reason') or '')[:120]}")
-    lines.append("RECOVERY = reclaim confirmed · PULLBACK = improving, not confirmed · BREAKDOWN = no averaging down")
+    lines.append("FALLING KNIFE = blocked · a downtrend alone does not block DCA or buyback")
     return "\n".join(lines)
 
 def auto_dca_pass():
-    """At most one automatic add per position, only after a 4% pullback and confirmed MA/RSI recovery."""
+    """One automatic DCA per holding cycle at -4%, only while its stop remains at or below -6%."""
     if not AUTO_DCA_ENABLED or not trading_allowed(): return
     try:
         bot_health, _, _ = health_scores()
@@ -5280,69 +5337,66 @@ def auto_dca_pass():
             t = exchange.fetch_ticker(sym) or {}; price = float(t.get("last") or 0)
             entry = float(pos.get("entry_price") or 0); qty0 = float(pos.get("quantity") or 0); stop = float(pos.get("stop_loss") or 0)
             if min(price, entry, qty0, stop) <= 0 or price <= stop: continue
+            if stop > entry * (1 - DCA_MIN_STOP_PCT / 100.0): continue
             if stop_open(sym, qty0, stop) is not True: continue
             pullback = (entry-price)/entry*100
-            if pullback < 4.0: continue
-            x = entry_timing(sym, t, force=True)
-            rsi, ma5, ma10 = x.get("rsi"), x.get("ma5"), x.get("ma10")
-            if any(v is None for v in (rsi, ma5, ma10)) or not (price > ma5 > ma10 and 45 <= float(rsi) <= 65): continue
-            if verdict_flag(x, x.get("change24")) in ("FALLING KNIFE", "OVERBOUGHT"): continue
+            if pullback < DCA_TRIGGER_PCT: continue
+            ok, x, _ = _dca_recovery_ok(sym, t, price, entry, require_pullback=True)
+            if not ok: continue
             eq = equity(); bal = exchange.fetch_balance(); free = float((bal.get("free") or {}).get("USDT", 0) or 0)
             if eq <= 0 or free < MIN_ORDER_USDT: continue
             spend = _dca_risk_budget(eq, free, price, entry, qty0, stop)
             if spend < MIN_ORDER_USDT: continue
             with EXEC_LOCK:
-                # Recheck health and persisted state under the order lock immediately before any order.
                 bot_health_now, _, _ = health_scores()
                 if bot_health_now < ENTRY_HEALTH_FLOOR: continue
                 fresh = next((z for z in get_positions() if z["symbol"] == sym), None)
                 if not fresh or int(fresh.get("dca_done") or 0): continue
                 live_t = exchange.fetch_ticker(sym) or {}; live_price = float(live_t.get("last") or 0)
                 live_entry = float(fresh.get("entry_price") or 0); live_qty = float(fresh.get("quantity") or 0); live_stop = float(fresh.get("stop_loss") or 0)
-                if min(live_price, live_entry, live_qty, live_stop) <= 0 or live_price <= live_stop or (live_entry-live_price)/live_entry*100 < 4.0: continue
+                if min(live_price, live_entry, live_qty, live_stop) <= 0 or live_price <= live_stop: continue
+                if live_stop > live_entry * (1 - DCA_MIN_STOP_PCT / 100.0): continue
+                if (live_entry-live_price)/live_entry*100 < DCA_TRIGGER_PCT: continue
                 if stop_open(sym, live_qty, live_stop) is not True: continue
-                live_x = entry_timing(sym, live_t, force=True)
-                if any(live_x.get(k) is None for k in ("rsi", "ma5", "ma10")) or not (live_price > live_x["ma5"] > live_x["ma10"] and 45 <= float(live_x["rsi"]) <= 65): continue
-                if verdict_flag(live_x, live_x.get("change24")) in ("FALLING KNIFE", "OVERBOUGHT"): continue
+                live_ok, live_x, live_why = _dca_recovery_ok(sym, live_t, live_price, live_entry, require_pullback=True)
+                if not live_ok: continue
                 eq2 = equity(); free2 = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
                 if eq2 <= 0: continue
                 spend = math.floor(min(spend, _dca_risk_budget(eq2, free2, live_price, live_entry, live_qty, live_stop), bot_reserve_room(free2))*100)/100
                 if spend < MIN_ORDER_USDT: continue
-                price = live_price; pullback = (live_entry-live_price)/live_entry*100
                 order = place_market_buy(sym, spend)
-                px, filled, base_fee = fill_info(order, sym, spend/price)
+                px, filled, base_fee = fill_info(order, sym, spend/live_price)
                 add_qty = max(0.0, float(filled)-float(base_fee or 0))
                 if add_qty <= 0: raise RuntimeError("DCA fill quantity could not be verified")
                 fee, fee_est = order_fee_usdt(order, sym, px, filled, with_meta=True)
                 combined_qty = float(fresh["quantity"])+add_qty
                 old_cost = float(fresh["entry_price"])*float(fresh["quantity"])
                 combined_avg = (old_cost+float(px)*add_qty)/combined_qty
-                old_stop = float(fresh["stop_loss"])
                 portfolio_risk_after_mark = portfolio_downside_risk_usdt()
                 current_pos_risk = max(0.0, (live_entry-live_stop)*live_qty)
                 other_risk = max(0.0, float(portfolio_risk_after_mark)-current_pos_risk) if portfolio_risk_after_mark is not None else float("inf")
-                combined_risk = max(0.0, (combined_avg-old_stop)*combined_qty)
+                combined_risk = max(0.0, (combined_avg-live_stop)*combined_qty)
                 if portfolio_risk_after_mark is None or combined_risk > eq2*RISK_PER_TRADE_PCT/100.0 + 1e-8 or other_risk+combined_risk > eq2*MAX_PORTFOLIO_DOWNSIDE_RISK_PCT/100.0 + 1e-8:
                     _unwind_dca_addition(sym, add_qty, fresh, px, fee, fee_est, "AUTO DCA")
                     send_alert(f"⛔ AUTO DCA {sym} add-on unwound: actual fill would exceed whole-position downside-risk limits.", layer="alert")
                     continue
-                stop_ok = replace_stop_safely(sym, combined_qty, old_stop)
+                stop_ok = replace_stop_safely(sym, combined_qty, live_stop)
                 if stop_ok:
-                    add_position(sym, px, add_qty, old_stop, kind=fresh.get("kind") or "manual", entry_fee_usdt=fee, entry_fee_estimated=fee_est)
+                    add_position(sym, px, add_qty, live_stop, kind=fresh.get("kind") or "manual", entry_fee_usdt=fee, entry_fee_estimated=fee_est)
                     update_position(sym, dca_done=1, last_dca_at=int(time.time()))
-                    send_alert(f"🟢 AUTO DCA {sym}: added ${_spent(order, spend):.2f} after {pullback:.2f}% pullback + recovery confirmation. Avg {combined_avg:.8g}; full-position exchange stop verified at {old_stop:.8g}. One-shot DCA used.", layer="alert")
+                    send_alert(f"🟢 AUTO DCA {sym}: added ${_spent(order, spend):.2f} after {pullback:.2f}% pullback; downtrend alone was not a blocker. Avg {combined_avg:.8g}; full-position stop verified at {live_stop:.8g}. One DCA used for this cycle.", layer="alert")
                 else:
                     _unwind_dca_addition(sym, add_qty, fresh, px, fee, fee_est, "AUTO DCA")
         except Exception as e:
             log(f"auto DCA {sym}: {str(e)[:160]}")
 
 # ---------------- AUTOMATIC BUY-BACK AFTER A STOP-LOSS ----------------
-REBUY_ENABLED = os.getenv("AUTO_REBUY", "1").strip().lower() not in ("0", "false", "no", "off")
-REBUY_DROP_PCT = _efloat("REBUY_DROP_PCT", "10")             # "discount" rule: price is at least this % below the ORIGINAL ENTRY price (not below the stop price)
+REBUY_ENABLED = True  # mandatory stop-loss recovery; pending proceeds are always ring-fenced
+REBUY_DROP_PCT = 6.0  # required discount from the actual stop-sale price
 REBUY_MIN_BELOW_STOP_PCT = _efloat("REBUY_MIN_BELOW_STOP_PCT", "0.3")   # a buy-back is never above the price the stop sold at; this margin covers the round-trip fees
-REBUY_MIN_WAIT_MIN = _efloat("REBUY_MIN_WAIT_MIN", "60")     # never buy back sooner than this after the stop
-REBUY_WINDOW_HOURS = _efloat("REBUY_WINDOW_HOURS", "72")     # stop watching for a buy-back after this long
-REBUY_MAX_PER_DAY = _eint("REBUY_MAX_PER_DAY", "2")          # per coin, so a falling coin cannot be bought and stopped out in a loop
+REBUY_MIN_WAIT_MIN = 0.0  # assess immediately; buyback still requires a safe discount or positive trend
+REBUY_WINDOW_HOURS = 72.0  # hard 72-hour expiry, not configurable
+REBUY_MAX_PER_DAY = 0  # no daily cap: repeat stop-out/buyback cycles while safety and funds permit
 REBUY_VOL_FADE = _efloat("REBUY_VOL_FADE", "0.7")            # exhaustion rule: recent volume at most this share of the earlier peak volume
 _REBUY_LOCK = threading.Lock()
 
@@ -5358,7 +5412,7 @@ def pending_rebuy_usdt(exclude=None):
         now = time.time(); tot = 0.0
         for sym, r in _rebuy_load().items():
             if exclude and sym == exclude: continue
-            if now - float(r.get("t") or 0) > REBUY_WINDOW_HOURS * 3600: continue
+            if now - float(r.get("t") or 0) >= REBUY_WINDOW_HOURS * 3600: continue
             tot += max(0.0, float(r.get("usdt") or 0))
         return tot
     except Exception: return 0.0
@@ -5367,10 +5421,41 @@ def _rebuy_pending_for(sym):
     r = _rebuy_load().get(sym)
     return max(0.0, float(r["usdt"])) if r and "usdt" in r else None
 
-def _usable_free(free):
-    """Free USDT minus the pending buy-back money (a buy-back of coin X may use X's own pending money)."""
-    try: return max(0.0, float(free) - pending_rebuy_usdt(exclude=getattr(_L, "rebuy_sym", None)))
-    except Exception: return float(free)
+def _protected_reserve_amount(uncommitted_cash):
+    """Persistent protected-cash floor: it cannot shrink merely because other cash was spent."""
+    try:
+        cash = max(0.0, float(uncommitted_cash))
+        stored = max(0.0, float(kv_get("protected_reserve_usdt", "0") or 0))
+        target = max(stored, cash * RESERVE_PROTECTED_PCT / 100.0)
+        if target > stored + 1e-8:
+            kv_set("protected_reserve_usdt", round(target, 8))
+        return min(cash, target)
+    except Exception:
+        # Fail closed: if the reserve floor cannot be read, protect the configured share now.
+        return max(0.0, float(uncommitted_cash)) * RESERVE_PROTECTED_PCT / 100.0
+
+def _usable_free(free, manual=False):
+    """Spendable USDT after ring-fencing pending buybacks and a persistent protected 20% reserve.
+
+    During coin X's buyback, X's own pending proceeds remain spendable only by that buyback.
+    The protected reserve applies only to non-pending cash and never shrinks just because
+    ordinary trades consume the remaining balance.
+    """
+    try:
+        cash = max(0.0, float(free))
+        own_sym = getattr(_L, "rebuy_sym", None)
+        own_pending = _rebuy_pending_for(own_sym) if own_sym else 0.0
+        other_pending = pending_rebuy_usdt(exclude=own_sym)
+        uncommitted = max(0.0, cash - other_pending - (own_pending or 0.0))
+        protected = _protected_reserve_amount(uncommitted)
+        # A user-released portion is available only to owner-directed manual orders.
+        # Automatic strategy sizing always preserves the full protected floor.
+        if manual:
+            released = max(0.0, float(kv_get("protected_reserve_released_usdt", "0") or 0))
+            protected = max(0.0, protected - min(protected, released))
+        return max(0.0, uncommitted - protected + (own_pending or 0.0))
+    except Exception:
+        return 0.0
 
 def _rebuy_note(sym, sell_px, entry, why, usdt=0.0):
     """Remember a stop-loss exit (at a loss) and hold its proceeds pending so the bot can consider buying the coin back."""
@@ -5399,54 +5484,57 @@ def _rebuy_structure(sym, x):
     return bool(no_fresh_low), exhausted, f"bounce {bounce:.1f}% off 12h low · volume {recent_vol / peak_vol * 100 if peak_vol else 0:.0f}% of earlier peak · RSI {rsi:.0f}"
 
 def auto_rebuy_pass():
-    """After a stop-loss: buy the coin back when it is at least REBUY_DROP_PCT below the stop sale price OR selling pressure is exhausted,
-    and in every case only if it is NOT a falling knife (and not below MA5, no fresh low). All normal buy gates (risk size, reserve, health, daily lock) still apply."""
+    """Use each coin's ring-fenced stop proceeds to rebuy at -6% from stop price or on a confirmed upturn.
+
+    Downtrend alone is not a veto. Falling-knife status is. Unused proceeds expire after 72 hours.
+    """
     if not REBUY_ENABLED or time.time() - STATE.get("rebuy_at", 0) < 55: return
     STATE["rebuy_at"] = time.time()
     with _REBUY_LOCK: pending = _rebuy_load()
     if not pending: return
     now = time.time()
-    expired = [k for k, v in pending.items() if now - float(v.get("t") or 0) > REBUY_WINDOW_HOURS * 3600]
-    if expired:                                   # 72 h passed: cancel the pending buy-back and release its money back to the reserve
+    expired = [k for k, v in pending.items() if now - float(v.get("t") or 0) >= REBUY_WINDOW_HOURS * 3600]
+    if expired:
         with _REBUY_LOCK:
             cur = _rebuy_load()
             for k in expired: cur.pop(k, None)
             kv_set("rebuy_pending", json.dumps(cur))
         for k in expired:
-            send_alert(f"⏱ BUY-BACK CANCELLED: {k} was not bought back within {REBUY_WINDOW_HOURS:g}h. ${float(pending[k].get('usdt') or 0):.2f} is released back to the reserve.", layer="alert")
+            send_alert(f"⏱ BUY-BACK WINDOW EXPIRED: {k}. ${float(pending[k].get('usdt') or 0):.2f} is released to ordinary available cash; the protected 20% reserve remains inaccessible.", layer="alert")
             pending.pop(k, None)
     if not pending or not trading_allowed(): return
     held = {p["symbol"] for p in get_positions()}; remove = set(); update = {}
-    hist_all = STATE.setdefault("rebuy_hist", {})
     for sym, r in list(pending.items()):
         try:
             age = now - float(r.get("t") or 0)
-            if age > REBUY_WINDOW_HOURS * 3600: remove.add(sym); continue
+            if age >= REBUY_WINDOW_HOURS * 3600: remove.add(sym); continue
             if sym in held or age < REBUY_MIN_WAIT_MIN * 60 or now < float(r.get("next") or 0): continue
             if not market_is_active_spot_usdt(sym): continue
-            hist = [t0 for t0 in (hist_all.get(sym) or []) if now - t0 < 86400]
-            if len(hist) >= REBUY_MAX_PER_DAY: continue
             x = entry_timing(sym, exchange.fetch_ticker(sym) or {}, force=True)
             if any(x.get(k) is None for k in ("price", "rsi", "ma5", "ma10", "change24")): continue
             price, sell_px, c24 = float(x["price"]), float(r["px"]), x.get("change24")
-            if verdict_flag(x, c24) in ("FALLING KNIFE", "OVERBOUGHT"): continue      # never a falling knife
-            if price < float(x["ma5"]): continue                                       # still under its short-term average
+            if verdict_flag(x, c24) == "FALLING KNIFE": continue
             no_fresh_low, exhausted, txt = _rebuy_structure(sym, x)
-            if not no_fresh_low: continue                                              # still making new lows
-            if price > sell_px * (1 - REBUY_MIN_BELOW_STOP_PCT / 100): continue      # never buy back at or above the price the stop sold at: the round trip must not lose
-            entry_px = float(r.get("entry") or 0)
-            drop = (1 - price / entry_px) * 100 if entry_px > 0 else 0.0               # measured from the ORIGINAL ENTRY, not from the stop
-            deep = entry_px > 0 and drop >= REBUY_DROP_PCT
-            if not (deep or exhausted): continue
-            why = f"REBUY after stop-loss: " + (f"{drop:.1f}% below the original entry" if deep else "selling pressure exhausted") + f" · {txt}"
+            discount = sell_px > 0 and price <= sell_px * (1 - REBUY_DROP_PCT / 100.0)
+            uptrend = price > float(x["ma5"]) and float(x["ma5"]) > float(x["ma10"]) and 40 <= float(x["rsi"]) <= 70
+            # Do not reject a coin merely because it is still in a downtrend: the -6% route is allowed
+            # whenever the coin is not classified as a falling knife. The alternative route requires
+            # a confirmed positive MA/RSI uptrend.
+            if not (discount or uptrend):
+                continue
+            pending_cash = max(0.0, float(r.get("usdt") or 0))
+            if pending_cash < MIN_ORDER_USDT: continue
+            why = (f"BUYBACK {REBUY_DROP_PCT:g}% below stop-sale price" if discount else "BUYBACK on confirmed positive uptrend") + f" · {txt}"
             _L.rebuy_sym = sym
             try: bought = open_trade(sym, float(c24 or 0), float(x["rsi"]), why, rebuy=True)
             finally: _L.rebuy_sym = None
             if bought:
-                hist.append(now); hist_all[sym] = hist; remove.add(sym)
+                remove.add(sym)
+                send_alert(f"🔁 BUY-BACK EXECUTED: {sym}. Stop-sale proceeds were reserved for this coin; new holding cycle begins with one fresh DCA opportunity.", layer="alert")
             else:
-                r["next"] = now + 300; update[sym] = r                                 # a gate said no (risk room, reserve...): retry in 5 minutes
-        except Exception as e: log(f"auto rebuy {sym}: {str(e)[:120]}")
+                r["next"] = now + 300; update[sym] = r
+        except Exception as e:
+            log(f"auto rebuy {sym}: {str(e)[:120]}")
     if remove or update:
         with _REBUY_LOCK:
             cur = _rebuy_load()
@@ -5550,7 +5638,7 @@ def keyboard():
 
 # ---- editable settings (saved in the database, applied live, always inside safe limits) ----
 CFG = {   # key: (label, global name, step, min, max, type)
-    "sl": ("Stop-loss %", "STOP_LOSS_PCT", 0.5, 0.5, 10.0, float), "trail": ("Trailing stop %", "TRAIL_PCT", 0.5, 0.3, 8.0, float),
+    "sl": ("Stop-loss %", "STOP_LOSS_PCT", 0.5, 6.0, 10.0, float), "trail": ("Trailing stop %", "TRAIL_PCT", 0.5, 0.3, 8.0, float),
     "maxtrade": ("Max trade % of equity", "MAX_TRADE_PCT_OF_EQUITY", 1.0, 1.0, 20.0, float),
     "maxpos": ("Max open positions", "MAX_OPEN_POSITIONS", 1, 1, 20, int), "dll": ("Daily loss limit %", "DAILY_LOSS_LIMIT_PCT", 0.5, 0.5, 5.0, float),
     "conf": ("Min AI confidence", "BUY_MIN_CONF", 5, 50, 90, int),
@@ -5569,7 +5657,7 @@ CFG = {   # key: (label, global name, step, min, max, type)
     "cool": ("Re-buy cooldown (h)", "REBUY_COOLDOWN_HOURS", 1.0, 1.0, 12.0, float),
     "nn": ("New-token alerts", "NEW_NOTIFY", 0, 0, 1, bool), "nab": ("New-token auto-buy", "NEW_AUTO_BUY", 0, 0, 1, bool),
     "nusd": ("Buy size $", "NEW_BUY_USDT", 1.0, 2.0, 100.0, float), "npd": ("Auto-buys per day", "NEW_MAX_PER_DAY", 1, 1, 10, int),
-    "nmax": ("Max open new tokens", "NEW_MAX_OPEN", 1, 1, 6, int), "nsl": ("Stop-loss %", "NEW_STOP_PCT", 1.0, 2.0, 25.0, float),
+    "nmax": ("Max open new tokens", "NEW_MAX_OPEN", 1, 1, 6, int), "nsl": ("Stop-loss %", "NEW_STOP_PCT", 1.0, 6.0, 25.0, float),
     "ntr": ("Trailing stop %", "NEW_TRAIL_PCT", 1.0, 2.0, 25.0, float), "nvol": ("Min 24h volume $", "NEW_MIN_VOLUME", 50000.0, 50000.0, 5e6, float),
     "nsp": ("Max spread %", "NEW_MAX_SPREAD_PCT", 0.25, 0.25, 5.0, float), "nwait": ("Wait after listing (min)", "NEW_WAIT_MIN", 1, 0, 60, int),
     "nrun": ("Max run-up since seen %", "NEW_MAX_RUNUP_PCT", 5.0, 5.0, 200.0, float), "nage": ("Stop trying after (h)", "NEW_MAX_AGE_H", 1, 1, 48, int),
@@ -5617,8 +5705,8 @@ def apply_settings():
             kv_set("mig_v73", "1")
     except Exception as _e: _swallow(_e)
     try:
-        if kv_get("mig_v82") != "1":               # V82: stop 5%, trailing stop 8% (TP1 is gone); old take-profit settings are dropped
-            kv_set("cfg:sl", "5"); kv_set("cfg:trail", "8")
+        if kv_get("mig_v82") != "1":               # V84.5: stop at least 6% so the -4% DCA trigger precedes the stop; trailing stop 8%
+            kv_set("cfg:sl", "6"); kv_set("cfg:trail", "8")
             kv_set("mig_v82", "1")
     except Exception as _e: _swallow(_e)
     try:
@@ -5638,6 +5726,12 @@ def apply_settings():
             if typ is not bool and not (lo <= v <= hi): continue
             globals()[name] = v
         except Exception as _e: _swallow(_e)
+    # Enforce the stop/DCA ordering even when loading a legacy saved setting.
+    if float(STOP_LOSS_PCT) < DCA_MIN_STOP_PCT:
+        globals()["STOP_LOSS_PCT"] = DCA_MIN_STOP_PCT
+    if float(NEW_STOP_PCT) < DCA_MIN_STOP_PCT:
+        globals()["NEW_STOP_PCT"] = DCA_MIN_STOP_PCT
+    kv_set("cfg:sl", str(STOP_LOSS_PCT)); kv_set("cfg:nsl", str(NEW_STOP_PCT))
     # AIs are only trade-screeners for user-requested fresh manual buys.
     globals()["STRATEGY_COUNCIL"] = False
     globals()["MOMENTUM_AI_GATE"] = False
@@ -5654,6 +5748,7 @@ def cfg_change(k, op):
         new = cur + step if op == "+" else cur - step
         new = max(lo, min(hi, round(new, 4)))
         if typ is int: new = int(round(new))
+    if k in ("sl", "nsl") and float(new) < DCA_MIN_STOP_PCT: return
     if k == "rsimin" and new > RSI_MAX - 8: return
     if k == "rsimax" and new < RSI_MIN + 8: return
     globals()[name] = new; kv_set("cfg:" + k, ("1" if new else "0") if typ is bool else new)
@@ -5697,7 +5792,21 @@ def positions_text():
             now = f"{(px / e - 1) * 100:+.2f}% ({_fmt_money(pnl)})"
         else: now = "price unavailable"
         tp = ""
-        lines += [f"{'🟢' if px and px >= e else '🔴' if px else '⚪'} {p['symbol'].split('/')[0]} [{p.get('kind') or 'pullback'}] {now}", f"   Qty {q:.6g} · Entry {e:.6g} · Stop {float(p['stop_loss'] or 0):.6g}{tp}", ""]
+        sl = float(p.get("stop_loss") or 0)
+        if px and e > 0:
+            dca_px = e * (1 - DCA_TRIGGER_PCT / 100.0)
+            dca_dist = max(0.0, (px - dca_px) / px * 100.0)
+            sl_dist = max(0.0, (px - sl) / px * 100.0) if sl > 0 else 0.0
+            if int(p.get("dca_done") or 0):
+                dca_state = "USED this cycle"
+            elif sl > e * (1 - DCA_MIN_STOP_PCT / 100.0):
+                dca_state = f"unavailable (stop must be ≥{DCA_MIN_STOP_PCT:g}% below entry)"
+            else:
+                dca_state = f"trigger reached ({DCA_TRIGGER_PCT:g}% pullback)" if px <= dca_px else f"{dca_dist:.2f}% to trigger"
+            distance_line = f"   DCA: {dca_state} · Stop distance: {sl_dist:.2f}% ({sl:.6g})"
+        else:
+            distance_line = f"   DCA: {'USED' if int(p.get('dca_done') or 0) else 'waiting'} · Stop: {sl:.6g} (distance unavailable)"
+        lines += [f"{'🟢' if px and px >= e else '🔴' if px else '⚪'} {p['symbol'].split('/')[0]} [{p.get('kind') or 'pullback'}] {now}", f"   Qty {q:.6g} · Entry {e:.6g}", distance_line, ""]
     lines.append(f"Open PnL (before fees): {_fmt_money(tot)}")
     return "\n".join(lines)
 
@@ -5759,11 +5868,13 @@ def dashboard_text():
     try:
         free_usdt = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
         pend_usdt = pending_rebuy_usdt(); free_shown = max(0.0, free_usdt - pend_usdt)
+        protected_usdt = _protected_reserve_amount(free_shown)
+        spendable_usdt = max(0.0, free_shown - protected_usdt)
         invested = portfolio_exposure_usdt(); risk_now = portfolio_downside_risk_usdt()
-        next_budget = risk_position_budget(eq, free_usdt, STOP_LOSS_PCT, RISK_PER_TRADE_PCT) if eq > 0 else 0.0
+        next_budget = risk_position_budget(eq, free_usdt, STOP_LOSS_PCT, INITIAL_ENTRY_RISK_PCT) if eq > 0 else 0.0
         risk_text = f"Downside at stops ${risk_now:.2f}/${eq * MAX_PORTFOLIO_DOWNSIDE_RISK_PCT / 100:.2f}" if risk_now is not None and eq > 0 else "Downside risk unavailable"
         exposure_room = _available_new_exposure(eq) if eq > 0 else 0.0
-        capital_text = f"Free ${free_shown:.2f} · Invested ${invested:.2f} · Cash reserve ${free_shown:.2f} · Next trade ≤${next_budget:.2f} · Exposure room ${exposure_room:.2f}" + (f" · Pending buy-back ${pend_usdt:.2f}" if pend_usdt > 0 else "") if invested is not None else f"Free ${free_shown:.2f} · Invested valuation unavailable"
+        capital_text = f"Free ${free_shown:.2f} · Spendable ${spendable_usdt:.2f} · Protected reserve ${protected_usdt:.2f} · Invested ${invested:.2f} · Next trade ≤${next_budget:.2f} · Exposure room ${exposure_room:.2f}" + (f" · Pending buy-back ${pend_usdt:.2f}" if pend_usdt > 0 else "") if invested is not None else f"Free ${free_shown:.2f} · Protected reserve ${protected_usdt:.2f} · Invested valuation unavailable"
     except Exception:
         capital_text = "Capital monitor unavailable"; risk_text = "Downside risk unavailable"
     return "\n".join(["📊 DASHBOARD", "━━━━━━━━━━"] + ([_ptag().strip()] if PAPER["on"] else []) + [
@@ -5771,7 +5882,8 @@ def dashboard_text():
         capital_text, risk_text,
         f"Trading: {'⏸ PAUSED' if BOT_PAUSED else '🟢 active'}" + (" · 🛑 breaker" if STATE.get("breaker") else ""),
         f"Open {len(get_positions())}/{MAX_OPEN_POSITIONS} · Today realised {_fmt_money(d['pnl'])}",
-        f"Tracked recoveries: {sum(1 for z in _watch_status_rows() if z.get('status') == 'RECOVERY')} · Auto DCA {'ON' if AUTO_DCA_ENABLED else 'OFF'}",
+        f"Risk per coin cycle ≤{RISK_PER_TRADE_PCT:g}% equity (initial {INITIAL_ENTRY_RISK_PCT:g}% + one DCA reserve)",
+        f"Tracked recoveries: {sum(1 for z in _watch_status_rows() if z.get('status') == 'RECOVERY')} · Auto DCA {'ON' if AUTO_DCA_ENABLED else 'OFF'} ({DCA_TRIGGER_PCT:g}% / 1 per cycle) · Protected reserve {RESERVE_PROTECTED_PCT:g}%",
         f"BTC filter: {'🔴 BLOCKING' if STATE.get('btc_blocked') else '🟢 ok'}",
         f"Engine {'🟢' if hb < 120 else '🔴'} {int(hb)}s · AI buy advice: {bs[0] if bs else 'not used yet'}",
         f"Strategies: pullback {'ON' if STRATEGY_PULLBACK else 'OFF'} · momentum {'ON' if STRATEGY_MOMENTUM else 'OFF'}"])
@@ -6805,6 +6917,12 @@ def _handle_callback(data, mid, use):
             except Exception: i = 0
             show(pg["text"], pg["kb"], pg.get("mode"), use, page=i)
     elif data in ("pf:r", "sys:status"): show_portfolio(use)
+    elif data == "rs:release":
+        try:
+            result = release_protected_reserve()
+            show(result + "\n\n" + holdings_text(), inline([[ ("🔄 Refresh Holdings", "pf:r")], [("⚙️ System", "sys:panel")]]), None, use)
+        except Exception as e:
+            show(f"❌ Could not release protected reserve: {str(e)[:160]}", inline([[ ("💼 Holdings", "pf:r")]]), None, use)
     elif data == "sys:panel": system_panel(use)
     elif data == "sys:pause": handle_command("/pause")
     elif data == "sys:resume": handle_command("/resume")
@@ -7047,11 +7165,11 @@ def open_new_token(sym, spend, auto=False):
         if price <= 0: raise ValueError("live price unavailable")
         free = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
         eq = equity()
-        risk_cap = risk_position_budget(eq, free, NEW_STOP_PCT, RISK_PER_TRADE_PCT)
+        risk_cap = risk_position_budget(eq, free, NEW_STOP_PCT, INITIAL_ENTRY_RISK_PCT)
         if auto:
             spend = math.floor(min(risk_cap, bot_reserve_room(free)) * 100) / 100
         else:
-            # A manually entered new-token amount is a ceiling; risk and 20% reserve caps apply.
+            # A manually entered new-token amount is a ceiling; risk limits and the protected 20% reserve apply.
             spend = math.floor(min(float(spend), free, risk_cap, manual_reserve_room(free)) * 100) / 100
         if spend < MIN_ORDER_USDT: raise ValueError(f"not enough USDT after risk sizing and reserve allocation cap (free ${free:.2f}, manual room ${manual_reserve_room(free):.2f}, need at least ${MIN_ORDER_USDT:.2f})")
         order = place_market_buy(sym, spend)
