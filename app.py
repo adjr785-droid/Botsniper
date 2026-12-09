@@ -1,5 +1,3 @@
-
-# >>> MODULE 01_CORE | lines 1-584 (single-file logical module)
 import os, re, json, math, html, time, sqlite3, requests, ccxt, threading, base64, queue
 
 def _eint(name, default):
@@ -52,10 +50,12 @@ MIN_TRADE_USDT = 5.0
 MIN_ORDER_USDT = 1.02
 RISK_PER_TRADE_PCT = 0.5
 MAX_TRADE_PCT_OF_EQUITY = 20.0
-BOT_RESERVE_ALLOCATION_PCT = 20.0  # bot-controlled open positions may use at most 20% of the available USDT reserve
+BOT_RESERVE_ALLOCATION_PCT = 100.0  # bot may allocate up to the full USDT reserve; per-trade risk and reward/risk gates still apply
+MANUAL_RESERVE_ALLOCATION_PCT = 20.0  # owner-directed manual buys may use at most 20% of total spot reserve
 MAX_PORTFOLIO_EXPOSURE_PCT = max(20.0, min(90.0, _efloat("MAX_PORTFOLIO_EXPOSURE_PCT", "75")))
 MAX_PORTFOLIO_DOWNSIDE_RISK_PCT = max(0.5, min(2.0, _efloat("MAX_PORTFOLIO_DOWNSIDE_RISK_PCT", "1.5")))  # keep planned stop loss below the 2% daily lock
-AUTO_DCA_ENABLED = os.getenv("AUTO_DCA_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+# DCA is owner-initiated only; automated DCA is disabled regardless of deployment env vars.
+AUTO_DCA_ENABLED = False
 MAX_OPEN_POSITIONS = _eint("MAX_OPEN_POSITIONS", 20)      # up to 20 coins at once (Setting > Max open positions changes it)
 STOP_LOSS_PCT = 5.0          # was 1.5: knocked good trades out on normal dips
 TRAIL_PCT = 8.0
@@ -230,13 +230,13 @@ PAGE_CHARS = _eint("PAGE_CHARS", "600")          # one output screen: at most th
 PAGE_LINES = _eint("PAGE_LINES", "10")           # ... and this many lines; longer text is paged with ◀ ▶ buttons
 ALERT_PAGE_CHARS = _eint("ALERT_PAGE_CHARS", "260")
 VOICE_ALERTS = os.getenv("VOICE_ALERTS", "1").strip().lower() not in ("0", "false", "no", "off")     # every alert is also spoken as a Telegram voice note
-TEXT_ALERTS = False  # text notifications are disabled permanently; voice notes only
+TEXT_ALERTS = os.getenv("TEXT_ALERTS", "1").strip().lower() not in ("0", "false", "no", "off")     # written alerts; with voice ON and text OFF the alert layer updates silently, in place
 VOICE_LANG = (os.getenv("VOICE_LANG", "en") or "en").strip()
 VOICE_KEEP_SECONDS = _eint("VOICE_KEEP_SECONDS", "10")          # a voice note is removed this many seconds after it has finished playing
-ALERT_BEEP_TEXT = False  # text-alert fallback disabled; voice notes are the only notification channel   # extra short text messages for sound: OFF = alerts only go to the Inbox
+ALERT_BEEP_TEXT = os.getenv("ALERT_BEEP_TEXT", "0").strip().lower() in ("1", "true", "yes", "on")   # extra short text messages for sound: OFF = alerts only go to the Inbox
 VOICE_MAX_CHARS = _eint("VOICE_MAX_CHARS", "420")
 SINGLE_SCREEN = True  # User requirement: exactly one active command-output message; legacy stacked output layers are disabled.
-SILENT_PREFIXES = ("🛡", "🔁", "✅", "🔧", "🧹", "ℹ️")      # routine alerts update the voice notification in place (no buzz, nothing moves)
+SILENT_PREFIXES = ("🛡", "🔁", "✅", "🔧", "🧹", "ℹ️")      # routine alerts update the Alerts layer in place (no buzz, nothing moves)
 STARTUP_CLEAN = os.getenv("STARTUP_CLEAN", "1") == "1"
 SWEEP_SPAN = 400
 _IDLOCK = threading.Lock()
@@ -317,12 +317,12 @@ def _voice_worker():
         txt = _VQ.get()
         try: send_voice_note(txt)
         except Exception as e:
-            # Never fall back to a Telegram text notification; voice is the only alert channel.
-            log(f"voice alert failed: {str(e)[:100]}")
+            log(f"voice alert failed, sending a short sound: {str(e)[:100]}")
+            if ALERT_BEEP_TEXT: threading.Thread(target=_beep, args=("🔔", txt), daemon=True).start()      # short text that removes itself; otherwise the alert simply stays in the Inbox
 
 def voice_enqueue(msg):
     if not (VOICE_ALERTS and TG_TOKEN and TG_CHAT_ID): return False
-    # Voice alerts are independent of the active text/dashboard view.
+    if SINGLE_SCREEN and STATE.get("view", "out") != "out": return False      # AI room / Inbox open: nothing else may appear on screen
     t = spoken(msg)
     if not t: return False
     if not (STATE.get("voice_thread") and STATE["voice_thread"].is_alive()):
@@ -405,26 +405,61 @@ def _beep(lab, msg):
     if mid_: time.sleep(8); tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid_)}, quiet=True)
 
 def alert_single(msg):
-    """Notifications are voice-only; each Telegram voice note deletes itself after playback."""
-    voice_enqueue(msg)
+    """One-screen mode: every alert goes to the inbox and is counted on the screen. Always heard (voice that removes itself, or a short self-removing message), also while Ask AI or another command is open."""
+    with _LAYER_LOCK:
+        ring = (_ring_get() + [f"{time.strftime('%H:%M', time.gmtime(time.time() + 3600))} {str(msg).strip()[:450]}"])[-ALERT_KEEP:]
+        kv_set("alert_ring", json.dumps(ring, ensure_ascii=False))
+        if not str(msg).lstrip().startswith(SILENT_PREFIXES):
+            lab = alert_label(msg); STATE["last_label"] = lab
+            if STATE.get("view") == "inbox": STATE["inbox_page"] = 0
+            else: STATE["unread"] = int(STATE.get("unread", 0) or 0) + 1
+            if not voice_enqueue(msg) and ALERT_BEEP_TEXT: threading.Thread(target=_beep, args=(lab, msg), daemon=True).start()
+        try: screen_render()
+        except Exception as e: log(f"screen render: {e}")
 
 def alert_layer(msg, kb=None):
-    """Compatibility wrapper: alert events never create or edit Telegram text messages."""
-    voice_enqueue(msg)
+  if SINGLE_SCREEN: return alert_single(msg)
+  with _LAYER_LOCK:
+    ring = (_ring_get() + [f"{time.strftime('%H:%M', time.gmtime(time.time() + 3600))} {str(msg).strip()[:450]}"])[-ALERT_KEEP:]
+    kv_set("alert_ring", json.dumps(ring, ensure_ascii=False))
+    if STATE.get("chat_mode"):                                   # Ask AI active: notifications are inbox-only until exit
+        STATE["unread"] = int(STATE.get("unread", 0) or 0) + 1
+        STATE["last_label"] = alert_label(msg)
+        try: chat_layer()
+        except Exception as e: log(f"inbox update: {e}")
+        return
+    text, page, n = _alert_text(ring, 0)
+    kbd = kb if kb and "keyboard" in kb else alert_kb(page, n)
+    old = kv_get("alert_mid")
+    if str(msg).lstrip().startswith(SILENT_PREFIXES) and str(old or "").isdigit():
+        r = tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(old), "text": text, "reply_markup": kbd}, quiet=True)
+        if r.get("ok") or "not modified" in str(r.get("description", "")): return      # layer stayed exactly where it was
+    spoke = voice_enqueue(msg)                                   # the alert is read aloud; the written layer then updates without a second sound
+    if spoke and not TEXT_ALERTS and str(old or "").isdigit():       # voice only: the written layer is refreshed in place, no new message, no sound
+        r = tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(old), "text": text, "reply_markup": kbd}, quiet=True)
+        if r.get("ok") or "not modified" in str(r.get("description", "")): return
+    mid = raw_send(text, kbd, silent=bool(spoke))
+    if mid:
+        kv_set("alert_mid", mid)
+        if old:
+            try: tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)})
+            except Exception: pass
+        _repost_display()
+        janitor()
 
 def send_alert(msg, kb=None, mode=None, layer=None):
     ctx = getattr(_L, "ctx", None)
     if PAPER["on"] and not str(msg).startswith("📝") and (layer or "alert") != "chat" and ctx != "chat": msg = "📝 PAPER · " + str(msg)
     layer = layer or ("chat" if ctx == "chat" else "out" if ctx == "out" else "alert")
     if layer == "chat" and SINGLE_SCREEN:
-        # Ask-AI conversation output remains on its own text screen; alerts use voice only.
-        alert_layer(msg, kb)
+        alert_layer(msg, kb)      # one-screen mode: notifications go to the Inbox, never as extra messages
     elif layer == "chat":
         track_chat(raw_send(msg, kb, mode))
+        voice_enqueue(msg)  # speak alerts even while the AI room is active
     elif layer == "out":
         show(msg, None if (kb and "keyboard" in kb) else (kb or nav_kb()), mode)
-    else:
-        alert_layer(msg, kb)
+        voice_enqueue(msg)  # command results/alerts are spoken while another command is running
+    else: alert_layer(msg, kb)  # alert layer already queues its own voice note
 
 def reset_display_layers():
     """Recreate the three persistent Telegram layers in the correct top-to-bottom order after a process restart."""
@@ -473,9 +508,9 @@ def keyboard_alive():
     return not any(k in d for k in ("message to edit not found", "message can't be edited", "message_id_invalid", "chat not found"))
 
 def ensure_keyboard(force=False):
-    """Install the separate bottom keyboard (Menu plus two shortcuts) on a permanent carrier message at the top of the chat.
+    """Install the bottom keyboard (Menu only) on a permanent carrier message at the top of the chat.
     Clean-ups and Clear chat never delete it, and it is re-created whenever it is missing."""
-    ver = "k8-menu-two-shortcuts-emoji:" + ",".join(get_shortcuts())
+    ver = "k7-menu-only:" + ",".join(get_shortcuts())
     if not force and kv_get("kb_ver") == ver and keyboard_alive(): return
     old = kv_get("kb_mid"); mid = raw_send(carrier_text(), keyboard())
     if not mid: return
@@ -541,13 +576,19 @@ def _note_mid(m):
     except Exception: pass
 
 def _phone_safe_telegram(value):
-    """Keep Telegram text and button labels intact, including their emoji."""
+    """Remove emoji presentation glyphs from Telegram text and button labels; keep ordinary letters, numbers and punctuation."""
+    if isinstance(value, dict):
+        return {k: (_phone_safe_telegram(v) if k != "callback_data" else v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_phone_safe_telegram(v) for v in value]
+    if isinstance(value, str):
+        return re.sub(r"[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]", "", value)
     return value
 
-# >>> MODULE 02_VOICE_ALERTS | lines 586-1184 (single-file logical module)
 def tg_api(method, body, quiet=False):
     if not TG_TOKEN: return {}
     try:
+        body = _phone_safe_telegram(body)
         r = _tg_http().post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=10)
         try: data = r.json()
         except Exception: data = {}
@@ -599,7 +640,7 @@ def sweep_chat(span=SWEEP_SPAN):
 
 _JAN = {"t": 0, "run": False}
 def janitor(delay=1.5):
-    """Keep the Menu carrier and active Output screen; voice notifications disappear after playback. Anything else the bot or you left behind is deleted.
+    """Keep exactly three messages on screen (Menu carrier, Alerts, Output): anything else the bot or you left behind is deleted.
     Runs a moment after every screen change, so outputs can never pile up. Chat-mode (Ask AI) messages are kept until Clear chat."""
     if _JAN["run"]: return
     _JAN["run"] = True
@@ -649,12 +690,24 @@ def pager_kb(kb, i, n):
     return _cap_keyboard({"inline_keyboard": rows}, 20)
 
 def _decorate(text, kb):
-    """Keep the output layer clean; notifications are delivered only as disappearing voice notes."""
+    """Output view: badge for held alerts, plus Inbox / YES-NO buttons above the screen's own buttons."""
+    un = int(STATE.get("unread", 0) or 0); pr = prop_row()
+    if un: text = f"📥 {un} new · latest: {STATE.get('last_label', '🔔 Alert')}\n" + text
+    if kb is None or (isinstance(kb, dict) and "inline_keyboard" in kb):
+        top = ([pr] if pr else []) + ([[{"text": f"📥 Inbox ({un})", "callback_data": "ci:open"}]] if un else [])
+        if top: kb = {"inline_keyboard": top + list((kb or {}).get("inline_keyboard", []))}
     return text, _cap_keyboard(kb, 20)
 
+def inbox_view():
+    text, page, n = _alert_text(_ring_get(), STATE.get("inbox_page", 0)); STATE["inbox_page"] = page
+    row = []
+    if n > 1: row += [{"text": "◀" if page < n - 1 else "·", "callback_data": f"ip:{min(page + 1, n - 1)}"}, {"text": f"{page + 1}/{n}", "callback_data": f"ip:{page}"}, {"text": "▶" if page > 0 else "·", "callback_data": f"ip:{max(page - 1, 0)}"}]
+    pr = prop_row(); ch = bool(STATE.get("chat_mode"))
+    last = [{"text": "↩ Back to AI" if ch else "↩ Back", "callback_data": "ci:back"}] + ([{"text": "🚪 Exit AI", "callback_data": "chat:exit"}] if ch else [{"text": "🚪 Exit · Menu", "callback_data": "x:exit"}]) + [{"text": "🗑 Clear", "callback_data": "al:clear"}]
+    return text.replace("🔔 ALERTS", "📥 INBOX", 1), {"inline_keyboard": ([pr] if pr else []) + ([row] if row else []) + [last]}
 
 def screen_render(transient=None):
-    """Draw the active output or AI conversation view into the ONE screen message."""
+    """Draw the active view (output / AI room / inbox) into the ONE screen message."""
     with _LAYER_LOCK:
         v = STATE.get("view", "out")
         if v == "inbox": t, kb = inbox_view(); mode = None
@@ -803,7 +856,7 @@ def work_end(w):
         w["done"] = True
         last = STATE.get("disp_last")
         if last and last.get("text") and not str(last["text"]).startswith("⏳"): _display_write(last["text"], last.get("kb"), last.get("mode"))
-        else: _display_write(f"✅ {w['label']} done. A voice notification was sent.", with_exit(nav_kb()), None)
+        else: _display_write(f"✅ {w['label']} done. Details are in the Alerts layer above.", with_exit(nav_kb()), None)
 
 def inline(rows): return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in r] for r in rows]}
 
@@ -1132,7 +1185,6 @@ def paper_tick():
 
 def _ptag(): return "📝 PAPER MODE · virtual money, no real orders\n" if PAPER["on"] else ""
 
-# >>> MODULE 03_PAPER_MODE_VIRTUAL_MONEY_REA | lines 1186-1754 (single-file logical module)
 def paper_summary():
     w = PAPER_EX._w(); eq = equity(); start = float(w.get("start") or PAPER_START_USDT)
     c = conn(); n = c.execute("SELECT COUNT(*) FROM trades").fetchone()[0]; c.close()
@@ -1703,7 +1755,6 @@ def place_stop(sym, qty, price):
     except Exception as e:
         log(f"stop err {sym}: {e}"); return None
 
-# >>> MODULE 04_ORDERS | lines 1756-2348 (single-file logical module)
 def fill_info(o, sym, fallback_qty=0.0):
     """Resolve actual average fill price and filled quantity; never substitute a live ticker for execution data."""
     px, filled = o.get('average') or o.get('price'), o.get('filled')
@@ -1870,9 +1921,9 @@ def risk_position_budget(eq, free, stop_pct, risk_pct=RISK_PER_TRADE_PCT):
 def bot_reserve_room(free_usdt):
     """Remaining share of the USDT reserve the bot may allocate to its own positions.
 
-    The bot dynamically chooses each order size from its risk budget, but total
-    bot-controlled exposure is capped at 20% of free USDT plus that exposure.
-    Owner-directed manual positions are excluded from the bot allocation tally.
+    The bot may use up to 100% of the USDT reserve. Strategy qualification,
+    profit/risk gates, per-trade risk, portfolio downside and exposure limits
+    remain independently enforced. Owner-directed manual positions are excluded.
     """
     try:
         free = float(free_usdt)
@@ -1893,6 +1944,36 @@ def bot_reserve_room(free_usdt):
         return max(0.0, min(free, total_cap - bot_exposure))
     except Exception as e:
         log(f"bot reserve allocation failed closed: {str(e)[:100]}")
+        return 0.0
+
+
+def manual_reserve_room(free_usdt):
+    """USDT still available for owner-directed buys within the 20% reserve share.
+
+    Total reserve is marked free USDT plus the live value of tracked spot positions.
+    Existing manual/adopted positions count against the owner's cumulative 20% cap.
+    Any valuation failure closes manual buying rather than guessing.
+    """
+    try:
+        free = float(free_usdt)
+        if not math.isfinite(free) or free < 0: return 0.0
+        total_exposure = manual_exposure = 0.0
+        for pos in get_positions():
+            sym = pos.get("symbol")
+            qty = float(pos.get("quantity") or 0)
+            if not sym or qty <= 0: continue
+            ticker = exchange.fetch_ticker(sym) or {}
+            mark = float(ticker.get("bid") or ticker.get("last") or 0)
+            if not math.isfinite(mark) or mark <= 0: return 0.0
+            value = qty * mark
+            total_exposure += value
+            if str(pos.get("kind") or "manual").lower() in ("manual", "adopted"):
+                manual_exposure += value
+        reserve = free + total_exposure
+        cap = reserve * MANUAL_RESERVE_ALLOCATION_PCT / 100.0
+        return max(0.0, min(free, cap - manual_exposure))
+    except Exception as e:
+        log(f"manual reserve allocation failed closed: {str(e)[:100]}")
         return 0.0
 
 
@@ -2298,7 +2379,8 @@ def open_trade(sym, chg, rsi, reason):
         send_alert(f"🟢 PULLBACK BUY: {sym}\nSpent ${_spent(o, spend):.2f} (fee included) @ {px:.6g}\n24H {chg:+.1f}% | RSI {rsi:.0f}\nStop {sl:.6g} ({'✅' if sid else '⚠️'}) | Trail {TRAIL_PCT:g}% from the highest price\n🧠 {reason}", layer="alert")
         return True
 
-# >>> MODULE 05_VERIFIED_EXCHANGE_STOP | lines 2352-2895 (single-file logical module)
+# ---------------- VERIFIED EXCHANGE STOP
+# ---------------- VERIFIED EXCHANGE STOP ----------------
 def _stop_price(o):
     info = o.get('info') or {}
     for v in (o.get('triggerPrice'), o.get('stopPrice'), info.get('triggerPrice'), info.get('trigger_price'), info.get('planPrice'), info.get('triggerPx')):
@@ -2844,7 +2926,6 @@ def momentum_scan():
         _scan_note("mo", f"screened {(STATE.get('monitor') or {}).get('scored', 0)} of {STATE['scanstat']['mo']['universe']} coins in {STATE['scanstat']['mo']['secs']:.1f}s ({STATE['scanstat']['mo']['workers']} workers) · {sum(1 for r in STATE['momentum'] if _is_buy_advice(r))} buy-advice")
     except Exception as e: log(f"momentum_scan err: {e}"); _scan_note("mo", f"screen error: {str(e)[:60]}")
 
-# >>> MODULE 06_MOMENTUM_SCREENER | lines 2897-3485 (single-file logical module)
 def scan_and_buy_momentum():
     if not STRATEGY_MOMENTUM or not MOMENTUM_AUTO_BUY: return False
     if not regime_allows("momentum"): _scan_note("mo_buy", "paused by market-regime selector"); return False
@@ -3435,7 +3516,6 @@ def sell_existing_coins():
     with EXEC_LOCK:
         return _sell_existing_coins_locked()
 
-# >>> MODULE 07_EXISTING_COINS | lines 3487-4076 (single-file logical module)
 def _sell_existing_coins_locked():
     try:
         sold, failed = [], []
@@ -4027,7 +4107,6 @@ def list_models(provider):
 
 def _ver(name): return [float(x) for x in re.findall(r"\d+(?:\.\d+)?", name)][:3] or [0.0]
 
-# >>> MODULE 08_AI_SELF_REPAIR | lines 4078-4673 (single-file logical module)
 def rank_models(slot, ids):
     prefs = AI_SLOTS[slot][2]
     def score(i):
@@ -4587,7 +4666,7 @@ def alert_label(msg):
     return "🔔 Alert"
 
 def chat_notice():
-    try: chat_layer(text="🔒 ASK AI IS ACTIVE\nEvery other command and button is off. Type to the AIs, or press 🚪 Exit (or 💬 Ask AI) to leave.")
+    try: chat_layer(text="🔒 ASK AI IS ACTIVE\nEvery other command and button is off. Type to the AIs, or press 🚪 Exit (or 💬 Ask AI) to leave.\n" + (f"📥 {STATE.get('unread', 0)} unread alert(s) are waiting in the inbox." if STATE.get("unread") else ""))
     except Exception as e: log(f"chat notice: {e}")
 
 def chat_view():
@@ -4603,10 +4682,11 @@ def chat_view():
     body = (f"You: {q[:90]}\n\n" if q else "") + (f"{name}\n" if name else "") + text[:900]
     row = []
     if n > 1: row += [{"text": "◀" if i > 0 else "·", "callback_data": f"cp:{max(i - 1, 0)}"}, {"text": f"{i + 1}/{n}", "callback_data": f"cp:{i}"}, {"text": "▶" if i < n - 1 else "·", "callback_data": f"cp:{min(i + 1, n - 1)}"}]
+    ibtn = {"text": f"📥 Inbox ({un})" if un else "📥 Inbox", "callback_data": "ci:open"}
     pr = prop_row()
-    kb = {"inline_keyboard": ([pr] if pr else []) + ([row] if row else []) + [[{"text": "🧹 Clear", "callback_data": "chat:new"}], [{"text": "📋 Menu", "callback_data": "m:main"}, {"text": "🚪 Exit", "callback_data": "x:exit"}]]}
+    kb = {"inline_keyboard": ([pr] if pr else []) + ([row] if row else []) + [[ibtn, {"text": "🧹 Clear", "callback_data": "chat:new"}], [{"text": "📋 Menu", "callback_data": "m:main"}, {"text": "🚪 Exit", "callback_data": "x:exit"}]]}
     pend = " · ⚠️ trade proposal waiting" if prop_pending() else ""
-    return f"💬 AI ROOM" + (f" · {i + 1}/{n}" if n > 1 else "") + pend + "\n" + body, kb
+    return f"💬 AI ROOM" + (f" · {i + 1}/{n}" if n > 1 else "") + (f"\n📥 {un} new · latest: {STATE.get('last_label', '🔔 Alert')}{pend}" if un else "") + "\n" + body, kb
 
 def chat_layer(repost=False, text=None):
     if SINGLE_SCREEN:
@@ -4624,7 +4704,6 @@ def chat_layer(repost=False, text=None):
             kv_set("chat_mid", mid)
             if str(old or "").isdigit(): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
 
-# >>> MODULE 09_CHAT | lines 4675-5239 (single-file logical module)
 def _repost_chat():
     if SINGLE_SCREEN: return
     if STATE.get("chat_mode"):
@@ -4643,7 +4722,7 @@ def chat_exit():
     with _LAYER_LOCK:
         old = kv_get("chat_mid"); kv_set("chat_mid", "")
         if str(old or "").isdigit(): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
-        if had: _resend_alerts(); _repost_display()          # the held alerts are on the voice notification again, in order
+        if had: _resend_alerts(); _repost_display()          # the held alerts are on the Alerts layer again, in order
 
 def db_view():
     """What the AIs can see of the bot's database: positions, recent trades, results per strategy, today's plan."""
@@ -4704,11 +4783,11 @@ def trade_text(tc, raw=""):
                     x = entry_timing(sym, None, force=True); verdict, why, n_ = trend_check(sym, x)
                     send_alert(f"🧠 AI opinion for {coin}/USDT: {verdict} ({n_}/3 responses).\n{why}\nYour explicit BUY overrides AI disagreement; falling-knife and overbought protections still apply. Requested ceiling: {'auto-sized' if v is None else f'${v:g}'}.", layer="alert")
                     _L.approved = True
-                try: note = ("✅ Order sent. A voice notification was sent." if execute_manual_buy(sym, v) else "⛔ Not bought. Reason is in the voice notification.")
+                try: note = ("✅ Order sent. Result is in the Alerts layer." if execute_manual_buy(sym, v) else "⛔ Not bought. Reason is in the Alerts layer.")
                 finally: _L.approved = False
         else:
             if not any(p["symbol"] == sym for p in get_positions()): note = f"You hold no {coin} position."
-            else: sell_command(f"{coin} {amt}" if amt else coin); note = "Sell request sent. A voice notification was sent." if amt else "Pick the amount on the Output layer."
+            else: sell_command(f"{coin} {amt}" if amt else coin); note = "Sell request sent. Result is in the Alerts layer." if amt else "Pick the amount on the Output layer."
     except StopIteration as e: note = str(e)
     except Exception as e:
         note = f"❌ {act.upper()} {coin} not executed: {str(e)[:160]}"; send_alert(note, layer="out")
@@ -4949,6 +5028,7 @@ def execute_manual_buy(sym, amount_usdt=None):
         if manual_all and cur:
             raise ValueError("ALL is available for a fresh owner-directed BUY; DCA remains limited by whole-position risk controls")
         eq = equity()
+        manual_room = manual_reserve_room(free)
         if cur:
             add_cap = _dca_risk_budget(eq, free, price, old_entry, old_qty, old_stop)
         else:
@@ -4956,7 +5036,7 @@ def execute_manual_buy(sym, amount_usdt=None):
         requested = (free if manual_all else (float(amount_usdt) if amount_usdt is not None else (float(add_cap) if cur else float(position_size() or 0.0))))
         if not math.isfinite(requested) or requested <= 0:
             raise ValueError("Requested USDT amount must be a positive finite number")
-        spend_cap = free if manual_all else add_cap
+        spend_cap = min(manual_room, free) if manual_all else min(add_cap, manual_room, free)
         spend = math.floor(min(requested, spend_cap, free) * 100) / 100
         if spend < MIN_ORDER_USDT:
             raise ValueError(f"Risk limit leaves less than the minimum order (${MIN_ORDER_USDT:.2f}); requested ${requested:.2f}, risk-approved ${spend:.2f}")
@@ -4974,7 +5054,7 @@ def execute_manual_buy(sym, amount_usdt=None):
             bal = exchange.fetch_balance() or {}
             free = float((bal.get("free") or {}).get("USDT", 0) or 0)
             eq = equity()
-            final_cap = _dca_risk_budget(eq, free, live_price, old_entry, old_qty, old_stop)
+            final_cap = min(_dca_risk_budget(eq, free, live_price, old_entry, old_qty, old_stop), manual_reserve_room(free))
             spend = math.floor(min(spend, final_cap, free) * 100) / 100
             if spend < MIN_ORDER_USDT:
                 raise ValueError("DCA blocked on final balance/exposure/whole-position-risk recheck")
@@ -4989,7 +5069,8 @@ def execute_manual_buy(sym, amount_usdt=None):
                 raise ValueError("Manual BUY blocked on final technical safety recheck")
             bal = exchange.fetch_balance() or {}
             free = float((bal.get("free") or {}).get("USDT", 0) or 0)
-            final_cap = free if manual_all else risk_position_budget(equity(), free, STOP_LOSS_PCT, RISK_PER_TRADE_PCT)
+            final_manual_room = manual_reserve_room(free)
+            final_cap = min(free, final_manual_room) if manual_all else min(risk_position_budget(equity(), free, STOP_LOSS_PCT, RISK_PER_TRADE_PCT), final_manual_room)
             spend = math.floor(min(spend, final_cap, free) * 100) / 100
             if spend < MIN_ORDER_USDT:
                 raise ValueError("Manual BUY blocked on final balance/exposure/risk recheck")
@@ -5191,7 +5272,6 @@ def _watch_dca_loop():
         next_tick += 60.0
         threading.Event().wait(max(0.0, next_tick - time.monotonic()))
 
-# >>> MODULE 10_MANUAL_TRADE_ADVISORY_EXECUT | lines 5241-5840 (single-file logical module)
 def review_manual_positions():
     """Every 15 minutes assess each held coin for SELL / ROTATE / HOLD; assessment never submits an order."""
     now = time.time()
@@ -5255,7 +5335,7 @@ SHORTCUT_CATALOG = {   # key: (button label, command)
     "audit": ("🩺 Audit", "/audit"), "health": ("❤️ Health", "/health"), "history": ("🧾 History", "/history"),
     "chat": ("💬 Ask AI", "/chat"), "system": ("⚙️ System", "/system"),
 }
-DEFAULT_SHORTCUTS = ["portfolio", "chat"]
+DEFAULT_SHORTCUTS = []
 MENU_BUTTON = "📋 Menu"
 BUTTONS = {"next": "/next", "prev": "/prev", "📋 menu": "/menu", **{lab.lower(): cmd for lab, cmd in SHORTCUT_CATALOG.values()}, "💬 chat": "/chat"}
 _EMOJI_RE = re.compile(r"[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]")
@@ -5270,10 +5350,7 @@ def get_shortcuts():
     return ks[:2]
 
 def keyboard():
-    # Dedicated reply-keyboard layer: Menu plus two editable shortcuts, separate from output inline buttons.
-    shortcuts = get_shortcuts()
-    row = [MENU_BUTTON] + [SHORTCUT_CATALOG[k][0] for k in shortcuts]
-    return {"keyboard": [row], "resize_keyboard": True, "is_persistent": True, "input_field_placeholder": "Type a coin or command"}
+    return {"keyboard": [[MENU_BUTTON]], "resize_keyboard": True, "is_persistent": True, "input_field_placeholder": "Type a coin or command"}
 
 # ---- editable settings (saved in the database, applied live, always inside safe limits) ----
 CFG = {   # key: (label, global name, step, min, max, type)
@@ -5287,7 +5364,7 @@ CFG = {   # key: (label, global name, step, min, max, type)
     "vb": ("Verdict-BUY strategy", "STRATEGY_VERDICT", 0, 0, 1, bool), "council": ("Daily AI strategy vote (2 of 3)", "STRATEGY_COUNCIL", 0, 0, 1, bool),
     "vblock": ("Block SELL / falling knife / overbought", "VERDICT_BLOCK", 0, 0, 1, bool), "vexit": ("Sell auto positions on those verdicts", "VERDICT_EXIT", 0, 0, 1, bool),
     "moauto": ("Momentum auto-buy", "MOMENTUM_AUTO_BUY", 0, 0, 1, bool), "learn": ("AI learns from losses", "LEARN", 0, 0, 1, bool),
-    "voice": ("Voice alerts (spoken)", "VOICE_ALERTS", 0, 0, 1, bool),
+    "voice": ("Voice alerts (spoken)", "VOICE_ALERTS", 0, 0, 1, bool), "textal": ("Text alerts (written)", "TEXT_ALERTS", 0, 0, 1, bool),
     "hourly": ("Hourly balance notice", "HOURLY_BALANCE", 0, 0, 1, bool),
     "mpd": ("Momentum buys per day", "MOMENTUM_MAX_PER_DAY", 1, 1, 6, int), "rs": ("Beat BTC by % (4h)", "MOMENTUM_RS_MIN_PCT", 0.5, 0.0, 5.0, float),
     "mscore": ("Momentum min score", "MOMENTUM_MIN_SCORE", 5, 50, 80, int), "min24": ("Min 24h gain %", "MIN_24H", 0.25, 0.5, 3.0, float),
@@ -5324,7 +5401,7 @@ CFG_GROUPS = {   # menu item: (title, keys, note)
     "ai": ("🧠 AI CONFIGURATION", ["conf", "learn"], "Buy advice below the confidence is skipped."),
     "notif": ("🔔 NOTIFICATIONS", ["voice", "textal", "hourly", "nn"], ""),
     "newtok": ("🆕 NEW TOKENS", ["nn", "nab", "nusd", "npd", "nmax", "nsl", "ntr", "nvol", "nsp", "nwait", "nrun", "nage"],
-               "Own rules for newly listed tokens (no RSI or history exists yet). Auto-buy is OFF until you turn it on. New-token alerts are informational; manual orders use typed commands."),
+               "New listings are auto-buy eligible by default, subject to listing age, liquidity, spread, run-up, stop, risk/reward, wallet and portfolio safety rules."),
     "freq": ("🎚 TRADE FREQUENCY", ["mpd", "rs", "mscore", "min24", "rsimin", "rsimax", "ext", "vol", "cool"], "Looser = more trades but weaker setups. Risk per trade, stops, the position cap and the daily loss lock stay as set."),
 }
 
@@ -5351,6 +5428,11 @@ def apply_settings():
     try:
         if kv_get("mig_maxpos20") != "1":          # one-time: raise the saved limit to 20 (you can lower it again in Setting > Position Limits)
             kv_set("cfg:maxpos", "20"); kv_set("mig_maxpos20", "1")
+    except Exception: pass
+    try:
+        if kv_get("mig_newauto_default_v1") != "1":
+            if os.getenv("NEW_AUTO_BUY") is None: kv_set("cfg:nab", "1")
+            kv_set("mig_newauto_default_v1", "1")
     except Exception: pass
     for k, (lab, name, step, lo, hi, typ) in CFG.items():
         raw = kv_get("cfg:" + k)
@@ -5795,8 +5877,6 @@ def top_token_set():
 # so the bot's list is never the same as Bitget's raw list, and its numbers are always known (Coin Database screen, /coins).
 CATALOG_SECONDS = max(20, _eint("CATALOG_SECONDS", "60"))
 _CAT = {"t": 0.0, "rows": [], "stat": {}, "raw": []}
-
-# >>> MODULE 11_COIN_DATABASE_THE_BOT_S_OWN_ | lines 5841-6342 (single-file logical module)
 _CAT_LOCK = threading.Lock()
 
 def market_is_active_spot_usdt(sym):
@@ -6300,7 +6380,6 @@ def menu_callback(data, use):
     else: return False
     return True
 
-# >>> MODULE 12_COIN_DATABASE_THE_BOT_S_OWN_ | lines 6344-6873 (single-file logical module)
 def handle_command(txt):
     global BOT_PAUSED
     raw = txt.strip(); low = raw.lower(); low = BUTTONS.get(low, low); cmd, _, arg = low.partition(" ")
@@ -6336,7 +6415,7 @@ def handle_command(txt):
             send_alert(f"⏳ DCA requested for {coin}. Calculating the add-on amount from available USDT, position room and portfolio risk limits…", layer="alert")
             try:
                 ok = execute_manual_buy(f"{coin}/USDT", None)
-                if not ok: send_alert(f"⛔ DCA for {coin} was not placed; listen to the voice notification for the safety/risk reason.", layer="out")
+                if not ok: send_alert(f"⛔ DCA for {coin} was not placed; see the Alerts layer for the safety/risk reason.", layer="out")
             except Exception as e:
                 send_alert(f"❌ DCA {coin} not executed: {str(e)[:180]}", layer="out")
     elif cmd == "/momentum": show(momentum_text(), momentum_kb())
@@ -6453,9 +6532,7 @@ def exit_all(use=None):
 def handle_callback(data, mid=None):
     if data in ("x:exit", "chat:exit") or (STATE.get("chat_mode") and data in ("m:main", "m:menu")):
         exit_all(); return
-    if data.startswith(("ci:", "ip:", "ap:")) or data == "al:clear":
-        return  # legacy alert-inbox controls are disabled; alerts are voice-only.
-    if STATE.get("chat_mode") and not data.startswith(("chat:", "cp:")):
+    if STATE.get("chat_mode") and not (data.startswith(("chat:", "cp:", "ci:", "ip:")) or (SINGLE_SCREEN and data == "al:clear")):
         chat_notice(); return
     if SINGLE_SCREEN and (data.startswith("ci:") or data.startswith("ip:")):
         try:
@@ -6484,7 +6561,7 @@ def handle_callback(data, mid=None):
             chat_layer()
         except Exception as e: log(f"inbox: {e}")
         return
-    if data.startswith("ap:") and mid:                       # browse the voice notification (older / newer)
+    if data.startswith("ap:") and mid:                       # browse the Alerts layer (older / newer)
         try: alert_page(int(data[3:]), mid)
         except Exception as e: log(f"alert page: {e}")
         return
@@ -6677,12 +6754,13 @@ def _scan_cycle_bg():
 # switch auto-buy on, may be bought under its OWN rules (settings: SETTING > New Tokens). These rules do not use RSI or history (a new token has none);
 # they use liquidity, spread, how far the price already ran, a short wait after listing, small size and a wider stop.
 NEW_NOTIFY = os.getenv("NEW_NOTIFY", "1") == "1"
-NEW_AUTO_BUY = os.getenv("NEW_AUTO_BUY", "0") == "1"                  # OFF until you switch it on
+NEW_AUTO_BUY = os.getenv("NEW_AUTO_BUY", "1").strip().lower() not in ("0", "false", "no", "off")  # ON by default; all new-token safety gates still apply
 NEW_BUY_USDT = _efloat("NEW_BUY_USDT", "5")
 NEW_MAX_PER_DAY = _eint("NEW_MAX_PER_DAY", "2")
 NEW_MAX_OPEN = _eint("NEW_MAX_OPEN", "2")
 NEW_STOP_PCT = _efloat("NEW_STOP_PCT", "8")
 NEW_TRAIL_PCT = _efloat("NEW_TRAIL_PCT", "8")
+NEW_MIN_RR = max(1.0, _efloat("NEW_MIN_RR", "1.5"))  # minimum planned reward relative to initial stop risk
 NEW_MIN_VOLUME = _efloat("NEW_MIN_VOLUME", "300000")
 NEW_MAX_SPREAD_PCT = _efloat("NEW_MAX_SPREAD_PCT", "1.5")
 NEW_WAIT_MIN = _eint("NEW_WAIT_MIN", "5")
@@ -6705,7 +6783,7 @@ def _nt_kb(base):
     return inline([[("🔍 Check", f"sq:{base}"), ("📋 Menu", "m:main")]])
 
 def _nt_rules_line():
-    return (f"Rules: auto-buy {'ON' if NEW_AUTO_BUY else 'OFF'} · size ${NEW_BUY_USDT:g} · stop {NEW_STOP_PCT:g}% · trail {NEW_TRAIL_PCT:g}%")
+    return (f"Rules: auto-buy {'ON' if NEW_AUTO_BUY else 'OFF'} · risk/reward ≥1:{NEW_MIN_RR:g} · stop {NEW_STOP_PCT:g}% · trail {NEW_TRAIL_PCT:g}%")
 
 def newtok_gate(base, x, d):
     """Reasons a new token is not auto-bought yet (empty list = go)."""
@@ -6749,15 +6827,18 @@ def open_new_token(sym, spend, auto=False):
         if auto:
             spend = math.floor(min(risk_cap, bot_reserve_room(free)) * 100) / 100
         else:
-            # A manually entered new-token amount is a ceiling; risk sizing still applies.
-            spend = math.floor(min(float(spend), free, risk_cap) * 100) / 100
-        if spend < MIN_ORDER_USDT: raise ValueError(f"not enough free USDT (have ${free:.2f}, need at least ${MIN_ORDER_USDT:.2f})")
+            # A manually entered new-token amount is a ceiling; risk and 20% reserve caps apply.
+            spend = math.floor(min(float(spend), free, risk_cap, manual_reserve_room(free)) * 100) / 100
+        if spend < MIN_ORDER_USDT: raise ValueError(f"not enough USDT after risk sizing and reserve allocation cap (free ${free:.2f}, manual room ${manual_reserve_room(free):.2f}, need at least ${MIN_ORDER_USDT:.2f})")
         order = place_market_buy(sym, spend)
         px, filled, base_fee = fill_info(order, sym, spend / price)
         qty = max(0.0, float(filled) - float(base_fee or 0))
         if qty <= 0: raise RuntimeError("exchange returned no filled quantity; position not recorded")
         entry_fee, fee_est = order_fee_usdt(order, sym, px, filled, with_meta=True)
-        sl = px * (1 - NEW_STOP_PCT / 100); tp1 = None
+        sl = px * (1 - NEW_STOP_PCT / 100)
+        risk_distance = px - sl
+        if risk_distance <= 0: raise RuntimeError("new-token stop distance is invalid")
+        tp1 = px + risk_distance * NEW_MIN_RR
         add_position(sym, px, qty, sl, tp1_price=tp1, trail_pct=NEW_TRAIL_PCT, kind="new", entry_fee_usdt=entry_fee, entry_fee_estimated=fee_est)
         stop_ok = False
         try: stop_ok = bool(ensure_stop(next((p for p in get_positions() if p["symbol"] == sym), None)))
@@ -6834,7 +6915,7 @@ def newtok_screen(mid=None):
     kb.append([("⚙️ New-token rules", "cg:newtok"), ("🌐 Market", "m:market")])
     show(newtok_text(), inline(kb), None, mid)
 
-# >>> MODULE 13_MAIN_ENGINE | lines 6876-7018 (single-file logical module)
+# ---------------- MAIN ENGINE ----------------
 def run_bot():
     init_db(); restore_proposals(); apply_settings()
     if os.getenv("PAPER_MODE") == "1" or kv_get("paper_mode", "0") == "1":
@@ -6954,77 +7035,6 @@ def home():
 @app.route('/health')
 def health_route():
     _note_ping(); return {"status": "ok", "engine_beat_s": int(time.time() - STATE["hb_engine"])}
-
-
-
-# ---------------- SINGLE-FILE MODULE MANAGER ----------------
-# Modules are logical source sections in this one app.py; no imports or runtime order are changed.
-def list_modules():
-    """Return the named logical modules and their current source line ranges."""
-    import re as _re
-    from pathlib import Path as _Path
-    src = _Path(__file__).read_text(encoding="utf-8").splitlines()
-    found = []
-    for i, line in enumerate(src, 1):
-        m = _re.match(r"^# >>> MODULE ([A-Z0-9_]+) \|", line)
-        if m:
-            found.append((m.group(1), i))
-    return [{"name": name, "start": start,
-             "end": (found[n + 1][1] - 1 if n + 1 < len(found) else len(src)),
-             "lines": ((found[n + 1][1] - 1 if n + 1 < len(found) else len(src)) - start + 1)}
-            for n, (name, start) in enumerate(found)]
-
-def copy_module(name):
-    """Return one module's exact source text for copying/editing externally."""
-    from pathlib import Path as _Path
-    modules = list_modules()
-    item = next((m for m in modules if m["name"] == str(name)), None)
-    if not item:
-        raise KeyError(f"Unknown module: {name}")
-    src = _Path(__file__).read_text(encoding="utf-8").splitlines(keepends=True)
-    return "".join(src[item["start"] - 1:item["end"]])
-
-def edit_module(name, replacement, expected_sha256=None):
-    """Safely replace one module after optional hash check and whole-file syntax validation.
-
-    Creates a timestamped backup. The running process is not hot-reloaded; restart the
-    service after editing. This function is intended for trusted local/admin use only.
-    """
-    import ast as _ast, hashlib as _hashlib, os as _os, time as _time
-    from pathlib import Path as _Path
-    target = _Path(__file__).resolve()
-    modules = list_modules()
-    item = next((m for m in modules if m["name"] == str(name)), None)
-    if not item:
-        raise KeyError(f"Unknown module: {name}")
-    current = target.read_text(encoding="utf-8")
-    current_hash = _hashlib.sha256(copy_module(name).encode("utf-8")).hexdigest()
-    if expected_sha256 and expected_sha256 != current_hash:
-        raise RuntimeError("Module changed since it was copied; refresh before editing.")
-    old_lines = current.splitlines(keepends=True)
-    new_lines = list(replacement.splitlines(keepends=True))
-    if not new_lines or len(new_lines) > 700:
-        raise ValueError("A module must contain between 1 and 700 lines.")
-    candidate = "".join(old_lines[:item["start"] - 1] + new_lines + old_lines[item["end"]:])
-    _ast.parse(candidate, filename=str(target))
-    backup = target.with_name(target.name + ".backup-" + _time.strftime("%Y%m%d-%H%M%S"))
-    backup.write_text(current, encoding="utf-8")
-    temp = target.with_suffix(target.suffix + ".tmp")
-    temp.write_text(candidate, encoding="utf-8")
-    _os.replace(temp, target)
-    return {"module": str(name), "lines": len(new_lines), "backup": str(backup),
-            "sha256": _hashlib.sha256("".join(new_lines).encode("utf-8")).hexdigest(),
-            "restart_required": True}
-
-def module_edit_copy(name):
-    """Return this module's own bound copy/edit functions."""
-    if not any(m["name"] == str(name) for m in list_modules()):
-        raise KeyError(f"Unknown module: {name}")
-    return {
-        "copy": lambda: copy_module(name),
-        "edit": lambda replacement, expected_sha256=None: edit_module(name, replacement, expected_sha256),
-    }
-
 
 if __name__ == "__main__":
     log("=== STARTING APP ===")
