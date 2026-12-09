@@ -481,7 +481,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "84"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "84.1"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -518,9 +518,9 @@ def keyboard_alive():
     return not any(k in d for k in ("message to edit not found", "message can't be edited", "message_id_invalid", "chat not found"))
 
 def ensure_keyboard(force=False):
-    """Install the bottom keyboard (Menu only) on a permanent carrier message at the top of the chat.
+    """Install the bottom keyboard (Menu + 2 shortcuts) on a permanent carrier message at the top of the chat.
     Clean-ups and Clear chat never delete it, and it is re-created whenever it is missing."""
-    ver = "k7-menu-only:" + ",".join(get_shortcuts())
+    ver = "k8-menu-2shortcuts:" + ",".join(get_shortcuts())
     if not force and kv_get("kb_ver") == ver and keyboard_alive(): return
     old = kv_get("kb_mid"); mid = raw_send(carrier_text(), keyboard())
     if not mid: return
@@ -5385,7 +5385,7 @@ SHORTCUT_CATALOG = {   # key: (button label, command)
     "audit": ("🩺 Audit", "/audit"), "health": ("❤️ Health", "/health"), "history": ("🧾 History", "/history"),
     "chat": ("💬 Ask AI", "/chat"), "system": ("⚙️ System", "/system"),
 }
-DEFAULT_SHORTCUTS = []
+DEFAULT_SHORTCUTS = ["portfolio", "positions"]
 MENU_BUTTON = "📋 Menu"
 BUTTONS = {"next": "/next", "prev": "/prev", "📋 menu": "/menu", **{lab.lower(): cmd for lab, cmd in SHORTCUT_CATALOG.values()}, "💬 chat": "/chat"}
 _EMOJI_RE = re.compile(r"[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]")
@@ -5400,7 +5400,7 @@ def get_shortcuts():
     return ks[:2]
 
 def keyboard():
-    return {"keyboard": [[MENU_BUTTON]], "resize_keyboard": True, "is_persistent": True, "input_field_placeholder": "Type a coin or command"}
+    return {"keyboard": [[MENU_BUTTON] + [SHORTCUT_CATALOG[k][0] for k in get_shortcuts()]], "resize_keyboard": True, "is_persistent": True, "input_field_placeholder": "Type a coin or command"}
 
 # ---- editable settings (saved in the database, applied live, always inside safe limits) ----
 CFG = {   # key: (label, global name, step, min, max, type)
