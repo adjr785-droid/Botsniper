@@ -481,7 +481,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "84.1"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "84.4"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -3670,26 +3670,40 @@ def ath_atl(sym):
                 if value > 0: atl = value; break
             except Exception as _e: _swallow(_e)
     except Exception as _e: _swallow(_e)
-    # If the exchange ticker has no all-time fields, page through daily candles from the market's listing date.
+    # Bitget's ticker has no all-time fields, so walk the candle history BACKWARDS from today (weekly candles first: 1000 weeks ~ 19 years per call),
+    # then daily candles. Works whether or not the market reports a listing date. Weekly highs/lows contain every daily extreme.
+    def _walk(tf, step_ms, pages):
+        highs, lows = [], []; until = None; prev_oldest = None
+        for _ in range(pages):
+            params = {"until": until} if until else {}
+            try: batch = exchange.fetch_ohlcv(sym, tf, limit=1000, params=params)
+            except Exception as e:
+                if until is None: raise
+                log(f"ATH/ATL {sym} {tf} page: {str(e)[:70]}"); break
+            valid = [c for c in (batch or []) if c and len(c) >= 5 and float(c[2] or 0) > 0 and float(c[3] or 0) > 0]
+            if not valid: break
+            highs.extend(float(c[2]) for c in valid); lows.extend(float(c[3]) for c in valid)
+            oldest = min(int(c[0]) for c in valid)
+            if prev_oldest is not None and oldest >= prev_oldest: break
+            prev_oldest = oldest; until = oldest - 1
+            if len(valid) < 20: break              # reached the start of the listing
+        return highs, lows
     if ath is None or atl is None:
-        try:
-            market = exchange.market(sym) or {}
-            since = market.get("created")
-            since = int(since) if since and int(since) > 0 else 0
-            if 0 < since < 100_000_000_000: since *= 1000  # normalize seconds to milliseconds
-            cursor = since; seen_last = None; highs = []; lows = []
-            for _ in range(10):
-                batch = exchange.fetch_ohlcv(sym, "1d", since=cursor, limit=1000)
-                if not batch: break
-                valid = [c for c in batch if c and len(c) >= 5 and float(c[2] or 0) > 0 and float(c[3] or 0) > 0]
-                highs.extend(float(c[2]) for c in valid); lows.extend(float(c[3]) for c in valid)
-                last_ts = int(batch[-1][0])
-                if len(batch) < 1000 or last_ts <= (seen_last or -1): break
-                seen_last = last_ts; cursor = last_ts + 86400000
-            if highs and ath is None: ath = max(highs)
-            if lows and atl is None: atl = min(lows)
-        except Exception as e:
-            log(f"ATH/ATL history {sym}: {str(e)[:100]}")
+        for tf, step, pages in (("1w", 604800000, 6), ("1d", 86400000, 12)):
+            try:
+                highs, lows = _walk(tf, step, pages)
+                if highs and lows:
+                    if ath is None: ath = max(highs)
+                    if atl is None: atl = min(lows)
+                    break
+            except Exception as e: log(f"ATH/ATL history {sym} {tf}: {str(e)[:100]}")
+    if (ath is None or atl is None):
+        try:                                       # last resort: whatever recent daily history the exchange returns by default
+            rec = [c for c in (exchange.fetch_ohlcv(sym, "1d", limit=200) or []) if c and len(c) >= 5 and float(c[2] or 0) > 0 and float(c[3] or 0) > 0]
+            if rec:
+                if ath is None: ath = max(float(c[2]) for c in rec)
+                if atl is None: atl = min(float(c[3]) for c in rec)
+        except Exception as e: log(f"ATH/ATL recent {sym}: {str(e)[:100]}")
     result = (ath, atl)
     ttl = _ATHATL_TTL if ath is not None and atl is not None else 300
     with _ATHATL_LOCK: _ATHATL_CACHE[sym] = (now, result, ttl)
@@ -3706,7 +3720,7 @@ def holdings_text():
     with CtxPool(max_workers=min(8, max(1, len(coins)))) as ex:
         verdicts = list(ex.map(lambda c: position_advice(c[0]), coins)) if coins else []
         timings = list(ex.map(lambda c: entry_timing(c[0], None, force=True), coins)) if coins else []
-        extremes = [ath_atl(c[0]) for c in coins] if coins else []
+        extremes = list(ex.map(lambda c: ath_atl(c[0]), coins)) if coins else []
     for (sym, coin, amount, price), (v, rsi), timing, (ath, atl) in zip(coins, verdicts, timings, extremes):
         val = amount * price; coins_val += val; p = pos.get(sym)
         if p:
@@ -3720,7 +3734,7 @@ def holdings_text():
         ma_text = f"MA5 {ma5:.6g} | MA10 {ma10:.6g}" if ma5 is not None and ma10 is not None else "MA5/MA10 n/a"
         ath_text = f"ATH ${ath:.8g}" if ath is not None else "ATH n/a"
         atl_text = f"ATL ${atl:.8g}" if atl is not None else "ATL n/a"
-        lines += [top, f"Entry: {ent}", f"Stop: {stp}", f"Qty: {amount:.8g}", f"Price: ${price:.8g} | RSI {rsi_text} | {ma_text}", f"Market view: {v} | {ath_text} | {atl_text} (available daily history)", ""]
+        lines += [top, f"Entry: {ent}", f"Stop: {stp}", f"Qty: {amount:.8g}", f"Price: ${price:.8g} | RSI {rsi_text} | {ma_text}", f"Market view: {v} | {ath_text} | {atl_text} (from available candle history)", ""]
     try:
         sk = [f"{c} {float(a_):.6g}" for c, a_ in (bal.get('total') or {}).items() if a_ and float(a_) > 0 and is_stock_token(c)]
     except Exception: sk = []
@@ -5563,9 +5577,23 @@ def history_text(n=10):
     return "🧾 <b>TRADE HISTORY</b> (last " + str(len(rows)) + ", UTC+1)\n<pre>" + html.escape(head + "\n" + body) + "</pre>"
 
 def pnl_text():
-    c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM trades")]; c.close(); now = time.time(); d = daily_row()
-    try: unreal = unrealised_net_pnl()
-    except Exception: unreal = None
+    c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM trades")]; c.close(); now = time.time()
+    live = {}
+    def _live(name, fn):
+        try: live[name] = ("ok", fn())
+        except Exception as e: live[name] = ("err", e)
+    ths = [threading.Thread(target=_live, args=("d", daily_row), daemon=True), threading.Thread(target=_live, args=("u", unrealised_net_pnl), daemon=True)]
+    for t_ in ths: t_.start()
+    for t_ in ths: t_.join(max(0.1, 8.0 - (time.time() - now)))          # V84.3: the live exchange figures get at most 8 s; the closed-trade totals never wait for them
+    try:
+        if live.get("d", ("", None))[0] != "ok": raise RuntimeError(str(live.get("d", ("", "slow exchange"))[1]) or "slow exchange")
+        d = live["d"][1]
+    except Exception as e:
+        log(f"pnl daily row: {str(e)[:100]}"); d = {"pnl": 0.0}
+        try: d["pnl"] = sum(r["pnl"] for r in rows if r["ts"] >= now // 86400 * 86400)       # fall back to today's closed trades
+        except Exception: pass
+    unreal = live["u"][1] if live.get("u", ("", None))[0] == "ok" else None
+    if unreal is None: log("pnl unrealised: unavailable or slow")
     def s(days): return sum(r["pnl"] for r in rows if r["ts"] >= now - days * 86400)
     lines = ["💰 PROFIT & LOSS", "━━━━━━━━━━"] + ([_ptag().strip()] if PAPER["on"] else []) + [
              f"Today realised: {_fmt_money(d['pnl'])}" + (f" · open {_fmt_money(unreal)}" if unreal is not None else ""),
@@ -5590,7 +5618,9 @@ def pnl_text():
                   f"Closed-trade max drawdown: ${max_dd:.2f} (realised PnL sequence, not intratrade equity drawdown)",
                   f"Fees paid: ${fees:.2f}"]
     else: lines.append("No closed trades yet.")
-    return "\n".join(lines) + strategy_stats_text()
+    try: extra = strategy_stats_text()
+    except Exception as e: log(f"pnl strategy stats: {str(e)[:100]}"); extra = ""
+    return "\n".join(lines) + extra
 
 def dashboard_text():
     eq = equity(); d = daily_row(); bs = STATE.get("buy_served"); hb = time.time() - STATE["hb_engine"]
@@ -6696,7 +6726,10 @@ def _run_cmd_bg(text, mid=None, request_gen=None):
         elif (is_cmd and (cmd not in FAST_CMDS or (cmd == "/sell" and full.partition(" ")[2].strip()))) or bare_coin:
             w = work_begin(WORK_LABELS.get(cmd) or (f"Looking up {low.upper()}" if bare_coin else cmd[1:].capitalize()))
         handle_command(text)
-    except Exception as e: log(f"bg cmd err: {e}")
+    except Exception as e:
+        log(f"bg cmd err: {e}")
+        try: show(f"⚠️ That command failed: {str(e)[:160]}\nMenu and Exit still work.", nav_kb())
+        except Exception as _e: _swallow(_e)
     finally:
         try: work_end(w)
         except Exception as e: log(f"work end err: {e}")
@@ -6713,7 +6746,10 @@ def _run_cb_bg(data, mid, cbid=None, request_gen=None):
     _L.ctx = "out"; _L.gen = request_gen
     _t0 = time.time()
     try: handle_callback(data, mid)
-    except Exception as e: log(f"bg cb err: {e}")
+    except Exception as e:
+        log(f"bg cb err: {e}")
+        try: show(f"⚠️ That button failed: {str(e)[:160]}\nMenu and Exit still work.", nav_kb())
+        except Exception as _e: _swallow(_e)
     finally: _L.ctx = None; _slow_note("button " + str(data)[:24], _t0)
 
 def _telegram_sender_allowed(sender_id):
