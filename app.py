@@ -230,13 +230,13 @@ PAGE_CHARS = _eint("PAGE_CHARS", "600")          # one output screen: at most th
 PAGE_LINES = _eint("PAGE_LINES", "10")           # ... and this many lines; longer text is paged with ◀ ▶ buttons
 ALERT_PAGE_CHARS = _eint("ALERT_PAGE_CHARS", "260")
 VOICE_ALERTS = os.getenv("VOICE_ALERTS", "1").strip().lower() not in ("0", "false", "no", "off")     # every alert is also spoken as a Telegram voice note
-TEXT_ALERTS = os.getenv("TEXT_ALERTS", "1").strip().lower() not in ("0", "false", "no", "off")     # written alerts; with voice ON and text OFF the alert layer updates silently, in place
+TEXT_ALERTS = False  # text notifications are disabled permanently; voice notes only
 VOICE_LANG = (os.getenv("VOICE_LANG", "en") or "en").strip()
 VOICE_KEEP_SECONDS = _eint("VOICE_KEEP_SECONDS", "10")          # a voice note is removed this many seconds after it has finished playing
-ALERT_BEEP_TEXT = os.getenv("ALERT_BEEP_TEXT", "0").strip().lower() in ("1", "true", "yes", "on")   # extra short text messages for sound: OFF = alerts only go to the Inbox
+ALERT_BEEP_TEXT = False  # text-alert fallback disabled; voice notes are the only notification channel   # extra short text messages for sound: OFF = alerts only go to the Inbox
 VOICE_MAX_CHARS = _eint("VOICE_MAX_CHARS", "420")
 SINGLE_SCREEN = True  # User requirement: exactly one active command-output message; legacy stacked output layers are disabled.
-SILENT_PREFIXES = ("🛡", "🔁", "✅", "🔧", "🧹", "ℹ️")      # routine alerts update the Alerts layer in place (no buzz, nothing moves)
+SILENT_PREFIXES = ("🛡", "🔁", "✅", "🔧", "🧹", "ℹ️")      # routine alerts update the voice notification in place (no buzz, nothing moves)
 STARTUP_CLEAN = os.getenv("STARTUP_CLEAN", "1") == "1"
 SWEEP_SPAN = 400
 _IDLOCK = threading.Lock()
@@ -317,12 +317,12 @@ def _voice_worker():
         txt = _VQ.get()
         try: send_voice_note(txt)
         except Exception as e:
-            log(f"voice alert failed, sending a short sound: {str(e)[:100]}")
-            if ALERT_BEEP_TEXT: threading.Thread(target=_beep, args=("🔔", txt), daemon=True).start()      # short text that removes itself; otherwise the alert simply stays in the Inbox
+            # Never fall back to a Telegram text notification; voice is the only alert channel.
+            log(f"voice alert failed: {str(e)[:100]}")
 
 def voice_enqueue(msg):
     if not (VOICE_ALERTS and TG_TOKEN and TG_CHAT_ID): return False
-    if SINGLE_SCREEN and STATE.get("view", "out") != "out": return False      # AI room / Inbox open: nothing else may appear on screen
+    # Voice alerts are independent of the active text/dashboard view.
     t = spoken(msg)
     if not t: return False
     if not (STATE.get("voice_thread") and STATE["voice_thread"].is_alive()):
@@ -405,61 +405,26 @@ def _beep(lab, msg):
     if mid_: time.sleep(8); tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid_)}, quiet=True)
 
 def alert_single(msg):
-    """One-screen mode: every alert goes to the inbox and is counted on the screen. Always heard (voice that removes itself, or a short self-removing message), also while Ask AI or another command is open."""
-    with _LAYER_LOCK:
-        ring = (_ring_get() + [f"{time.strftime('%H:%M', time.gmtime(time.time() + 3600))} {str(msg).strip()[:450]}"])[-ALERT_KEEP:]
-        kv_set("alert_ring", json.dumps(ring, ensure_ascii=False))
-        if not str(msg).lstrip().startswith(SILENT_PREFIXES):
-            lab = alert_label(msg); STATE["last_label"] = lab
-            if STATE.get("view") == "inbox": STATE["inbox_page"] = 0
-            else: STATE["unread"] = int(STATE.get("unread", 0) or 0) + 1
-            if not voice_enqueue(msg) and ALERT_BEEP_TEXT: threading.Thread(target=_beep, args=(lab, msg), daemon=True).start()
-        try: screen_render()
-        except Exception as e: log(f"screen render: {e}")
+    """Notifications are voice-only; each Telegram voice note deletes itself after playback."""
+    voice_enqueue(msg)
 
 def alert_layer(msg, kb=None):
-  if SINGLE_SCREEN: return alert_single(msg)
-  with _LAYER_LOCK:
-    ring = (_ring_get() + [f"{time.strftime('%H:%M', time.gmtime(time.time() + 3600))} {str(msg).strip()[:450]}"])[-ALERT_KEEP:]
-    kv_set("alert_ring", json.dumps(ring, ensure_ascii=False))
-    if STATE.get("chat_mode"):                                   # Ask AI active: notifications are inbox-only until exit
-        STATE["unread"] = int(STATE.get("unread", 0) or 0) + 1
-        STATE["last_label"] = alert_label(msg)
-        try: chat_layer()
-        except Exception as e: log(f"inbox update: {e}")
-        return
-    text, page, n = _alert_text(ring, 0)
-    kbd = kb if kb and "keyboard" in kb else alert_kb(page, n)
-    old = kv_get("alert_mid")
-    if str(msg).lstrip().startswith(SILENT_PREFIXES) and str(old or "").isdigit():
-        r = tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(old), "text": text, "reply_markup": kbd}, quiet=True)
-        if r.get("ok") or "not modified" in str(r.get("description", "")): return      # layer stayed exactly where it was
-    spoke = voice_enqueue(msg)                                   # the alert is read aloud; the written layer then updates without a second sound
-    if spoke and not TEXT_ALERTS and str(old or "").isdigit():       # voice only: the written layer is refreshed in place, no new message, no sound
-        r = tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(old), "text": text, "reply_markup": kbd}, quiet=True)
-        if r.get("ok") or "not modified" in str(r.get("description", "")): return
-    mid = raw_send(text, kbd, silent=bool(spoke))
-    if mid:
-        kv_set("alert_mid", mid)
-        if old:
-            try: tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)})
-            except Exception: pass
-        _repost_display()
-        janitor()
+    """Compatibility wrapper: alert events never create or edit Telegram text messages."""
+    voice_enqueue(msg)
 
 def send_alert(msg, kb=None, mode=None, layer=None):
     ctx = getattr(_L, "ctx", None)
     if PAPER["on"] and not str(msg).startswith("📝") and (layer or "alert") != "chat" and ctx != "chat": msg = "📝 PAPER · " + str(msg)
     layer = layer or ("chat" if ctx == "chat" else "out" if ctx == "out" else "alert")
     if layer == "chat" and SINGLE_SCREEN:
-        alert_layer(msg, kb)      # one-screen mode: notifications go to the Inbox, never as extra messages
+        # Ask-AI conversation output remains on its own text screen; alerts use voice only.
+        alert_layer(msg, kb)
     elif layer == "chat":
         track_chat(raw_send(msg, kb, mode))
-        voice_enqueue(msg)  # speak alerts even while the AI room is active
     elif layer == "out":
         show(msg, None if (kb and "keyboard" in kb) else (kb or nav_kb()), mode)
-        voice_enqueue(msg)  # command results/alerts are spoken while another command is running
-    else: alert_layer(msg, kb)  # alert layer already queues its own voice note
+    else:
+        alert_layer(msg, kb)
 
 def reset_display_layers():
     """Recreate the three persistent Telegram layers in the correct top-to-bottom order after a process restart."""
@@ -634,7 +599,7 @@ def sweep_chat(span=SWEEP_SPAN):
 
 _JAN = {"t": 0, "run": False}
 def janitor(delay=1.5):
-    """Keep exactly three messages on screen (Menu carrier, Alerts, Output): anything else the bot or you left behind is deleted.
+    """Keep the Menu carrier and active Output screen; voice notifications disappear after playback. Anything else the bot or you left behind is deleted.
     Runs a moment after every screen change, so outputs can never pile up. Chat-mode (Ask AI) messages are kept until Clear chat."""
     if _JAN["run"]: return
     _JAN["run"] = True
@@ -684,24 +649,12 @@ def pager_kb(kb, i, n):
     return _cap_keyboard({"inline_keyboard": rows}, 20)
 
 def _decorate(text, kb):
-    """Output view: badge for held alerts, plus Inbox / YES-NO buttons above the screen's own buttons."""
-    un = int(STATE.get("unread", 0) or 0); pr = prop_row()
-    if un: text = f"📥 {un} new · latest: {STATE.get('last_label', '🔔 Alert')}\n" + text
-    if kb is None or (isinstance(kb, dict) and "inline_keyboard" in kb):
-        top = ([pr] if pr else []) + ([[{"text": f"📥 Inbox ({un})", "callback_data": "ci:open"}]] if un else [])
-        if top: kb = {"inline_keyboard": top + list((kb or {}).get("inline_keyboard", []))}
+    """Keep the output layer clean; notifications are delivered only as disappearing voice notes."""
     return text, _cap_keyboard(kb, 20)
 
-def inbox_view():
-    text, page, n = _alert_text(_ring_get(), STATE.get("inbox_page", 0)); STATE["inbox_page"] = page
-    row = []
-    if n > 1: row += [{"text": "◀" if page < n - 1 else "·", "callback_data": f"ip:{min(page + 1, n - 1)}"}, {"text": f"{page + 1}/{n}", "callback_data": f"ip:{page}"}, {"text": "▶" if page > 0 else "·", "callback_data": f"ip:{max(page - 1, 0)}"}]
-    pr = prop_row(); ch = bool(STATE.get("chat_mode"))
-    last = [{"text": "↩ Back to AI" if ch else "↩ Back", "callback_data": "ci:back"}] + ([{"text": "🚪 Exit AI", "callback_data": "chat:exit"}] if ch else [{"text": "🚪 Exit · Menu", "callback_data": "x:exit"}]) + [{"text": "🗑 Clear", "callback_data": "al:clear"}]
-    return text.replace("🔔 ALERTS", "📥 INBOX", 1), {"inline_keyboard": ([pr] if pr else []) + ([row] if row else []) + [last]}
 
 def screen_render(transient=None):
-    """Draw the active view (output / AI room / inbox) into the ONE screen message."""
+    """Draw the active output or AI conversation view into the ONE screen message."""
     with _LAYER_LOCK:
         v = STATE.get("view", "out")
         if v == "inbox": t, kb = inbox_view(); mode = None
@@ -850,7 +803,7 @@ def work_end(w):
         w["done"] = True
         last = STATE.get("disp_last")
         if last and last.get("text") and not str(last["text"]).startswith("⏳"): _display_write(last["text"], last.get("kb"), last.get("mode"))
-        else: _display_write(f"✅ {w['label']} done. Details are in the Alerts layer above.", with_exit(nav_kb()), None)
+        else: _display_write(f"✅ {w['label']} done. A voice notification was sent.", with_exit(nav_kb()), None)
 
 def inline(rows): return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in r] for r in rows]}
 
@@ -4634,7 +4587,7 @@ def alert_label(msg):
     return "🔔 Alert"
 
 def chat_notice():
-    try: chat_layer(text="🔒 ASK AI IS ACTIVE\nEvery other command and button is off. Type to the AIs, or press 🚪 Exit (or 💬 Ask AI) to leave.\n" + (f"📥 {STATE.get('unread', 0)} unread alert(s) are waiting in the inbox." if STATE.get("unread") else ""))
+    try: chat_layer(text="🔒 ASK AI IS ACTIVE\nEvery other command and button is off. Type to the AIs, or press 🚪 Exit (or 💬 Ask AI) to leave.")
     except Exception as e: log(f"chat notice: {e}")
 
 def chat_view():
@@ -4650,11 +4603,10 @@ def chat_view():
     body = (f"You: {q[:90]}\n\n" if q else "") + (f"{name}\n" if name else "") + text[:900]
     row = []
     if n > 1: row += [{"text": "◀" if i > 0 else "·", "callback_data": f"cp:{max(i - 1, 0)}"}, {"text": f"{i + 1}/{n}", "callback_data": f"cp:{i}"}, {"text": "▶" if i < n - 1 else "·", "callback_data": f"cp:{min(i + 1, n - 1)}"}]
-    ibtn = {"text": f"📥 Inbox ({un})" if un else "📥 Inbox", "callback_data": "ci:open"}
     pr = prop_row()
-    kb = {"inline_keyboard": ([pr] if pr else []) + ([row] if row else []) + [[ibtn, {"text": "🧹 Clear", "callback_data": "chat:new"}], [{"text": "📋 Menu", "callback_data": "m:main"}, {"text": "🚪 Exit", "callback_data": "x:exit"}]]}
+    kb = {"inline_keyboard": ([pr] if pr else []) + ([row] if row else []) + [[{"text": "🧹 Clear", "callback_data": "chat:new"}], [{"text": "📋 Menu", "callback_data": "m:main"}, {"text": "🚪 Exit", "callback_data": "x:exit"}]]}
     pend = " · ⚠️ trade proposal waiting" if prop_pending() else ""
-    return f"💬 AI ROOM" + (f" · {i + 1}/{n}" if n > 1 else "") + (f"\n📥 {un} new · latest: {STATE.get('last_label', '🔔 Alert')}{pend}" if un else "") + "\n" + body, kb
+    return f"💬 AI ROOM" + (f" · {i + 1}/{n}" if n > 1 else "") + pend + "\n" + body, kb
 
 def chat_layer(repost=False, text=None):
     if SINGLE_SCREEN:
@@ -4691,7 +4643,7 @@ def chat_exit():
     with _LAYER_LOCK:
         old = kv_get("chat_mid"); kv_set("chat_mid", "")
         if str(old or "").isdigit(): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
-        if had: _resend_alerts(); _repost_display()          # the held alerts are on the Alerts layer again, in order
+        if had: _resend_alerts(); _repost_display()          # the held alerts are on the voice notification again, in order
 
 def db_view():
     """What the AIs can see of the bot's database: positions, recent trades, results per strategy, today's plan."""
@@ -4752,11 +4704,11 @@ def trade_text(tc, raw=""):
                     x = entry_timing(sym, None, force=True); verdict, why, n_ = trend_check(sym, x)
                     send_alert(f"🧠 AI opinion for {coin}/USDT: {verdict} ({n_}/3 responses).\n{why}\nYour explicit BUY overrides AI disagreement; falling-knife and overbought protections still apply. Requested ceiling: {'auto-sized' if v is None else f'${v:g}'}.", layer="alert")
                     _L.approved = True
-                try: note = ("✅ Order sent. Result is in the Alerts layer." if execute_manual_buy(sym, v) else "⛔ Not bought. Reason is in the Alerts layer.")
+                try: note = ("✅ Order sent. A voice notification was sent." if execute_manual_buy(sym, v) else "⛔ Not bought. Reason is in the voice notification.")
                 finally: _L.approved = False
         else:
             if not any(p["symbol"] == sym for p in get_positions()): note = f"You hold no {coin} position."
-            else: sell_command(f"{coin} {amt}" if amt else coin); note = "Sell request sent. Result is in the Alerts layer." if amt else "Pick the amount on the Output layer."
+            else: sell_command(f"{coin} {amt}" if amt else coin); note = "Sell request sent. A voice notification was sent." if amt else "Pick the amount on the Output layer."
     except StopIteration as e: note = str(e)
     except Exception as e:
         note = f"❌ {act.upper()} {coin} not executed: {str(e)[:160]}"; send_alert(note, layer="out")
@@ -5335,7 +5287,7 @@ CFG = {   # key: (label, global name, step, min, max, type)
     "vb": ("Verdict-BUY strategy", "STRATEGY_VERDICT", 0, 0, 1, bool), "council": ("Daily AI strategy vote (2 of 3)", "STRATEGY_COUNCIL", 0, 0, 1, bool),
     "vblock": ("Block SELL / falling knife / overbought", "VERDICT_BLOCK", 0, 0, 1, bool), "vexit": ("Sell auto positions on those verdicts", "VERDICT_EXIT", 0, 0, 1, bool),
     "moauto": ("Momentum auto-buy", "MOMENTUM_AUTO_BUY", 0, 0, 1, bool), "learn": ("AI learns from losses", "LEARN", 0, 0, 1, bool),
-    "voice": ("Voice alerts (spoken)", "VOICE_ALERTS", 0, 0, 1, bool), "textal": ("Text alerts (written)", "TEXT_ALERTS", 0, 0, 1, bool),
+    "voice": ("Voice alerts (spoken)", "VOICE_ALERTS", 0, 0, 1, bool),
     "hourly": ("Hourly balance notice", "HOURLY_BALANCE", 0, 0, 1, bool),
     "mpd": ("Momentum buys per day", "MOMENTUM_MAX_PER_DAY", 1, 1, 6, int), "rs": ("Beat BTC by % (4h)", "MOMENTUM_RS_MIN_PCT", 0.5, 0.0, 5.0, float),
     "mscore": ("Momentum min score", "MOMENTUM_MIN_SCORE", 5, 50, 80, int), "min24": ("Min 24h gain %", "MIN_24H", 0.25, 0.5, 3.0, float),
@@ -6384,7 +6336,7 @@ def handle_command(txt):
             send_alert(f"⏳ DCA requested for {coin}. Calculating the add-on amount from available USDT, position room and portfolio risk limits…", layer="alert")
             try:
                 ok = execute_manual_buy(f"{coin}/USDT", None)
-                if not ok: send_alert(f"⛔ DCA for {coin} was not placed; see the Alerts layer for the safety/risk reason.", layer="out")
+                if not ok: send_alert(f"⛔ DCA for {coin} was not placed; listen to the voice notification for the safety/risk reason.", layer="out")
             except Exception as e:
                 send_alert(f"❌ DCA {coin} not executed: {str(e)[:180]}", layer="out")
     elif cmd == "/momentum": show(momentum_text(), momentum_kb())
@@ -6501,7 +6453,9 @@ def exit_all(use=None):
 def handle_callback(data, mid=None):
     if data in ("x:exit", "chat:exit") or (STATE.get("chat_mode") and data in ("m:main", "m:menu")):
         exit_all(); return
-    if STATE.get("chat_mode") and not (data.startswith(("chat:", "cp:", "ci:", "ip:")) or (SINGLE_SCREEN and data == "al:clear")):
+    if data.startswith(("ci:", "ip:", "ap:")) or data == "al:clear":
+        return  # legacy alert-inbox controls are disabled; alerts are voice-only.
+    if STATE.get("chat_mode") and not data.startswith(("chat:", "cp:")):
         chat_notice(); return
     if SINGLE_SCREEN and (data.startswith("ci:") or data.startswith("ip:")):
         try:
@@ -6530,7 +6484,7 @@ def handle_callback(data, mid=None):
             chat_layer()
         except Exception as e: log(f"inbox: {e}")
         return
-    if data.startswith("ap:") and mid:                       # browse the Alerts layer (older / newer)
+    if data.startswith("ap:") and mid:                       # browse the voice notification (older / newer)
         try: alert_page(int(data[3:]), mid)
         except Exception as e: log(f"alert page: {e}")
         return
