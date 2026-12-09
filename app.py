@@ -1,4 +1,4 @@
-import os, re, json, math, html, time, sqlite3, requests, ccxt, threading, base64, queue
+import sys, os, re, json, math, html, time, sqlite3, requests, ccxt, threading, base64, queue
 
 def _eint(name, default):
     """Number settings from Render: a blank or wrong value falls back to the default instead of crashing the bot at start."""
@@ -224,6 +224,16 @@ def log(*a):
     try:
         lg = STATE.setdefault("logs", []); lg.append((time.time(), line[:200])); del lg[:-80]
     except Exception: pass
+def _swallow(e=None):
+    """V84: replaces silent 'except: pass'. Behaviour is unchanged (the error is still ignored) but it is written to the log once per place per 10 minutes."""
+    try:
+        f = sys._getframe(1); key = (f.f_code.co_name, f.f_lineno)
+        d = STATE.setdefault("swallow", {}); now = time.time(); rec = d.get(key) or [0, 0.0]
+        rec[0] += 1
+        if now - rec[1] < 600: d[key] = rec; return
+        rec[1] = now; d[key] = rec
+        log(f"ignored error in {key[0]}():{key[1]} ({type(e).__name__}: {str(e)[:90]}) x{rec[0]}")
+    except Exception: return
 _L = threading.local()
 ALERT_KEEP = 24                                          # alerts remembered (browse with ◀ Older / Newer ▶)
 PAGE_CHARS = _eint("PAGE_CHARS", "600")          # one output screen: at most this many characters ...
@@ -443,7 +453,7 @@ def alert_layer(msg, kb=None):
         kv_set("alert_mid", mid)
         if old:
             try: tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)})
-            except Exception: pass
+            except Exception as _e: _swallow(_e)
         _repost_display()
         janitor()
 
@@ -471,7 +481,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "83.2"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "84"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -489,11 +499,11 @@ def live_bal(block=True, max_age=20):
         bal = exchange.fetch_balance(); free = float((bal.get("free") or {}).get("USDT", 0) or 0)
         cv = sum(a * px for _, _, a, px in held_coins(bal)); tot = free + cv; r = _NGN.get("r")
         _LB["s"] = f"💰 ${tot:,.2f}" + (f" (₦{tot * r:,.0f})" if r else "") + f" · Cash ${free:,.2f}"; _LB["t"] = time.time()
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     return _LB["s"]
 
 def carrier_text():
-    try: return live_bal(True, 25) or KB_TEXT
+    try: return live_bal(False, 25) or KB_TEXT
     except Exception: return KB_TEXT
 def keyboard_alive():
     """Telegram removes the bottom keyboard when the message that carries it is deleted, so that message must stay.
@@ -573,7 +583,7 @@ def _stray_loop():
 
 def _note_mid(m):
     try: STATE["max_mid"] = max(int(STATE.get("max_mid") or 0), int(m))
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
 
 def _phone_safe_telegram(value):
     """Remove emoji presentation glyphs from Telegram text and button labels; keep ordinary letters, numbers and punctuation."""
@@ -585,17 +595,26 @@ def _phone_safe_telegram(value):
         return re.sub(r"[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]", "", value)
     return value
 
-def tg_api(method, body, quiet=False):
+def tg_api(method, body, quiet=False, _retry=True):
     if not TG_TOKEN: return {}
     try:
         body = _phone_safe_telegram(body)
-        r = _tg_http().post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=10)
+        try: r = _tg_http().post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=10)
+        except Exception:
+            if _retry and method in ("editMessageText", "deleteMessage", "answerCallbackQuery"):
+                time.sleep(0.4); return tg_api(method, body, quiet, False)       # V84: one quick retry so a network blip does not lose the screen update
+            raise
         try: data = r.json()
         except Exception: data = {}
+        if _retry and method in ("editMessageText", "deleteMessage") and (r.status_code == 429 or r.status_code >= 500):
+            wait = 1.0
+            try: wait = min(3.0, float((data.get("parameters") or {}).get("retry_after", 1)))
+            except Exception: pass
+            time.sleep(wait); return tg_api(method, body, quiet, False)
         if method == "sendMessage" and data.get("ok"):
             _note_mid((data.get("result") or {}).get("message_id"))
             try: STATE.setdefault("sent_ts", {})[int((data.get("result") or {}).get("message_id"))] = time.time()
-            except Exception: pass
+            except Exception as _e: _swallow(_e)
         if not quiet and (not r.ok or not data.get("ok")): log(f"TG {method} FAILED HTTP {r.status_code}: {data.get('description', r.text[:250])}")
         return data
     except Exception as e:
@@ -790,7 +809,7 @@ def show(text, kb=None, mode=None, mid=None, page=None):
     try:
         lb = live_bal(True)
         if lb and "Total:" not in text[:400] and not text.startswith("💰"): text = lb + "\n" + text
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     w = STATE.get("work")
     if w: w["done"] = True                         # a real result replaces the "working" text
     if kb is None: kb = nav_kb()                  # every output carries the navigation keys
@@ -879,12 +898,12 @@ def init_db():
     c.execute('''CREATE TABLE IF NOT EXISTS positions (symbol TEXT PRIMARY KEY, entry_price REAL, quantity REAL, stop_loss REAL, peak_price REAL, opened_at INTEGER, tp1_done INTEGER DEFAULT 0)''')
     for col, typ in [("tp1_done", "INTEGER DEFAULT 0"), ("tp1_price", "REAL"), ("trail_pct", "REAL"), ("kind", "TEXT DEFAULT 'pullback'"), ("entry_fee_usdt", "REAL DEFAULT 0"), ("entry_fee_estimated", "INTEGER DEFAULT 0")]:
         try: c.execute(f"ALTER TABLE positions ADD COLUMN {col} {typ}")
-        except Exception: pass
+        except Exception as _e: _swallow(_e)
     c.execute('''CREATE TABLE IF NOT EXISTS daily (day TEXT PRIMARY KEY, start_equity REAL, pnl REAL)''')
     c.execute('''CREATE TABLE IF NOT EXISTS trades (ts INTEGER, symbol TEXT, entry REAL, exit REAL, qty REAL, pnl REAL, reason TEXT)''')
     for col, typ in [("gross_pnl", "REAL DEFAULT 0"), ("entry_fee_usdt", "REAL DEFAULT 0"), ("exit_fee_usdt", "REAL DEFAULT 0"), ("fill_verified", "INTEGER DEFAULT 1"), ("fee_estimated", "INTEGER DEFAULT 0"), ("kind", "TEXT")]:
         try: c.execute(f"ALTER TABLE trades ADD COLUMN {col} {typ}")
-        except Exception: pass
+        except Exception as _e: _swallow(_e)
     c.execute('''CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)''')
     c.execute('''CREATE TABLE IF NOT EXISTS coins (base TEXT PRIMARY KEY, status TEXT, reason TEXT, price REAL, pct REAL, vol REAL, first_seen INTEGER, last_seen INTEGER)''')
     c.execute("CREATE TABLE IF NOT EXISTS coin_history (base TEXT NOT NULL, bucket INTEGER NOT NULL, price REAL, pct REAL, vol REAL, PRIMARY KEY(base,bucket))")
@@ -892,7 +911,7 @@ def init_db():
     c.execute("CREATE TABLE IF NOT EXISTS coin_watch (symbol TEXT PRIMARY KEY, status TEXT, reason TEXT, price REAL, change_pct REAL, rsi REAL, ma5 REAL, ma10 REAL, last_seen INTEGER, stopped_at INTEGER DEFAULT 0, dca_done INTEGER DEFAULT 0)")
     for col, typ in [("dca_done", "INTEGER DEFAULT 0"), ("last_dca_at", "INTEGER DEFAULT 0")]:
         try: c.execute(f"ALTER TABLE positions ADD COLUMN {col} {typ}")
-        except Exception: pass
+        except Exception as _e: _swallow(_e)
     c.execute("PRAGMA journal_mode=WAL")
     c.commit(); c.close()
     global BOT_PAUSED
@@ -963,9 +982,9 @@ def _snapshot(path):
         c = sqlite3.connect(tmp)
         try:     # the coin catalog and the downloaded ticker lists are rebuilt within minutes at start: keep them out of the backup (smaller, and no change every minute)
             try: c.execute("DELETE FROM coins")
-            except Exception: pass
+            except Exception as _e: _swallow(_e)
             try: c.execute("DELETE FROM kv WHERE k IN ('us_tickers','stock_tokens') OR k LIKE 'paper:us_tickers%' OR k LIKE 'paper:stock_tokens%'")
-            except Exception: pass
+            except Exception as _e: _swallow(_e)
             c.commit()
             import hashlib
             h = hashlib.sha1()      # hash of the CONTENT (not the file bytes), ignoring Telegram message ids, so only real changes cause a new commit
@@ -974,13 +993,13 @@ def _snapshot(path):
                     for r in c.execute(f"SELECT * FROM {t} ORDER BY 1"):
                         if t == "kv" and str(r[0]).startswith(("disp_", "alert_mid", "kb_")): continue
                         h.update(repr(tuple(r)).encode())
-                except Exception: pass
+                except Exception as _e: _swallow(_e)
             c.execute("VACUUM")
         finally: c.close()
         return gzip.compress(open(tmp, "rb").read(), 6, mtime=0), h.hexdigest()
     finally:
         try: os.remove(tmp)
-        except Exception: pass
+        except Exception as _e: _swallow(_e)
 
 def _db_files():
     out = {"sniper.db.gz": DB_PATH}
@@ -1016,10 +1035,10 @@ def db_boot():
             if exists and not ok:
                 bad = f"{path}.bad-{int(time.time())}"
                 try: os.replace(path, bad); log(f"DB damaged: kept as {bad}")
-                except Exception: pass
+                except Exception as _e: _swallow(_e)
                 for ext in ("-wal", "-shm"):
                     try: os.remove(path + ext)
-                    except Exception: pass
+                    except Exception as _e: _swallow(_e)
                 exists = False
             if exists and n > 3: _BK["checked"][name] = True            # a real, healthy local database
             if (not exists or n <= 3) and gh_on():
@@ -1036,17 +1055,17 @@ def db_boot():
                         os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
                         for ext in ("", "-wal", "-shm"):
                             try: os.remove(path + ext)
-                            except Exception: pass
+                            except Exception as _e: _swallow(_e)
                         os.replace(tmp, path); _BK["restored"] += f"{name} ({n2} rows) "; log(f"DB restored from GitHub backup: {name}")
                     else:
                         try: os.remove(tmp)
-                        except Exception: pass
+                        except Exception as _e: _swallow(_e)
         except Exception as e: log(f"db_boot {name}: {str(e)[:100]}")
     try: init_db()
     except Exception as e:
         log(f"init_db failed ({e}); starting with a fresh database")
         try: os.replace(DB_PATH, f"{DB_PATH}.bad-{int(time.time())}")
-        except Exception: pass
+        except Exception as _e: _swallow(_e)
         init_db()
 
 def _backup_loop():
@@ -1080,7 +1099,7 @@ def backup_soon(delay=6):
             except Exception as e: log(f"backup_soon: {str(e)[:80]}")
             finally: STATE["bk_pending"] = False
         threading.Thread(target=go, daemon=True).start()
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
 # ---------------- PAPER MODE (virtual money, real prices, same strategy code) ----------------
 PAPER_START_USDT = max(10.0, _efloat("PAPER_START_USDT", "100"))
 PAPER_SLIPPAGE_PCT = max(0.0, _efloat("PAPER_SLIPPAGE_PCT", "0.05"))   # every simulated market fill is this much worse than the quote
@@ -1219,9 +1238,10 @@ def log_trade(sym, entry, px, qty, pnl, reason, gross_pnl=None, entry_fee_usdt=0
                pnl + entry_fee_usdt + exit_fee_usdt if gross_pnl is None else gross_pnl,
                entry_fee_usdt, exit_fee_usdt, int(bool(fill_verified)), int(bool(fee_estimated)), kind))
     c.commit(); c.close()
+    backup_soon(10)
     if pnl < 0 and LEARN and (GROQ_KEY or GEMINI_KEY):
         try: threading.Thread(target=_lesson_bg, args=(sym, entry, px, pnl, reason), daemon=True).start()
-        except Exception: pass
+        except Exception as _e: _swallow(_e)
 def get_positions():
     c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM positions")]; c.close(); return rows
 
@@ -1241,6 +1261,7 @@ def add_position(sym, entry, qty, sl, tp1_price=None, trail_pct=None, kind="pull
                  entry_fee_estimated=MAX(COALESCE(positions.entry_fee_estimated,0),COALESCE(excluded.entry_fee_estimated,0))""",
               (sym, entry, qty, sl, entry, int(time.time()), tp1_price, trail_pct, kind, entry_fee_usdt, int(bool(entry_fee_estimated))))
     c.commit(); c.close()
+    backup_soon(10)
     try: watch_coin(sym, "HELD", "Open position")
     except Exception as e: log(f"watch position {sym}: {e}")
 
@@ -1249,6 +1270,7 @@ def update_position(sym, **kw):
     c = conn(); c.execute(f"UPDATE positions SET {','.join(k+'=?' for k in kw)} WHERE symbol=?", (*kw.values(), sym)); c.commit(); c.close()
 def remove_position(sym, reason=""):
     c = conn(); c.execute("DELETE FROM positions WHERE symbol=?", (sym,)); c.commit(); c.close()
+    backup_soon(10)
 def today(): return time.strftime("%Y-%m-%d", time.gmtime())
 
 def _ticker_mark(sym):
@@ -1287,7 +1309,7 @@ def _asset_usdt_price(coin):
             px = _ticker_mark(sym)
             if sym.endswith("/USDC"):
                 try: px *= _ticker_mark("USDC/USDT")
-                except Exception: pass  # conservative peg approximation for USDC
+                except Exception as _e: _swallow(_e)  # conservative peg approximation for USDC
             return px
         except Exception as e: last_error = e
     cross = f"{coin}/BTC"
@@ -1341,7 +1363,7 @@ def daily_row():
                 send_alert(f"✅ Daily equity baseline recovered at ${start:.2f}; protection starts from this valuation. If the database was reset, earlier intraday PnL cannot be reconstructed.", layer="alert")
             STATE["daily_equity_alert"] = False
             try: kv_set("daily_equity_alert", "0")
-            except Exception: pass
+            except Exception as _e: _swallow(_e)
     c = conn(); r = c.execute("SELECT * FROM daily WHERE day=?", (today(),)).fetchone()
     out = dict(r) if r else {"day": today(), "start_equity": None, "pnl": 0.0}
     c.close(); return out
@@ -1407,7 +1429,7 @@ def daily_loss_allowed():
         if not STATE.get('daily_equity_alert'):
             STATE['daily_equity_alert'] = True
             try: kv_set("daily_equity_alert", "1")
-            except Exception: pass
+            except Exception as _e: _swallow(_e)
             cause = STATE.get("equity_error") or "account balance or market price unavailable"
             send_alert(f"⚠️ Daily loss protection: starting equity is unavailable; new buys are blocked. Cause: {str(cause)[:160]}", layer="alert")
         return False
@@ -1676,7 +1698,7 @@ def coin_brief(sym, t=None, extra=""):
     L.append("BTC " + (f"RSI {bt[0]:.0f}, 1h {bt[1]:+.1f}%, filter {'BLOCKING' if STATE.get('btc_blocked') else 'ok'}" if bt else "no data"))
     try:
         d = daily_row(); L.append(f"ACCOUNT open {len(get_positions())}/{MAX_OPEN_POSITIONS}, today PnL ${d['pnl']:+.2f}, stop {STOP_LOSS_PCT}%, risk {RISK_PER_TRADE_PCT}%/trade")
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     if extra: L.append(extra)
     L.append("BOT TRACK RECORD " + performance_brief()); L.append("LESSONS FROM PAST LOSSES " + lessons_brief())
     return "\n".join(L)
@@ -1704,7 +1726,7 @@ def _decide(kind, sym, brief):
         v = STATE.setdefault("votes", []); v.append((time.time(), sym, final, why[:200])); del v[:-10]
         if final == "BUY":
             try: kv_set(f"brief:{sym}", brief[:1500])
-            except Exception: pass
+            except Exception as _e: _swallow(_e)
         return final, why
     except Exception as e:
         log(f"AI ERR: {e}"); return "SKIP", "AI unavailable"
@@ -1745,7 +1767,7 @@ def cancel_orders(sym):
             for o in exchange.fetch_open_orders(sym, params={'trigger': True} if trig else {}):
                 try: exchange.cancel_order(o['id'], sym, {'trigger': True} if trig else {})
                 except Exception as e: log(f"cancel err {sym}: {e}")
-        except Exception: pass
+        except Exception as _e: _swallow(_e)
 
 def place_stop(sym, qty, price):
     try:
@@ -1806,7 +1828,7 @@ def order_fee_usdt(order, sym, price, filled, with_meta=False):
                 order = {**order, **fresh}
                 if not order.get('fees') and prior_fees: order['fees'] = prior_fees
                 if not order.get('fee') and prior_fee: order['fee'] = prior_fee
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     fees = ([order.get('fee')] if order.get('fee') else []) + list(order.get('fees') or [])
     total = 0.0; found = False; base, quote = sym.split('/')[:2]
     for fee in fees:
@@ -1981,15 +2003,15 @@ def _clear_price_technical_caches():
     """Clear price/technical data only; preserve settings, positions and coin filters."""
     for name in ("_VC", "_ENTRY_TIMING_CACHE", "_MA_LAST", "_ADV", "_TF4"):
         try: globals()[name].clear()
-        except Exception: pass
+        except Exception as _e: _swallow(_e)
     try: _TICKS["t"] = 0; _TICKS["d"] = {}
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     try: _CAT["t"] = 0.0
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     for key in ("mk", "mk_stats", "momentum", "monitor", "gate_rows", "best"):
         STATE.pop(key, None)
     try: _SNAP["t"] = 0
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     # Rebuild through the existing classifier; stock and top-token safeguards are retained.
     try: token_universe(True)
     except Exception as e: log(f"price/technical refresh: {str(e)[:100]}")
@@ -2129,7 +2151,7 @@ def cg_hit(resp=None, minutes=15):
     wait = minutes * 60
     try:
         if resp is not None and resp.headers.get("Retry-After"): wait = max(wait, int(float(resp.headers["Retry-After"])))
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     _CG["until"] = time.time() + wait
 
 def refresh_stock_tokens():
@@ -2219,7 +2241,7 @@ def why_text(coin):
     try:
         m = exchange.markets.get(f"{b}/USDT") or {}; info = m.get("info") or {}
         L.append("Bitget market info: " + ", ".join(f"{k}={str(v)[:14]}" for k, v in list(info.items())[:14]))
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     return "\n".join(L)
 
 _FLAT = {}
@@ -2234,7 +2256,7 @@ def weekend_flat(sym):
 def _flat_loop():
     time.sleep(90)
     try: _FLAT.update(json.loads(kv_get("flat_cache", "{}") or "{}"))
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     while True:
         todo = []
         try:
@@ -2277,7 +2299,7 @@ def _rlower():
         if _RLOW["n"] != n:
             _RLOW["s"] = {str((v.get("info") or {}).get("baseCoin") or "").upper() for v in mk.values() if re.fullmatch(r"r[A-Z0-9]{1,14}", str((v.get("info") or {}).get("baseCoin") or ""))}
             _RLOW["n"] = n
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     return _RLOW["s"]
 
 def is_stock_token(base):
@@ -2288,7 +2310,7 @@ def is_stock_token(base):
     if b in STOCK_EXTRA or b in _STOCK_KNOWN or b in _kv_set_of("stock_block") or b in _kv_set_of("stock_auto"): return True      # /block COIN marks a stock the bot missed
     try:
         if b in _stock_live(): return True
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     if len(b) >= 3 and b[0] == "R" and b not in _REAL_R_COINS and b in _CUR["nochain"]: return True     # R-prefixed and no blockchain at all = Bitget stock token
     if len(b) >= 2 and b[0] == "R" and b not in _REAL_R_COINS:
         p = b[1:]
@@ -2324,7 +2346,7 @@ def place_market_buy(sym, spend):
     try:
         o = exchange.create_market_buy_order(sym, quote, {'createMarketBuyOrderRequiresPrice': False})
         try: o["_quote"] = quote
-        except Exception: pass
+        except Exception as _e: _swallow(_e)
         return o
     except Exception as e:
         if _unified_only_error(e):
@@ -2479,7 +2501,7 @@ def _verify_stops_locked():
     for p in get_positions():
         try:
             if totals is not None and float(totals.get(p['symbol'].split('/')[0], 0) or 0) * float(p['entry_price']) < 1.0: continue   # coins already gone: reconciliation handles it
-        except Exception: pass
+        except Exception as _e: _swallow(_e)
         ensure_stop(p)
 
 # ---------------- MANAGE OPEN POSITIONS ----------------
@@ -2551,6 +2573,31 @@ def manage_positions():
     # Price reads and iteration must not monopolise the order lock; exits and stop changes lock locally.
     return _manage_positions_locked()
 
+MAX_HOLD_HOURS = _efloat("MAX_HOLD_HOURS", "72")            # bot-managed positions older than this are sold (0 = off)
+CRASH_GUARD_PCT = _efloat("CRASH_GUARD_PCT", "6")           # sell when price falls this % from its highest price of the last CRASH_WINDOW_MIN minutes (0 = off)
+CRASH_WINDOW_MIN = _efloat("CRASH_WINDOW_MIN", "15")
+RSI_EXIT_LEVEL = _efloat("RSI_EXIT_LEVEL", "85")            # sell when the 1h RSI reaches this (0 = off)
+
+def _safety_exit(p, sym, price):
+    """Crash guard, max holding time and RSI exit. Only for bot-managed positions (never manual/adopted). Returns the exit reason or None."""
+    now = time.time()
+    h = STATE.setdefault("px_hist", {}).setdefault(sym, [])
+    h.append((now, float(price))); cut = now - max(1.0, CRASH_WINDOW_MIN) * 60
+    while h and h[0][0] < cut: h.pop(0)
+    if CRASH_GUARD_PCT > 0 and len(h) >= 2:
+        hi = max(x[1] for x in h)
+        if hi > 0 and price <= hi * (1 - CRASH_GUARD_PCT / 100): STATE["px_hist"].pop(sym, None); return f"CRASH GUARD (-{(1 - price / hi) * 100:.1f}% in {CRASH_WINDOW_MIN:g} min)"
+    try: opened = float(p.get("opened_at") or 0)
+    except Exception: opened = 0
+    if MAX_HOLD_HOURS > 0 and opened > 0 and now - opened >= MAX_HOLD_HOURS * 3600: return f"MAX HOLD TIME ({MAX_HOLD_HOURS:g}h)"
+    if RSI_EXIT_LEVEL > 0 and now - STATE.setdefault("rsi_chk", {}).get(sym, 0) >= 300:
+        STATE["rsi_chk"][sym] = now
+        try:
+            rsi = entry_timing(sym, None).get("rsi")
+            if rsi is not None and float(rsi) >= RSI_EXIT_LEVEL: return f"RSI EXIT (1h RSI {float(rsi):.0f})"
+        except Exception as e: log(f"rsi exit check {sym}: {str(e)[:80]}")
+    return None
+
 def _manage_positions_locked():
     pos = get_positions()
     if not pos: return
@@ -2597,7 +2644,10 @@ def _manage_positions_locked():
 
             # Hard stop first, then trailing stop.
             if price <= p['stop_loss']: exit_position(p, price, "STOP")
-            elif price <= trail: exit_position(p, price, "TRAILING EXIT")
+            else:
+                why_ = _safety_exit(p, sym, price) if str(p.get('kind') or 'manual').lower() not in ('manual', 'adopted') else None
+                if why_: exit_position(p, price, why_)
+                elif price <= trail: exit_position(p, price, "TRAILING EXIT")
         except Exception as e: log(f"Manage error {sym}: {e}"); note_error("manage", e)
 
 # ---------------- PULLBACK GATE ----------------
@@ -3089,7 +3139,7 @@ def trend_check(sym, x):
     voices = chat_voices(); res = {}
     base = sym.split("/")[0]; facts = ""
     try: facts = coin_facts(base)
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     try: indicators = screen_pack(sym, x)
     except Exception as e: indicators = f"LIVE INDICATORS: price={x.get('price')}; RSI 1H={x.get('rsi')}; MA5={x.get('ma5')}; MA10={x.get('ma10')}; 24H change={x.get('change24')}% (extra data failed: {str(e)[:50]})"
     prompt = ("Assess this user's requested spot-crypto MANUAL BUY using exactly 10 criteria, grouped as seven CORE criteria (1-7) and three ADDITIONAL criteria (8-10). Score each 1 (pass) or 0 (fail), with evidence: "
@@ -3157,7 +3207,7 @@ def prop_answer(yes, pid):
         try:
             x = entry_timing(sym, None, force=True); fl = verdict_flag(x, x.get("change24"))
             if fl: send_alert(f"⛔ {coin} dropped: it is now {fl}. Nothing bought.", layer="alert"); return
-        except Exception: pass
+        except Exception as _e: _swallow(_e)
     send_alert(f"✅ YES: buying {coin} now…", layer="alert")
     _L.ctx = "scan"; _L.only = sym
     try:
@@ -3170,7 +3220,7 @@ def prop_answer(yes, pid):
             if not _bought(sym):
                 for fn in (scan_and_buy, scan_and_buy_momentum, scan_new_strategies):      # the exact strategy may not fire again: let any strategy take the approved coin
                     try: STATE["newstrat_last"] = 0; fn()
-                    except Exception: pass
+                    except Exception as _e: _swallow(_e)
                     if _bought(sym): break
             STATE.get("approved", {}).pop(sym, None)
         if not _bought(sym): send_alert(f"⚠️ {coin}: approved, but it no longer meets the buying rules (or funds / limits stop it). Nothing bought.", layer="alert")
@@ -3405,7 +3455,7 @@ def benched_kinds():
             rows = [r[0] for r in c.execute("SELECT pnl FROM trades WHERE kind=? ORDER BY ts DESC LIMIT 10", (k,)).fetchall()]
             if len(rows) >= 5 and sum(rows) < 0: out[k] = round(sum(rows), 2)
         c.close()
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     return out
 
 def plan_gens():
@@ -3432,7 +3482,7 @@ def market_summary():
             d, _ = coin_verdict((_MA_LAST.get(b) or (0, {}))[1], c)
             if d: cnt[d] += 1
         ms.update(cnt); L.append(f"Verdicts on the 80 most traded coins: " + ", ".join(f"{k} {v}" for k, v in cnt.items()))
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     bt = STATE.get("btc"); L.append("BTC: " + (f"RSI {bt[0]:.0f}, 1h {bt[1]:+.1f}%, filter {'BLOCKING' if STATE.get('btc_blocked') else 'ok'}" if bt else "no data"))
     L.append("Bot track record: " + performance_brief()); L.append("Lessons: " + lessons_brief())
     return "\n".join(L)
@@ -3546,7 +3596,7 @@ def _adopt_untracked_locked():
                     q = min(need, t['amount']); cost += q * t['price']; need -= q
                     if need <= 1e-12: break
                 if need <= amount * 0.05 and amount - need > 0: entry = cost / (amount - need)
-            except Exception: pass
+            except Exception as _e: _swallow(_e)
             sl = min(entry, price) * (1 - STOP_LOSS_PCT / 100)
             add_position(sym, entry, amount, sl, kind="adopted"); ensure_stop(next((p for p in get_positions() if p["symbol"] == sym), {"symbol": sym, "quantity": amount, "stop_loss": sl})); adopted.append(f"{coin}@{entry:.6g}")
         if adopted: send_alert("🔄 Now tracking with a stop: " + ", ".join(adopted), layer="alert")
@@ -3613,13 +3663,13 @@ def ath_atl(sym):
             try:
                 value = float(info.get(key) or ticker.get(key) or 0)
                 if value > 0: ath = value; break
-            except Exception: pass
+            except Exception as _e: _swallow(_e)
         for key in ("atl", "allTimeLow", "all_time_low", "lowestPriceAllTime", "minPriceAllTime"):
             try:
                 value = float(info.get(key) or ticker.get(key) or 0)
                 if value > 0: atl = value; break
-            except Exception: pass
-    except Exception: pass
+            except Exception as _e: _swallow(_e)
+    except Exception as _e: _swallow(_e)
     # If the exchange ticker has no all-time fields, page through daily candles from the market's listing date.
     if ath is None or atl is None:
         try:
@@ -4086,7 +4136,7 @@ def model_for(slot, default=""):
 def set_model(slot, model):
     STATE.setdefault("models", {})[slot] = model
     try: kv_set(f"model:{slot}", model)
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
 
 def _current_models(slot):
     cur = model_for(slot, "")
@@ -4327,7 +4377,7 @@ def ai_probe():
         with CtxPool(max_workers=len(voices)) as ex: list(ex.map(one, voices))
     if GROQ_KEY:
         try: _buy_primary("Reply with the single word OK", 15)      # tests the primary alone so its health stays honest
-        except Exception: pass
+        except Exception as _e: _swallow(_e)
 
 def recent_errors(n=5, minutes=30):
     cut = time.time() - minutes * 60
@@ -4354,7 +4404,7 @@ def system_snapshot():
     try:
         c = conn(); tr = [dict(r) for r in c.execute("SELECT * FROM trades ORDER BY ts DESC LIMIT 3")]; c.close()
         if tr: L.append("LAST TRADES " + "; ".join(f"{t['symbol']} {t['pnl']:+.2f} ({t['reason']})" for t in tr))
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     bt = STATE.get("btc")
     L.append("BTC FILTER " + (f"RSI {bt[0]:.0f}, 1h {bt[1]:+.1f}%, {'BLOCKING buys' if STATE['btc_blocked'] else 'ok'}" if bt else "no data yet"))
     sc = STATE.get("scan") or {}
@@ -4390,7 +4440,7 @@ def system_snapshot():
     try:
         ring = json.loads(kv_get("alert_ring", "[]") or "[]")[-3:]
         if ring: L.append("LAST ALERTS " + " | ".join(x.replace("\n", " ")[:90] for x in ring))
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     return "\n".join(L)
 
 _SNAP = {"t": 0, "s": ""}
@@ -4739,7 +4789,7 @@ def db_view():
         c.close(); L.append("DB results by strategy: " + ("; ".join(st) or "no closed trades yet"))
     except Exception as e: L.append(f"DB read problem: {str(e)[:60]}")
     try: L.append("Today's strategies: " + " ".join(plan_text().split("\n")[:1])[:200])
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     ms = STATE.get("mk_stats")
     if ms: L.append(f"Market: {str(ms)[:300]}")
     return "\n".join(L)
@@ -4807,7 +4857,7 @@ def chat_room(text):
               "If a safe system fix would help, end with a line 'ACTION: NAME' using only: " + ", ".join(SAFE_ACTIONS) + ". Otherwise add no ACTION line.\n"
               f"{ARCH_KNOWLEDGE}\nLIVE SNAPSHOT:\n{snapshot_cached()}\n{db_view()}" + (f"\nCOINS ASKED ABOUT (live):\n{facts}" if facts else ""))
     try: tg_api("sendChatAction", {"chat_id": TG_CHAT_ID, "action": "typing"})
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     hist = STATE.setdefault("chat_h", {})
     def ask(name, fn):
         t0 = time.time()
@@ -5419,21 +5469,21 @@ def apply_settings():
             for k_, old_, new_ in (("sl", "1.5", "4"), ("tp1", "2.5", "5"), ("trail", "1.0", "2.5")):
                 if kv_get("cfg:" + k_) in (None, old_, str(float(old_)), "1"): kv_set("cfg:" + k_, new_)
             kv_set("mig_v73", "1")
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     try:
         if kv_get("mig_v82") != "1":               # V82: stop 5%, trailing stop 8% (TP1 is gone); old take-profit settings are dropped
             kv_set("cfg:sl", "5"); kv_set("cfg:trail", "8")
             kv_set("mig_v82", "1")
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     try:
         if kv_get("mig_maxpos20") != "1":          # one-time: raise the saved limit to 20 (you can lower it again in Setting > Position Limits)
             kv_set("cfg:maxpos", "20"); kv_set("mig_maxpos20", "1")
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     try:
         if kv_get("mig_newauto_default_v1") != "1":
             if os.getenv("NEW_AUTO_BUY") is None: kv_set("cfg:nab", "1")
             kv_set("mig_newauto_default_v1", "1")
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     for k, (lab, name, step, lo, hi, typ) in CFG.items():
         raw = kv_get("cfg:" + k)
         if raw is None: continue
@@ -5441,7 +5491,7 @@ def apply_settings():
             v = (raw == "1") if typ is bool else typ(float(raw))
             if typ is not bool and not (lo <= v <= hi): continue
             globals()[name] = v
-        except Exception: pass
+        except Exception as _e: _swallow(_e)
     # AIs are only trade-screeners for user-requested fresh manual buys.
     globals()["STRATEGY_COUNCIL"] = False
     globals()["MOMENTUM_AI_GATE"] = False
@@ -5583,7 +5633,7 @@ def emergency_text():
         L.append(f"Stop {p['symbol'].split('/')[0]}: {'✅ on exchange' if ok else '⚠️ unverified' if ok is None else '🔴 MISSING'}")
     if not get_positions(): L.append("No open positions to protect.")
     try: L.append("Doctor: " + ("⚠️ abnormal, run AI Doctor" if abnormal() else "no abnormal condition"))
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     return "\n".join(L)
 
 def activity_text():
@@ -6018,19 +6068,19 @@ def coins_text():
     for k, v in sorted(st["reasons"].items(), key=lambda kv: -kv[1]): L.append(f"  • {k}: {v}")
     L.append(f"Tracked in database (all time): {st['db']} · delisted: {st['gone']} · new in 24h: {st['new24']}")
     try: _n = len(_us_live()); L.append("US stock-ticker list: " + (f"{_n} symbols, loaded {int((time.time() - _US_LIVE['t']) / 3600)}h ago" if _n else "NOT LOADED (stock detection is using the short built-in list only)"))
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     try:
         _sus = sorted(r[0] for r in _CAT["rows"] if r[0][:1] == "R" and r[0] not in _REAL_R_COINS)
         if _sus: L.append(f"R-coins still allowed ({len(_sus)}): " + ", ".join(_sus[:20]) + "\nAny of these a stock? Send /why COIN, or /block COIN")
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     try:
         _rn = sorted(b for b in _CUR["nochain"] if b.startswith("R") and b not in _REAL_R_COINS)
         L.append("Coin network list: " + (f"loaded {int((time.time() - _CUR['t']) / 3600)}h ago · {len(_CUR['nochain'])} coins without a chain · {len(_rn)} of them R-coins treated as stocks" if _CUR["t"] else "NOT LOADED yet"))
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     try:
         _a = sorted(_kv_set_of("stock_auto"))
         L.append(f"Stocks found by the bot itself (flat on weekends): {len(_a)}" + (" · " + ", ".join(_a[:12]) if _a else "") + f" · checked {sum(1 for v in _FLAT.values() if v)} flagged of {len(_FLAT)}")
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     L.append(f"Updated every {CATALOG_SECONDS}s · last {int(time.time() - _CAT['t'])}s ago")
     L.append(price_technical_reset_status())
     # Prospective manual-buy watch: monitor the full -60% to +3% 24H range; never an auto-buy signal.
@@ -6433,7 +6483,7 @@ def handle_command(txt):
             a_, d_ = _kv_set_of(add) | {coin}, _kv_set_of(drop) - {coin}
             kv_set(add, json.dumps(sorted(a_))); kv_set(drop, json.dumps(sorted(d_))); STATE["tok"] = None; _KVS.clear()
             try: token_universe(True)
-            except Exception: pass
+            except Exception as _e: _swallow(_e)
             show(f"✅ {coin} is now treated as " + ("a real crypto token (the bot may trade it)." if cmd == "/allow" else "a tokenized stock (the bot skips it)."), _BACK("system"), None)
     elif cmd == "/plan": show(plan_text(), _BACK("system"), None)
     elif cmd == "/why":
@@ -6620,8 +6670,12 @@ def _handle_callback(data, mid, use):
 def _bg(fn, *a):
     t = threading.Thread(target=fn, args=a, daemon=True); t.start(); return t
 
+def _slow_note(what, t0):
+    d = time.time() - t0
+    if d >= 4.0: log(f"SLOW {what}: {d:.1f}s")
+
 def _run_cmd_bg(text, mid=None, request_gen=None):
-    _L.ctx = "out"; w = None
+    _t0 = time.time(); _L.ctx = "out"; w = None
     try:
         request_gen = STATE.get("cancel_gen", 0) if request_gen is None else request_gen
         if request_gen != STATE.get("cancel_gen", 0): return  # superseded before its worker started
@@ -6647,19 +6701,20 @@ def _run_cmd_bg(text, mid=None, request_gen=None):
         try: work_end(w)
         except Exception as e: log(f"work end err: {e}")
         _L.ctx = None
-        if time.time() - STATE.get("kb_chk", 0) >= 30:        # the bottom keyboard is permanent: bring its carrier back if it was removed
+        _slow_note("command " + text[:24], _t0)
+        if time.time() - STATE.get("kb_chk", 0) >= 30:        # the bottom keyboard is permanent: bring its carrier back if it was removed (in the background, never delays the next answer)
             STATE["kb_chk"] = time.time()
-            try: restore_layers()
-            except Exception as e: log(f"keyboard check err: {e}")
+            _bg(restore_layers)
 
 def _run_cb_bg(data, mid, cbid=None, request_gen=None):
     if cbid: _bg(tg_api, "answerCallbackQuery", {"callback_query_id": cbid}, True)   # stops the spinner at once, in parallel with the work
     request_gen = STATE.get("cancel_gen", 0) if request_gen is None else request_gen
     if request_gen != STATE.get("cancel_gen", 0): return  # stale button press cannot overwrite a newer screen
     _L.ctx = "out"; _L.gen = request_gen
+    _t0 = time.time()
     try: handle_callback(data, mid)
     except Exception as e: log(f"bg cb err: {e}")
-    finally: _L.ctx = None
+    finally: _L.ctx = None; _slow_note("button " + str(data)[:24], _t0)
 
 def _telegram_sender_allowed(sender_id):
     # In private chats, TG_CHAT_ID itself identifies the owner. In groups, require TG_USER_ID.
@@ -6845,7 +6900,7 @@ def open_new_token(sym, spend, auto=False):
         except Exception as e: log(f"new-token stop {sym}: {e}")
         if auto:
             try: kv_set(f"newbuy:{today()}", int(kv_get(f"newbuy:{today()}", 0) or 0) + 1)
-            except Exception: pass
+            except Exception as _e: _swallow(_e)
     send_alert(f"🆕🟢 NEW-TOKEN BUY{' (auto)' if auto else ''}: {sym}\nSpent ${_spent(order, spend):.2f} (fee included) @ {px:.8g}\nStop {sl:.8g} (-{NEW_STOP_PCT:g}%) {'✅ verified' if stop_ok else '⚠️ verification pending'} · bot-managed trail {NEW_TRAIL_PCT:g}% (hard stop remains exchange-side)", layer="alert")
     return True
 
@@ -7004,14 +7059,14 @@ def supervisor():
         if HANG_RESTART and time.time() - STATE["hb_engine"] > 600:
             send_alert("🩺 Trading loop hung 10 min; restarting service.")
             try: kv_set("last_exit", "hang"); backup_now(True)
-            except Exception: pass
+            except Exception as _e: _swallow(_e)
             time.sleep(2); os._exit(1)
 
 def _mem_mb():
     try:
         for ln in open("/proc/self/status"):
             if ln.startswith("VmRSS:"): return int(ln.split()[1]) // 1024
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
     return 0
 
 def boot_check():
@@ -7026,7 +7081,7 @@ def boot_check():
 def _note_ping():
     STATE["last_ping"] = time.time(); STATE["pings"] = STATE.get("pings", 0) + 1
     try: STATE["ping_src"] = ("UptimeRobot" if "uptimerobot" in (_flask_request.headers.get("User-Agent", "").lower()) else "other") if _flask_request else "?"
-    except Exception: pass
+    except Exception as _e: _swallow(_e)
 
 @app.route('/')
 def home():
@@ -7047,9 +7102,9 @@ if __name__ == "__main__":
         _old_term = signal.getsignal(signal.SIGTERM)
         def _on_term(sig, frm):
             try: kv_set("run_flag", "0"); kv_set("last_exit", "term")
-            except Exception: pass
+            except Exception as _e: _swallow(_e)
             try: log("SIGTERM: final backup"); backup_now(True)
-            except Exception: pass
+            except Exception as _e: _swallow(_e)
             if callable(_old_term): _old_term(sig, frm)
             else: os._exit(0)
         signal.signal(signal.SIGTERM, _on_term)
