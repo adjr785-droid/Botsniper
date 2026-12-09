@@ -498,7 +498,7 @@ def live_bal(block=True, max_age=20):
     try:
         bal = exchange.fetch_balance(); free = float((bal.get("free") or {}).get("USDT", 0) or 0)
         cv = sum(a * px for _, _, a, px in held_coins(bal)); tot = free + cv; r = _NGN.get("r")
-        _LB["s"] = f"💰 ${tot:,.2f}" + (f" (₦{tot * r:,.0f})" if r else "") + f" · Cash ${free:,.2f}"; _LB["t"] = time.time()
+        _LB["s"] = f"💰 ${tot:,.2f}" + (f" (₦{tot * r:,.0f})" if r else "") + f" · Cash ${max(0.0, free - pending_rebuy_usdt()):,.2f}"; _LB["t"] = time.time()
     except Exception as _e: _swallow(_e)
     return _LB["s"]
 
@@ -1926,6 +1926,7 @@ def risk_position_budget(eq, free, stop_pct, risk_pct=RISK_PER_TRADE_PCT):
     """
     try:
         eq, free, stop_pct, risk_pct = map(float, (eq, free, stop_pct, risk_pct))
+        free = _usable_free(free)      # money pending for a buy-back is not available
         if not all(math.isfinite(x) for x in (eq, free, stop_pct, risk_pct)) or eq <= 0 or free <= 0 or stop_pct <= 0 or risk_pct <= 0:
             return 0.0
         risk_cash = min(eq * risk_pct / 100.0, _portfolio_risk_room(eq))
@@ -1950,6 +1951,7 @@ def bot_reserve_room(free_usdt):
     try:
         free = float(free_usdt)
         if not math.isfinite(free) or free < 0: return 0.0
+        free = _usable_free(free)      # pending buy-back money is not reserve
         bot_exposure = 0.0
         for pos in get_positions():
             if str(pos.get("kind") or "manual").lower() in ("manual", "adopted"):
@@ -1979,6 +1981,7 @@ def manual_reserve_room(free_usdt):
     try:
         free = float(free_usdt)
         if not math.isfinite(free) or free < 0: return 0.0
+        free = _usable_free(free)      # pending buy-back money is not reserve
         total_exposure = manual_exposure = 0.0
         for pos in get_positions():
             sym = pos.get("symbol")
@@ -2354,12 +2357,12 @@ def place_market_buy(sym, spend):
             raise UntradableError(f"{base} can't be bought through the bot's API: Bitget says your Classic account can't use the Unified Account API this coin needs (code 40084). Buy it in the Bitget app. The bot will skip it for {UNTRADABLE_DAYS} days.") from e
         raise
 
-def open_trade(sym, chg, rsi, reason):
+def open_trade(sym, chg, rsi, reason, rebuy=False):
     try: _pre_candles = exchange.fetch_ohlcv(sym, "1h", limit=55) or []      # public data: read before the order lock so buttons never wait for it
     except Exception: _pre_candles = None
     with EXEC_LOCK:
         # Final execution-time check: a stale scanner result must never bypass the regime router.
-        if not regime_allows("pullback"):
+        if not rebuy and not regime_allows("pullback"):
             _scan_note("pb_entry", f"blocked {sym}: market regime no longer permits pullback")
             return False
         if any(p["symbol"] == sym for p in get_positions()):
@@ -2388,6 +2391,9 @@ def open_trade(sym, chg, rsi, reason):
         except Exception as e: log(f"pullback sizing balance unavailable: {e}"); return False
         risk_budget = risk_position_budget(equity(), free, sl_pct, RISK_PER_TRADE_PCT)
         spend = math.floor(min(risk_budget, bot_reserve_room(free)) * 100) / 100
+        if rebuy:
+            _cap = _rebuy_pending_for(sym)
+            if _cap is not None: spend = math.floor(min(spend, _cap) * 100) / 100      # never more than the money that came out of the stop-loss
         if spend < MIN_ORDER_USDT: log("Not enough USDT after risk sizing and 20% bot-reserve allocation cap"); return False
         try: o = place_market_buy(sym, spend)
         except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
@@ -2520,6 +2526,7 @@ def exit_position(p, price, why, qty=None):
         log_trade(sym, p['entry_price'], px, filled, pnl, why, gross_pnl, entry_fee_alloc, exit_fee, True, fee_estimated or bool(p.get('entry_fee_estimated')), p.get('kind'))
         if pnl < 0 and why.startswith("STOP"):
             kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
+            _rebuy_note(sym, px, p['entry_price'], why, usdt=max(0.0, px * filled - exit_fee))
         if why.startswith(("STOP", "TRAILING")):
             try: watch_coin(sym, "STOPPED", f"Closed by {why}; tracking recovery", stopped=True)
             except Exception as e: log(f"watch stopped {sym}: {e}")
@@ -2576,6 +2583,7 @@ def manage_positions():
 MAX_HOLD_HOURS = _efloat("MAX_HOLD_HOURS", "72")            # bot-managed positions older than this are sold (0 = off)
 CRASH_GUARD_PCT = _efloat("CRASH_GUARD_PCT", "6")           # sell when price falls this % from its highest price of the last CRASH_WINDOW_MIN minutes (0 = off)
 CRASH_WINDOW_MIN = _efloat("CRASH_WINDOW_MIN", "15")
+NEW_CRASH_GUARD_PCT = _efloat("NEW_CRASH_GUARD_PCT", "0")      # same guard for new-listing positions (0 = off: their normal swings can exceed 6%; their own stop and trail protect them)
 RSI_EXIT_LEVEL = _efloat("RSI_EXIT_LEVEL", "85")            # sell when the 1h RSI reaches this (0 = off)
 
 def _safety_exit(p, sym, price):
@@ -2584,9 +2592,10 @@ def _safety_exit(p, sym, price):
     h = STATE.setdefault("px_hist", {}).setdefault(sym, [])
     h.append((now, float(price))); cut = now - max(1.0, CRASH_WINDOW_MIN) * 60
     while h and h[0][0] < cut: h.pop(0)
-    if CRASH_GUARD_PCT > 0 and len(h) >= 2:
+    guard_pct = NEW_CRASH_GUARD_PCT if str(p.get("kind") or "").lower() == "new" else CRASH_GUARD_PCT
+    if guard_pct > 0 and len(h) >= 2:
         hi = max(x[1] for x in h)
-        if hi > 0 and price <= hi * (1 - CRASH_GUARD_PCT / 100): STATE["px_hist"].pop(sym, None); return f"CRASH GUARD (-{(1 - price / hi) * 100:.1f}% in {CRASH_WINDOW_MIN:g} min)"
+        if hi > 0 and price <= hi * (1 - guard_pct / 100): STATE["px_hist"].pop(sym, None); return f"CRASH GUARD (-{(1 - price / hi) * 100:.1f}% in {CRASH_WINDOW_MIN:g} min)"
     try: opened = float(p.get("opened_at") or 0)
     except Exception: opened = 0
     if MAX_HOLD_HOURS > 0 and opened > 0 and now - opened >= MAX_HOLD_HOURS * 3600: return f"MAX HOLD TIME ({MAX_HOLD_HOURS:g}h)"
@@ -2623,7 +2632,9 @@ def _manage_positions_locked():
                 entry_fee_alloc = entry_fee
                 pnl = (fill_px - p['entry_price']) * fill_qty - entry_fee_alloc - exit_fee
                 record_pnl(daily_realised_net(p, fill_px, fill_qty, entry_fee_alloc, exit_fee)); log_trade(sym, p['entry_price'], fill_px, fill_qty, pnl, "exchange stop", (fill_px-p['entry_price'])*fill_qty, entry_fee_alloc, exit_fee, exact, fee_estimated or bool(p.get('entry_fee_estimated')), p.get('kind'))
-                if pnl < 0: kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
+                if pnl < 0:
+                    kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
+                    _rebuy_note(sym, fill_px, p['entry_price'], "exchange stop", usdt=max(0.0, fill_px * fill_qty - exit_fee))
                 remove_position(sym, "exchange stop")
                 tag = "actual exchange fill" if exact else "ESTIMATE: Bitget fill history unavailable; slippage may differ"
                 send_alert(f"🔴 *EXCHANGE STOP* {sym}\nExit {fill_px:.8g} | Net PnL {pnl:+.2f} USDT (entry fee ${entry_fee_alloc:.4f}, exit fee ${exit_fee:.4f})\n{tag}", layer="alert"); continue
@@ -4937,7 +4948,7 @@ MANUAL_OVERBOUGHT_RSI = _efloat("MANUAL_OVERBOUGHT_RSI", "70")
 def _dca_risk_budget(eq, free, price, entry, qty, stop):
     """Maximum DCA notional while keeping the WHOLE position inside per-trade and portfolio risk."""
     try:
-        eq, free, price, entry, qty, stop = map(float, (eq, free, price, entry, qty, stop))
+        eq, free, price, entry, qty, stop = map(float, (eq, free, price, entry, qty, stop)); free = _usable_free(free)
         if not all(math.isfinite(v) for v in (eq, free, price, entry, qty, stop)) or min(eq, free, price, entry, qty, stop) <= 0 or price <= stop:
             return 0.0
         portfolio_risk = portfolio_downside_risk_usdt()
@@ -5325,6 +5336,125 @@ def auto_dca_pass():
         except Exception as e:
             log(f"auto DCA {sym}: {str(e)[:160]}")
 
+# ---------------- AUTOMATIC BUY-BACK AFTER A STOP-LOSS ----------------
+REBUY_ENABLED = os.getenv("AUTO_REBUY", "1").strip().lower() not in ("0", "false", "no", "off")
+REBUY_DROP_PCT = _efloat("REBUY_DROP_PCT", "10")             # "discount" rule: price is at least this % below the ORIGINAL ENTRY price (not below the stop price)
+REBUY_MIN_BELOW_STOP_PCT = _efloat("REBUY_MIN_BELOW_STOP_PCT", "0.3")   # a buy-back is never above the price the stop sold at; this margin covers the round-trip fees
+REBUY_MIN_WAIT_MIN = _efloat("REBUY_MIN_WAIT_MIN", "60")     # never buy back sooner than this after the stop
+REBUY_WINDOW_HOURS = _efloat("REBUY_WINDOW_HOURS", "72")     # stop watching for a buy-back after this long
+REBUY_MAX_PER_DAY = _eint("REBUY_MAX_PER_DAY", "2")          # per coin, so a falling coin cannot be bought and stopped out in a loop
+REBUY_VOL_FADE = _efloat("REBUY_VOL_FADE", "0.7")            # exhaustion rule: recent volume at most this share of the earlier peak volume
+_REBUY_LOCK = threading.Lock()
+
+def _rebuy_load():
+    try: d = json.loads(kv_get("rebuy_pending", "{}") or "{}")
+    except Exception: d = {}
+    return d if isinstance(d, dict) else {}
+
+def pending_rebuy_usdt(exclude=None):
+    """USDT that came from stop-loss sales and is held PENDING for a buy-back of that coin (max REBUY_WINDOW_HOURS).
+    It is never available to manual buys, automatic buys or the reserve calculations."""
+    try:
+        now = time.time(); tot = 0.0
+        for sym, r in _rebuy_load().items():
+            if exclude and sym == exclude: continue
+            if now - float(r.get("t") or 0) > REBUY_WINDOW_HOURS * 3600: continue
+            tot += max(0.0, float(r.get("usdt") or 0))
+        return tot
+    except Exception: return 0.0
+
+def _rebuy_pending_for(sym):
+    r = _rebuy_load().get(sym)
+    return max(0.0, float(r["usdt"])) if r and "usdt" in r else None
+
+def _usable_free(free):
+    """Free USDT minus the pending buy-back money (a buy-back of coin X may use X's own pending money)."""
+    try: return max(0.0, float(free) - pending_rebuy_usdt(exclude=getattr(_L, "rebuy_sym", None)))
+    except Exception: return float(free)
+
+def _rebuy_note(sym, sell_px, entry, why, usdt=0.0):
+    """Remember a stop-loss exit (at a loss) and hold its proceeds pending so the bot can consider buying the coin back."""
+    if not REBUY_ENABLED: return
+    try:
+        with _REBUY_LOCK:
+            d = _rebuy_load(); old = d.get(sym) or {}
+            prev = float(old.get("usdt") or 0) if old and time.time() - float(old.get("t") or 0) <= REBUY_WINDOW_HOURS * 3600 else 0.0
+            d[sym] = {"t": time.time(), "px": float(sell_px), "entry": float(entry), "why": str(why)[:30], "next": 0, "usdt": round(prev + max(0.0, float(usdt)), 8)}
+            kv_set("rebuy_pending", json.dumps(d))
+    except Exception as e: log(f"rebuy note {sym}: {str(e)[:80]}")
+
+def _rebuy_structure(sym, x):
+    """Returns (no_fresh_low, exhausted, text) from completed 1h candles.
+    no_fresh_low: the last two closed hours did not make a lower low than the 10 hours before them (the fall has stopped).
+    exhausted: no fresh low + bounced >=1% off the 12h low + volume faded from its earlier peak + RSI back in 35-65."""
+    closed = _closed_ohlcv(exchange.fetch_ohlcv(sym, "1h", limit=30) or [], "1h")
+    if len(closed) < 14: return False, False, "not enough completed hourly candles"
+    recent, prior = closed[-2:], closed[-12:-2]
+    no_fresh_low = min(float(c[3]) for c in recent) >= min(float(c[3]) for c in prior)
+    low12 = min(float(c[3]) for c in closed[-12:]); price = float(x["price"])
+    bounce = (price / low12 - 1) * 100 if low12 > 0 else 0.0
+    peak_vol = max(float(c[5] or 0) for c in prior); recent_vol = sum(float(c[5] or 0) for c in recent) / len(recent)
+    fade = peak_vol > 0 and recent_vol <= REBUY_VOL_FADE * peak_vol
+    rsi = float(x["rsi"]); exhausted = bool(no_fresh_low and bounce >= 1.0 and fade and 35 <= rsi <= 65)
+    return bool(no_fresh_low), exhausted, f"bounce {bounce:.1f}% off 12h low · volume {recent_vol / peak_vol * 100 if peak_vol else 0:.0f}% of earlier peak · RSI {rsi:.0f}"
+
+def auto_rebuy_pass():
+    """After a stop-loss: buy the coin back when it is at least REBUY_DROP_PCT below the stop sale price OR selling pressure is exhausted,
+    and in every case only if it is NOT a falling knife (and not below MA5, no fresh low). All normal buy gates (risk size, reserve, health, daily lock) still apply."""
+    if not REBUY_ENABLED or time.time() - STATE.get("rebuy_at", 0) < 55: return
+    STATE["rebuy_at"] = time.time()
+    with _REBUY_LOCK: pending = _rebuy_load()
+    if not pending: return
+    now = time.time()
+    expired = [k for k, v in pending.items() if now - float(v.get("t") or 0) > REBUY_WINDOW_HOURS * 3600]
+    if expired:                                   # 72 h passed: cancel the pending buy-back and release its money back to the reserve
+        with _REBUY_LOCK:
+            cur = _rebuy_load()
+            for k in expired: cur.pop(k, None)
+            kv_set("rebuy_pending", json.dumps(cur))
+        for k in expired:
+            send_alert(f"⏱ BUY-BACK CANCELLED: {k} was not bought back within {REBUY_WINDOW_HOURS:g}h. ${float(pending[k].get('usdt') or 0):.2f} is released back to the reserve.", layer="alert")
+            pending.pop(k, None)
+    if not pending or not trading_allowed(): return
+    held = {p["symbol"] for p in get_positions()}; remove = set(); update = {}
+    hist_all = STATE.setdefault("rebuy_hist", {})
+    for sym, r in list(pending.items()):
+        try:
+            age = now - float(r.get("t") or 0)
+            if age > REBUY_WINDOW_HOURS * 3600: remove.add(sym); continue
+            if sym in held or age < REBUY_MIN_WAIT_MIN * 60 or now < float(r.get("next") or 0): continue
+            if not market_is_active_spot_usdt(sym): continue
+            hist = [t0 for t0 in (hist_all.get(sym) or []) if now - t0 < 86400]
+            if len(hist) >= REBUY_MAX_PER_DAY: continue
+            x = entry_timing(sym, exchange.fetch_ticker(sym) or {}, force=True)
+            if any(x.get(k) is None for k in ("price", "rsi", "ma5", "ma10", "change24")): continue
+            price, sell_px, c24 = float(x["price"]), float(r["px"]), x.get("change24")
+            if verdict_flag(x, c24) in ("FALLING KNIFE", "OVERBOUGHT"): continue      # never a falling knife
+            if price < float(x["ma5"]): continue                                       # still under its short-term average
+            no_fresh_low, exhausted, txt = _rebuy_structure(sym, x)
+            if not no_fresh_low: continue                                              # still making new lows
+            if price > sell_px * (1 - REBUY_MIN_BELOW_STOP_PCT / 100): continue      # never buy back at or above the price the stop sold at: the round trip must not lose
+            entry_px = float(r.get("entry") or 0)
+            drop = (1 - price / entry_px) * 100 if entry_px > 0 else 0.0               # measured from the ORIGINAL ENTRY, not from the stop
+            deep = entry_px > 0 and drop >= REBUY_DROP_PCT
+            if not (deep or exhausted): continue
+            why = f"REBUY after stop-loss: " + (f"{drop:.1f}% below the original entry" if deep else "selling pressure exhausted") + f" · {txt}"
+            _L.rebuy_sym = sym
+            try: bought = open_trade(sym, float(c24 or 0), float(x["rsi"]), why, rebuy=True)
+            finally: _L.rebuy_sym = None
+            if bought:
+                hist.append(now); hist_all[sym] = hist; remove.add(sym)
+            else:
+                r["next"] = now + 300; update[sym] = r                                 # a gate said no (risk room, reserve...): retry in 5 minutes
+        except Exception as e: log(f"auto rebuy {sym}: {str(e)[:120]}")
+    if remove or update:
+        with _REBUY_LOCK:
+            cur = _rebuy_load()
+            for sym in remove: cur.pop(sym, None)
+            for sym, r in update.items():
+                if sym in cur: cur[sym] = r
+            kv_set("rebuy_pending", json.dumps(cur))
+
 def _watch_dca_loop():
     time.sleep(15)
     next_tick = time.monotonic()
@@ -5333,6 +5463,8 @@ def _watch_dca_loop():
         except Exception as e: log(f"tracked coins pass: {str(e)[:120]}")
         try: auto_dca_pass()
         except Exception as e: log(f"automatic DCA pass: {str(e)[:120]}")
+        try: auto_rebuy_pass()
+        except Exception as e: log(f"auto rebuy pass: {str(e)[:120]}")
         next_tick += 60.0
         threading.Event().wait(max(0.0, next_tick - time.monotonic()))
 
@@ -5626,11 +5758,12 @@ def dashboard_text():
     eq = equity(); d = daily_row(); bs = STATE.get("buy_served"); hb = time.time() - STATE["hb_engine"]
     try:
         free_usdt = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
+        pend_usdt = pending_rebuy_usdt(); free_shown = max(0.0, free_usdt - pend_usdt)
         invested = portfolio_exposure_usdt(); risk_now = portfolio_downside_risk_usdt()
         next_budget = risk_position_budget(eq, free_usdt, STOP_LOSS_PCT, RISK_PER_TRADE_PCT) if eq > 0 else 0.0
         risk_text = f"Downside at stops ${risk_now:.2f}/${eq * MAX_PORTFOLIO_DOWNSIDE_RISK_PCT / 100:.2f}" if risk_now is not None and eq > 0 else "Downside risk unavailable"
         exposure_room = _available_new_exposure(eq) if eq > 0 else 0.0
-        capital_text = f"Free ${free_usdt:.2f} · Invested ${invested:.2f} · Cash reserve ${max(0.0, free_usdt):.2f} · Next trade ≤${next_budget:.2f} · Exposure room ${exposure_room:.2f}" if invested is not None else f"Free ${free_usdt:.2f} · Invested valuation unavailable"
+        capital_text = f"Free ${free_shown:.2f} · Invested ${invested:.2f} · Cash reserve ${free_shown:.2f} · Next trade ≤${next_budget:.2f} · Exposure room ${exposure_room:.2f}" + (f" · Pending buy-back ${pend_usdt:.2f}" if pend_usdt > 0 else "") if invested is not None else f"Free ${free_shown:.2f} · Invested valuation unavailable"
     except Exception:
         capital_text = "Capital monitor unavailable"; risk_text = "Downside risk unavailable"
     return "\n".join(["📊 DASHBOARD", "━━━━━━━━━━"] + ([_ptag().strip()] if PAPER["on"] else []) + [
