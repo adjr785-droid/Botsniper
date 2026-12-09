@@ -1,3 +1,5 @@
+
+# >>> MODULE 01_CORE | lines 1-584 (single-file logical module)
 import os, re, json, math, html, time, sqlite3, requests, ccxt, threading, base64, queue
 
 def _eint(name, default):
@@ -506,9 +508,9 @@ def keyboard_alive():
     return not any(k in d for k in ("message to edit not found", "message can't be edited", "message_id_invalid", "chat not found"))
 
 def ensure_keyboard(force=False):
-    """Install the bottom keyboard (Menu only) on a permanent carrier message at the top of the chat.
+    """Install the separate bottom keyboard (Menu plus two shortcuts) on a permanent carrier message at the top of the chat.
     Clean-ups and Clear chat never delete it, and it is re-created whenever it is missing."""
-    ver = "k7-menu-only:" + ",".join(get_shortcuts())
+    ver = "k8-menu-two-shortcuts-emoji:" + ",".join(get_shortcuts())
     if not force and kv_get("kb_ver") == ver and keyboard_alive(): return
     old = kv_get("kb_mid"); mid = raw_send(carrier_text(), keyboard())
     if not mid: return
@@ -574,19 +576,13 @@ def _note_mid(m):
     except Exception: pass
 
 def _phone_safe_telegram(value):
-    """Remove emoji presentation glyphs from Telegram text and button labels; keep ordinary letters, numbers and punctuation."""
-    if isinstance(value, dict):
-        return {k: (_phone_safe_telegram(v) if k != "callback_data" else v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_phone_safe_telegram(v) for v in value]
-    if isinstance(value, str):
-        return re.sub(r"[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]", "", value)
+    """Keep Telegram text and button labels intact, including their emoji."""
     return value
 
+# >>> MODULE 02_VOICE_ALERTS | lines 586-1184 (single-file logical module)
 def tg_api(method, body, quiet=False):
     if not TG_TOKEN: return {}
     try:
-        body = _phone_safe_telegram(body)
         r = _tg_http().post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=10)
         try: data = r.json()
         except Exception: data = {}
@@ -1183,6 +1179,7 @@ def paper_tick():
 
 def _ptag(): return "📝 PAPER MODE · virtual money, no real orders\n" if PAPER["on"] else ""
 
+# >>> MODULE 03_PAPER_MODE_VIRTUAL_MONEY_REA | lines 1186-1754 (single-file logical module)
 def paper_summary():
     w = PAPER_EX._w(); eq = equity(); start = float(w.get("start") or PAPER_START_USDT)
     c = conn(); n = c.execute("SELECT COUNT(*) FROM trades").fetchone()[0]; c.close()
@@ -1753,6 +1750,7 @@ def place_stop(sym, qty, price):
     except Exception as e:
         log(f"stop err {sym}: {e}"); return None
 
+# >>> MODULE 04_ORDERS | lines 1756-2348 (single-file logical module)
 def fill_info(o, sym, fallback_qty=0.0):
     """Resolve actual average fill price and filled quantity; never substitute a live ticker for execution data."""
     px, filled = o.get('average') or o.get('price'), o.get('filled')
@@ -2347,8 +2345,7 @@ def open_trade(sym, chg, rsi, reason):
         send_alert(f"🟢 PULLBACK BUY: {sym}\nSpent ${_spent(o, spend):.2f} (fee included) @ {px:.6g}\n24H {chg:+.1f}% | RSI {rsi:.0f}\nStop {sl:.6g} ({'✅' if sid else '⚠️'}) | Trail {TRAIL_PCT:g}% from the highest price\n🧠 {reason}", layer="alert")
         return True
 
-# ---------------- VERIFIED EXCHANGE STOP
-# ---------------- VERIFIED EXCHANGE STOP ----------------
+# >>> MODULE 05_VERIFIED_EXCHANGE_STOP | lines 2352-2895 (single-file logical module)
 def _stop_price(o):
     info = o.get('info') or {}
     for v in (o.get('triggerPrice'), o.get('stopPrice'), info.get('triggerPrice'), info.get('trigger_price'), info.get('planPrice'), info.get('triggerPx')):
@@ -2894,6 +2891,7 @@ def momentum_scan():
         _scan_note("mo", f"screened {(STATE.get('monitor') or {}).get('scored', 0)} of {STATE['scanstat']['mo']['universe']} coins in {STATE['scanstat']['mo']['secs']:.1f}s ({STATE['scanstat']['mo']['workers']} workers) · {sum(1 for r in STATE['momentum'] if _is_buy_advice(r))} buy-advice")
     except Exception as e: log(f"momentum_scan err: {e}"); _scan_note("mo", f"screen error: {str(e)[:60]}")
 
+# >>> MODULE 06_MOMENTUM_SCREENER | lines 2897-3485 (single-file logical module)
 def scan_and_buy_momentum():
     if not STRATEGY_MOMENTUM or not MOMENTUM_AUTO_BUY: return False
     if not regime_allows("momentum"): _scan_note("mo_buy", "paused by market-regime selector"); return False
@@ -3484,6 +3482,7 @@ def sell_existing_coins():
     with EXEC_LOCK:
         return _sell_existing_coins_locked()
 
+# >>> MODULE 07_EXISTING_COINS | lines 3487-4076 (single-file logical module)
 def _sell_existing_coins_locked():
     try:
         sold, failed = [], []
@@ -4075,6 +4074,7 @@ def list_models(provider):
 
 def _ver(name): return [float(x) for x in re.findall(r"\d+(?:\.\d+)?", name)][:3] or [0.0]
 
+# >>> MODULE 08_AI_SELF_REPAIR | lines 4078-4673 (single-file logical module)
 def rank_models(slot, ids):
     prefs = AI_SLOTS[slot][2]
     def score(i):
@@ -4672,6 +4672,7 @@ def chat_layer(repost=False, text=None):
             kv_set("chat_mid", mid)
             if str(old or "").isdigit(): tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(old)}, quiet=True)
 
+# >>> MODULE 09_CHAT | lines 4675-5239 (single-file logical module)
 def _repost_chat():
     if SINGLE_SCREEN: return
     if STATE.get("chat_mode"):
@@ -5238,6 +5239,7 @@ def _watch_dca_loop():
         next_tick += 60.0
         threading.Event().wait(max(0.0, next_tick - time.monotonic()))
 
+# >>> MODULE 10_MANUAL_TRADE_ADVISORY_EXECUT | lines 5241-5840 (single-file logical module)
 def review_manual_positions():
     """Every 15 minutes assess each held coin for SELL / ROTATE / HOLD; assessment never submits an order."""
     now = time.time()
@@ -5301,7 +5303,7 @@ SHORTCUT_CATALOG = {   # key: (button label, command)
     "audit": ("🩺 Audit", "/audit"), "health": ("❤️ Health", "/health"), "history": ("🧾 History", "/history"),
     "chat": ("💬 Ask AI", "/chat"), "system": ("⚙️ System", "/system"),
 }
-DEFAULT_SHORTCUTS = []
+DEFAULT_SHORTCUTS = ["portfolio", "chat"]
 MENU_BUTTON = "📋 Menu"
 BUTTONS = {"next": "/next", "prev": "/prev", "📋 menu": "/menu", **{lab.lower(): cmd for lab, cmd in SHORTCUT_CATALOG.values()}, "💬 chat": "/chat"}
 _EMOJI_RE = re.compile(r"[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]")
@@ -5316,7 +5318,10 @@ def get_shortcuts():
     return ks[:2]
 
 def keyboard():
-    return {"keyboard": [[MENU_BUTTON]], "resize_keyboard": True, "is_persistent": True, "input_field_placeholder": "Type a coin or command"}
+    # Dedicated reply-keyboard layer: Menu plus two editable shortcuts, separate from output inline buttons.
+    shortcuts = get_shortcuts()
+    row = [MENU_BUTTON] + [SHORTCUT_CATALOG[k][0] for k in shortcuts]
+    return {"keyboard": [row], "resize_keyboard": True, "is_persistent": True, "input_field_placeholder": "Type a coin or command"}
 
 # ---- editable settings (saved in the database, applied live, always inside safe limits) ----
 CFG = {   # key: (label, global name, step, min, max, type)
@@ -5838,6 +5843,8 @@ def top_token_set():
 # so the bot's list is never the same as Bitget's raw list, and its numbers are always known (Coin Database screen, /coins).
 CATALOG_SECONDS = max(20, _eint("CATALOG_SECONDS", "60"))
 _CAT = {"t": 0.0, "rows": [], "stat": {}, "raw": []}
+
+# >>> MODULE 11_COIN_DATABASE_THE_BOT_S_OWN_ | lines 5841-6342 (single-file logical module)
 _CAT_LOCK = threading.Lock()
 
 def market_is_active_spot_usdt(sym):
@@ -6341,6 +6348,7 @@ def menu_callback(data, use):
     else: return False
     return True
 
+# >>> MODULE 12_COIN_DATABASE_THE_BOT_S_OWN_ | lines 6344-6873 (single-file logical module)
 def handle_command(txt):
     global BOT_PAUSED
     raw = txt.strip(); low = raw.lower(); low = BUTTONS.get(low, low); cmd, _, arg = low.partition(" ")
@@ -6872,7 +6880,7 @@ def newtok_screen(mid=None):
     kb.append([("⚙️ New-token rules", "cg:newtok"), ("🌐 Market", "m:market")])
     show(newtok_text(), inline(kb), None, mid)
 
-# ---------------- MAIN ENGINE ----------------
+# >>> MODULE 13_MAIN_ENGINE | lines 6876-7018 (single-file logical module)
 def run_bot():
     init_db(); restore_proposals(); apply_settings()
     if os.getenv("PAPER_MODE") == "1" or kv_get("paper_mode", "0") == "1":
@@ -6992,6 +7000,77 @@ def home():
 @app.route('/health')
 def health_route():
     _note_ping(); return {"status": "ok", "engine_beat_s": int(time.time() - STATE["hb_engine"])}
+
+
+
+# ---------------- SINGLE-FILE MODULE MANAGER ----------------
+# Modules are logical source sections in this one app.py; no imports or runtime order are changed.
+def list_modules():
+    """Return the named logical modules and their current source line ranges."""
+    import re as _re
+    from pathlib import Path as _Path
+    src = _Path(__file__).read_text(encoding="utf-8").splitlines()
+    found = []
+    for i, line in enumerate(src, 1):
+        m = _re.match(r"^# >>> MODULE ([A-Z0-9_]+) \|", line)
+        if m:
+            found.append((m.group(1), i))
+    return [{"name": name, "start": start,
+             "end": (found[n + 1][1] - 1 if n + 1 < len(found) else len(src)),
+             "lines": ((found[n + 1][1] - 1 if n + 1 < len(found) else len(src)) - start + 1)}
+            for n, (name, start) in enumerate(found)]
+
+def copy_module(name):
+    """Return one module's exact source text for copying/editing externally."""
+    from pathlib import Path as _Path
+    modules = list_modules()
+    item = next((m for m in modules if m["name"] == str(name)), None)
+    if not item:
+        raise KeyError(f"Unknown module: {name}")
+    src = _Path(__file__).read_text(encoding="utf-8").splitlines(keepends=True)
+    return "".join(src[item["start"] - 1:item["end"]])
+
+def edit_module(name, replacement, expected_sha256=None):
+    """Safely replace one module after optional hash check and whole-file syntax validation.
+
+    Creates a timestamped backup. The running process is not hot-reloaded; restart the
+    service after editing. This function is intended for trusted local/admin use only.
+    """
+    import ast as _ast, hashlib as _hashlib, os as _os, time as _time
+    from pathlib import Path as _Path
+    target = _Path(__file__).resolve()
+    modules = list_modules()
+    item = next((m for m in modules if m["name"] == str(name)), None)
+    if not item:
+        raise KeyError(f"Unknown module: {name}")
+    current = target.read_text(encoding="utf-8")
+    current_hash = _hashlib.sha256(copy_module(name).encode("utf-8")).hexdigest()
+    if expected_sha256 and expected_sha256 != current_hash:
+        raise RuntimeError("Module changed since it was copied; refresh before editing.")
+    old_lines = current.splitlines(keepends=True)
+    new_lines = list(replacement.splitlines(keepends=True))
+    if not new_lines or len(new_lines) > 700:
+        raise ValueError("A module must contain between 1 and 700 lines.")
+    candidate = "".join(old_lines[:item["start"] - 1] + new_lines + old_lines[item["end"]:])
+    _ast.parse(candidate, filename=str(target))
+    backup = target.with_name(target.name + ".backup-" + _time.strftime("%Y%m%d-%H%M%S"))
+    backup.write_text(current, encoding="utf-8")
+    temp = target.with_suffix(target.suffix + ".tmp")
+    temp.write_text(candidate, encoding="utf-8")
+    _os.replace(temp, target)
+    return {"module": str(name), "lines": len(new_lines), "backup": str(backup),
+            "sha256": _hashlib.sha256("".join(new_lines).encode("utf-8")).hexdigest(),
+            "restart_required": True}
+
+def module_edit_copy(name):
+    """Return this module's own bound copy/edit functions."""
+    if not any(m["name"] == str(name) for m in list_modules()):
+        raise KeyError(f"Unknown module: {name}")
+    return {
+        "copy": lambda: copy_module(name),
+        "edit": lambda replacement, expected_sha256=None: edit_module(name, replacement, expected_sha256),
+    }
+
 
 if __name__ == "__main__":
     log("=== STARTING APP ===")
