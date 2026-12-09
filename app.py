@@ -485,7 +485,7 @@ def reset_display_layers():
         kv_set(key, "")
     STATE["disp_last"] = None
 
-BOT_VERSION = "84.4"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
+BOT_VERSION = "84.6"          # shown on the Coin Database screen and in the start alert, so you can see which file is running
 KB_TEXT = "⌨️ Menu"
 _LB = {"t": 0.0, "s": "", "busy": False}
 def live_bal(block=True, max_age=20):
@@ -832,7 +832,7 @@ def show(text, kb=None, mode=None, mid=None, page=None):
 
 # ---- "working" text: never wait silently, never show old buttons while processing ----
 _WORK_N = [0]
-WORK_LABELS = {"/tracked": "Tracked coins / recoveries", "/portfolio": "Holdings", "/holdings": "Holdings", "/status": "Holdings", "/markets": "Markets", "/system": "System panel", "/positions": "Open positions", "/pnl": "Profit & Loss",
+WORK_LABELS = {"/tracked": "Tracked coins / recoveries", "/portfolio": "Holdings", "/holdings": "Holdings", "/status": "Holdings", "/reserve": "Reserve", "/release_reserve": "Release reserve", "/lock_reserve": "Lock reserve", "/markets": "Markets", "/system": "System panel", "/positions": "Holdings & positions", "/pnl": "Profit & Loss",
                "/history": "Trade history", "/audit": "Audit", "/health": "AI health", "/doctor": "AI Doctor", "/fixai": "AI repair", "/momentum": "Momentum scan", "/gates": "Market gates",
                "/stats": "Statistics", "/buy": "Buy menu", "/sell": "Sell menu", "/start": "Start", "/pause": "Pause", "/resume": "Resume", "/break": "Emergency break", "/search": "Coin search"}
 FAST_CMDS = ("/menu", "/exit", "/next", "/prev", "/chat", "/newchat", "/clearchat", "/sell", "/pause", "/resume")
@@ -3561,7 +3561,7 @@ def tickers_cached(ttl=15, force=False):
         _TICKS["d"] = exchange.fetch_tickers(); _TICKS["t"] = time.time()
     return _TICKS["d"]
 
-def held_coins(bal=None):
+def held_coins(bal=None, min_value=1.0):
     out = []
     totals = (bal or exchange.fetch_balance()).get('total', {})
     tk = {}
@@ -3574,7 +3574,7 @@ def held_coins(bal=None):
         if sym not in exchange.markets: continue
         try: price = (tk.get(sym) or {}).get('last') or exchange.fetch_ticker(sym)['last']
         except Exception: continue
-        if amount * price >= 1.0: out.append((sym, coin, float(amount), price))
+        if amount * price >= max(0.0, float(min_value)): out.append((sym, coin, float(amount), price))
     return out
 
 def sell_existing_coins():
@@ -3758,6 +3758,22 @@ def release_protected_reserve():
             "Refresh Holdings to see the updated breakdown.")
 
 
+def lock_protected_reserve():
+    """Re-lock all owner-released reserve; never moves funds on the exchange."""
+    snap_before = None
+    try:
+        bal = exchange.fetch_balance() or {}
+        free = float((bal.get("free") or {}).get("USDT", 0) or 0)
+        snap_before = reserve_breakdown(free)
+    except Exception as e:
+        return f"❌ Could not verify reserve balance; nothing changed: {str(e)[:100]}"
+    released = float((snap_before or {}).get("released", 0.0))
+    if released < 0.01:
+        return "No manually released reserve is currently available to re-lock."
+    kv_set("protected_reserve_released_usdt", "0")
+    return f"🔒 ${released:.2f} re-locked as protected reserve. It is no longer available for manual buys."
+
+
 def holdings_text():
     try: bal = exchange.fetch_balance()
     except Exception as e: return f"❌ Could not read the account: {str(e)[:120]}"
@@ -3765,7 +3781,8 @@ def holdings_text():
     total_usdt = float((bal.get('total') or {}).get('USDT', free) or 0)
     lines = ["💼 HOLDINGS", "━━━━━━━━━━"] + ([_ptag().strip()] if PAPER["on"] else []); coins_val = 0.0
     pos = {p['symbol']: p for p in get_positions()}
-    coins = held_coins(bal)
+    coins = held_coins(bal, min_value=1.0)
+    dust = [x for x in held_coins(bal, min_value=0.0) if x[2] * x[3] < 1.0]
     with CtxPool(max_workers=min(8, max(1, len(coins)))) as ex:
         verdicts = list(ex.map(lambda c: position_advice(c[0]), coins)) if coins else []
         timings = list(ex.map(lambda c: entry_timing(c[0], None, force=True), coins)) if coins else []
@@ -3777,13 +3794,39 @@ def holdings_text():
             tag = " 🚀" if p.get('kind') == 'momentum' else ""
             top = f"{'🟢' if price >= p['entry_price'] else '🔴'} {coin}{tag} · Live total ${val:,.2f} ({(price/p['entry_price']-1)*100:+.2f}%, {pnl:+.2f} USDT)"
             ent, stp = f"{p['entry_price']:.6g}", f"{p['stop_loss']:.6g}"
-        else: top, ent, stp = f"⚪ {coin} · Live total ${val:,.2f} (not tracked by the bot)", "—", "—"
+            sl_value = float(p.get("stop_loss") or 0.0)
+            dca_px = float(p['entry_price']) * (1 - DCA_TRIGGER_PCT / 100.0)
+            dca_dist = max(0.0, (price - dca_px) / price * 100.0) if price > 0 else 0.0
+            sl_dist = max(0.0, (price - sl_value) / price * 100.0) if price > 0 and sl_value > 0 else 0.0
+            if int(p.get("dca_done") or 0):
+                dca_state = "USED — one DCA maximum this holding cycle"
+            elif sl_value > float(p['entry_price']) * (1 - DCA_MIN_STOP_PCT / 100.0):
+                dca_state = f"UNAVAILABLE — stop must be at least {DCA_MIN_STOP_PCT:g}% below entry"
+            elif price <= dca_px:
+                dca_state = f"TRIGGER REACHED at {dca_px:.8g} — awaiting safety and funds checks"
+            else:
+                dca_state = f"{dca_dist:.2f}% price distance to trigger {dca_px:.8g}"
+            # Show both trigger distances as separate, unambiguous position indicators.
+            dca_line = f"DCA indicator: {dca_state}"
+            stop_line = f"STOP-LOSS indicator: {sl_dist:.2f}% price distance to {stp}"
+        else:
+            top, ent, stp = f"⚪ {coin} · Live total ${val:,.2f} (not tracked by the bot)", "—", "—"
+            dca_line = "DCA indicator: not an open bot-managed position"
+            stop_line = "STOP-LOSS indicator: not an open bot-managed position"
         rsi_text = f"{rsi:.0f}" if rsi is not None else "n/a"
         ma5 = timing.get("ma5"); ma10 = timing.get("ma10")
         ma_text = f"MA5 {ma5:.6g} | MA10 {ma10:.6g}" if ma5 is not None and ma10 is not None else "MA5/MA10 n/a"
         ath_text = f"ATH ${ath:.8g}" if ath is not None else "ATH n/a"
         atl_text = f"ATL ${atl:.8g}" if atl is not None else "ATL n/a"
-        lines += [top, f"Entry: {ent}", f"Stop: {stp}", f"Qty: {amount:.8g}", f"Price: ${price:.8g} | RSI {rsi_text} | {ma_text}", f"Market view: {v} | {ath_text} | {atl_text} (from available candle history)", ""]
+        lines += [top, f"Entry: {ent}", f"Stop: {stp}", f"Qty: {amount:.8g}", dca_line, stop_line, f"Price: ${price:.8g} | RSI {rsi_text} | {ma_text}", f"Market view: {v} | {ath_text} | {atl_text} (from available candle history)", ""]
+    if dust:
+        dust_value = sum(amount * price for _, _, amount, price in dust)
+        coins_val += dust_value
+        lines += ["🪙 LOW-VALUE / DUST BALANCES (display only; not eligible for bot trades):"]
+        lines += [f"{coin}: {amount:.8g} · ${amount * price:.4f}" for _, coin, amount, price in dust[:30]]
+        if len(dust) > 30:
+            lines.append(f"...and {len(dust) - 30} more low-value balances")
+        lines.append("")
     try:
         sk = [f"{c} {float(a_):.6g}" for c, a_ in (bal.get('total') or {}).items() if a_ and float(a_) > 0 and is_stock_token(c)]
     except Exception: sk = []
@@ -3915,7 +3958,19 @@ def gates_text():
     regime_line = f"\n🌐 Market regime: {rg.get('name', 'pending')} — {rg.get('reason', 'waiting for scan')}" if REGIME_ROUTER_ENABLED else "\n🌐 Market regime router: OFF"
     return f"{line}\nVolume: watch ≥${VOLUME_MONITOR_USDT:,.0f} · standard entry ≥${MIN_VOLUME_USDT:,.0f} · strong confirmation ≥${VOLUME_STRONG_CONFIRM_USDT:,.0f}\n{head}\n{body}" + (f"\n₿ RSI {bt[0]:.0f} {'BLOCKING' if STATE['btc_blocked'] else 'ok'}" if bt else "") + regime_line
 
-def show_portfolio(mid=None): show(holdings_text(), inline([[ ("🔓 Release protected reserve to manual buys", "rs:release")], [("🔄 Refresh", "pf:r"), ("⚙️ System", "sys:panel")]]), None, mid)
+def show_portfolio(mid=None):
+    try:
+        bal = exchange.fetch_balance() or {}
+        snap = reserve_breakdown(float((bal.get("free") or {}).get("USDT", 0) or 0))
+    except Exception:
+        snap = {"protected": 0.0, "released": 0.0}
+    rows = []
+    if snap.get("protected", 0.0) >= 0.01:
+        rows.append([("🔓 Release protected reserve to manual buys", "rs:release")])
+    if snap.get("released", 0.0) >= 0.01:
+        rows.append([("🔒 Re-lock released reserve", "rs:lock")])
+    rows.append([("🔄 Refresh", "pf:r"), ("⚙️ System", "sys:panel")])
+    show(holdings_text(), inline(rows), None, mid)
 
 def momentum_text():
     rows = STATE.get("momentum") or []
@@ -5614,12 +5669,12 @@ def review_manual_positions():
 # ---------------- COMMANDS ----------------
 # ---------------- MENUS (MENU / TOOL / SYSTEM / MARKET / SETTING) ----------------
 SHORTCUT_CATALOG = {   # key: (button label, command)
-    "portfolio": ("💼 Holdings", "/portfolio"), "positions": ("📈 Positions", "/positions"), "tracked": ("👀 Tracked / Recovery", "/tracked"),
+    "portfolio": ("💼 Holdings", "/portfolio"), "positions": ("💼 Holdings & Positions", "/portfolio"), "tracked": ("👀 Tracked / Recovery", "/tracked"),
     "markets": ("🌐 Market", "/markets"), "gates": ("🚦 Gates", "/gates"),
     "audit": ("🩺 Audit", "/audit"), "health": ("❤️ Health", "/health"), "history": ("🧾 History", "/history"),
     "chat": ("💬 Ask AI", "/chat"), "system": ("⚙️ System", "/system"),
 }
-DEFAULT_SHORTCUTS = ["portfolio", "positions"]
+DEFAULT_SHORTCUTS = ["portfolio", "tracked"]
 MENU_BUTTON = "📋 Menu"
 BUTTONS = {"next": "/next", "prev": "/prev", "📋 menu": "/menu", **{lab.lower(): cmd for lab, cmd in SHORTCUT_CATALOG.values()}, "💬 chat": "/chat"}
 _EMOJI_RE = re.compile(r"[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]")
@@ -5628,7 +5683,8 @@ BUTTONS.update({_EMOJI_RE.sub("", k).strip(): v for k, v in list(BUTTONS.items()
 def get_shortcuts():
     try: ks = json.loads(kv_get("shortcuts", "") or "[]")
     except Exception: ks = []
-    ks = [k for k in ks if k in SHORTCUT_CATALOG][:2]
+    ks = ["portfolio" if k == "positions" else k for k in ks if k in SHORTCUT_CATALOG]
+    ks = list(dict.fromkeys(ks))[:2]
     for k in DEFAULT_SHORTCUTS:
         if len(ks) < 2 and k not in ks: ks.append(k)
     return ks[:2]
@@ -5780,35 +5836,9 @@ def shortcut_screen(slot=None, mid=None):
 def _fmt_money(v): return f"{v:+,.2f} USDT"
 
 def positions_text():
-    pos = get_positions()
-    if not pos: return "📈 OPEN POSITIONS\nNone. The bot is waiting for a setup."
-    lines = [f"📈 OPEN POSITIONS {len(pos)}/{MAX_OPEN_POSITIONS}", "━━━━━━━━━━"] + ([_ptag().strip()] if PAPER["on"] else []); tot = 0.0
-    for p in pos:
-        try: px = _ticker_mark(p["symbol"])
-        except Exception: px = None
-        q = float(p["quantity"] or 0); e = float(p["entry_price"] or 0)
-        if px and e > 0:
-            pnl = (px - e) * q; tot += pnl
-            now = f"{(px / e - 1) * 100:+.2f}% ({_fmt_money(pnl)})"
-        else: now = "price unavailable"
-        tp = ""
-        sl = float(p.get("stop_loss") or 0)
-        if px and e > 0:
-            dca_px = e * (1 - DCA_TRIGGER_PCT / 100.0)
-            dca_dist = max(0.0, (px - dca_px) / px * 100.0)
-            sl_dist = max(0.0, (px - sl) / px * 100.0) if sl > 0 else 0.0
-            if int(p.get("dca_done") or 0):
-                dca_state = "USED this cycle"
-            elif sl > e * (1 - DCA_MIN_STOP_PCT / 100.0):
-                dca_state = f"unavailable (stop must be ≥{DCA_MIN_STOP_PCT:g}% below entry)"
-            else:
-                dca_state = f"trigger reached ({DCA_TRIGGER_PCT:g}% pullback)" if px <= dca_px else f"{dca_dist:.2f}% to trigger"
-            distance_line = f"   DCA: {dca_state} · Stop distance: {sl_dist:.2f}% ({sl:.6g})"
-        else:
-            distance_line = f"   DCA: {'USED' if int(p.get('dca_done') or 0) else 'waiting'} · Stop: {sl:.6g} (distance unavailable)"
-        lines += [f"{'🟢' if px and px >= e else '🔴' if px else '⚪'} {p['symbol'].split('/')[0]} [{p.get('kind') or 'pullback'}] {now}", f"   Qty {q:.6g} · Entry {e:.6g}", distance_line, ""]
-    lines.append(f"Open PnL (before fees): {_fmt_money(tot)}")
-    return "\n".join(lines)
+    """Compatibility alias: Holdings is the single consolidated portfolio/positions screen."""
+    return holdings_text()
+
 
 def history_text(n=10):
     c = conn(); rows = [dict(r) for r in c.execute("SELECT * FROM trades ORDER BY ts DESC LIMIT ?", (n,))]; c.close()
@@ -6028,7 +6058,7 @@ def coin_picker(mid=None):
 def _grid(items, per=2): return [items[i:i + per] for i in range(0, len(items), per)]
 MENUS = {
     # Core screens stay short; low-frequency diagnostics live under Advanced.
-    "menu": ("📋 DASHBOARD", [("📊 Dashboard", "a:dash"), ("💼 Holdings", "pf:r"), ("📈 Open Positions", "a:pos"), ("👀 Tracked / Recovery", "a:tracked"), ("🧾 Trade History", "a:hist"), ("🤖 Ask AI", "a:ask")]),
+    "menu": ("📋 DASHBOARD", [("📊 Dashboard", "a:dash"), ("💼 Holdings & Positions", "pf:r"), ("👀 Tracked / Recovery", "a:tracked"), ("🧾 Trade History", "a:hist"), ("🤖 Ask AI", "a:ask")]),
     "tool": ("🛠 TOOLS", [("🩺 Audit", "sys:audit"), ("🔬 Coin Analysis", "a:coin"), ("🧹 Cancel Stray Orders", "a:cancel")]),
     "system": ("🖥 SYSTEM", [("📟 Bot Status", "sys:panel"), ("🔌 Exchange Connection", "a:exch"), ("🚨 Emergency Status", "a:emerg"), ("📋 Trading Activity", "a:act"), ("🧯 Error Logs", "a:err"), ("⏸ Pause trading", "sys:pause"), ("🛑 Emergency Break", "sys:break")]),
     "market": ("🌐 MARKET", [("🔍 Search Coin", "a:search"), ("🧭 Ask Market", "a:qhelp"), ("🆕 New Listings", "a:newl")]),
@@ -6041,7 +6071,7 @@ def _menu_items(name):
     items = list(MENUS[name][1])
     if name == "menu":
         n = len(get_positions())
-        items = [(f"📈 Open Positions ({n})" if cb == "a:pos" else label, cb) for label, cb in items]
+        items = [(f"💼 Holdings & Positions ({n})" if cb == "pf:r" else label, cb) for label, cb in items]
     elif name == "tool":
         n = len(get_positions())
         items = [(label, cb) for label, cb in items if not (cb == "m:sell" and n == 0)]
@@ -6599,7 +6629,7 @@ def paper_screen(mid=None, note=""):
         txt = (f"📝 PAPER MODE · ON\n━━━━━━━━━━\nVirtual account: ${eq:,.2f} (started ${start:,.0f}) · {((eq / start - 1) * 100 if start else 0):+.2f}%\n"
                f"Open {len(get_positions())}/{MAX_OPEN_POSITIONS} · closed trades {n}\nFees {_fee_rate('BTC/USDT') * 100:.2f}% per side + {PAPER_SLIPPAGE_PCT:g}% slippage per fill. Real orders are blocked.\n"
                "Same gates, AI, sizing, stops and take-profits as live.")
-        rows = [[("📊 Paper report", "a:pnl"), ("📈 Positions", "a:pos")], [("♻️ Reset account", "pp:reset"), ("💵 Go live", "pp:off")], [("🔙 Setting", "m:setting")]]
+        rows = [[("📊 Paper report", "a:pnl"), ("💼 Holdings", "pf:r")], [("♻️ Reset account", "pp:reset"), ("💵 Go live", "pp:off")], [("🔙 Setting", "m:setting")]]
     else:
         txt = ("📝 PAPER MODE · OFF (LIVE trading)\n━━━━━━━━━━\nTurn it on to test with a virtual $%.0f account: real prices, the same buy and sell code, no real orders.\n"
                "You can only switch while no positions are open." % PAPER_START_USDT)
@@ -6710,7 +6740,16 @@ def handle_command(txt):
     raw = txt.strip(); low = raw.lower(); low = BUTTONS.get(low, low); cmd, _, arg = low.partition(" ")
 
     if cmd == "/start": ensure_keyboard(True); show_portfolio()
-    elif cmd in ("/portfolio", "/holdings", "/status"): show_portfolio()
+    elif cmd in ("/portfolio", "/holdings", "/status", "/reserve", "/positions"): show_portfolio()
+    elif cmd == "/release_reserve":
+        try:
+            result = release_protected_reserve()
+            show(result + "\n\n" + holdings_text(), inline([[("🔒 Re-lock reserve", "rs:lock"), ("🔄 Refresh", "pf:r")], [("⚙️ System", "sys:panel")]]), None)
+        except Exception as e:
+            send_alert(f"❌ Could not release protected reserve: {str(e)[:160]}", layer="out")
+    elif cmd == "/lock_reserve":
+        result = lock_protected_reserve()
+        show(result + "\n\n" + holdings_text(), inline([[("🔓 Release reserve", "rs:release"), ("🔄 Refresh", "pf:r")], [("⚙️ System", "sys:panel")]]), None)
     elif cmd == "/markets": buy_menu()
     elif cmd == "/system": system_panel()
     elif cmd in ("/next", "/prev", "next", "prev"):
@@ -6721,7 +6760,6 @@ def handle_command(txt):
     elif cmd == "/search":
         if arg.strip(): search_coin(arg)
         else: STATE["await_search"] = time.time(); show("🔍 SEARCH COIN\nType a coin name (e.g. SOL).", inline([[("🌐 Market", "m:market")]]))
-    elif cmd == "/positions": show(positions_text(), nav_kb())
     elif cmd == "/tracked": show(tracked_coins_text(), nav_kb())
     elif cmd == "/pnl": show(pnl_text(), nav_kb())
     elif cmd == "/history": show(history_text(), nav_kb(), "HTML")
@@ -6923,6 +6961,9 @@ def _handle_callback(data, mid, use):
             show(result + "\n\n" + holdings_text(), inline([[ ("🔄 Refresh Holdings", "pf:r")], [("⚙️ System", "sys:panel")]]), None, use)
         except Exception as e:
             show(f"❌ Could not release protected reserve: {str(e)[:160]}", inline([[ ("💼 Holdings", "pf:r")]]), None, use)
+    elif data == "rs:lock":
+        result = lock_protected_reserve()
+        show(result + "\n\n" + holdings_text(), inline([[("🔓 Release reserve", "rs:release"), ("🔄 Refresh", "pf:r")], [("⚙️ System", "sys:panel")]]), None, use)
     elif data == "sys:panel": system_panel(use)
     elif data == "sys:pause": handle_command("/pause")
     elif data == "sys:resume": handle_command("/resume")
