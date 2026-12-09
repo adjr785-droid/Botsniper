@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: bitget-sniper-bot
+    runtime: python
+    region: frankfurt
+    plan: starter
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /health
+    autoDeploy: true
+    disk:
+      name: sniper-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
+      - key: RENDER_DISK_PATH
+        value: /var/data
+      - key: BITGET_API_KEY
+        sync: false
+      - key: BITGET_API_SECRET
+        sync: false
+      - key: BITGET_API_PASSPHRASE
+        sync: false
+      - key: TG_TOKEN
+        sync: false
+      - key: TG_CHAT_ID
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: TG_USER_ID
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false
