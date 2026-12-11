@@ -4274,19 +4274,13 @@ def _market_candles_with_fallback(sym, timeframe="1h", limit=40, minimum=21):
     return [], "No verified external source (" + "; ".join(failures[:4]) + ")", None
 
 def holdings_technical_metrics(sym, timeframe="1h"):
-    """Display-only RSI/MA metrics from validated external exchange candles."""
+    """Display-only technicals sourced only from CoinGecko market-price history."""
     now = time.time()
-    cache_key = (sym, timeframe)
+    cache_key = ("coingecko", sym, timeframe)
     with _DISPLAY_CANDLE_CACHE_LOCK:
         cached = _DISPLAY_CANDLE_CACHE.get(cache_key)
-        if cached and now - cached[0] < 120: return cached[1]
-    candles, source, timestamp = _market_candles_with_fallback(sym, timeframe, 60, 21)
-    result = {"rsi": None, "ma5": None, "ma10": None, "source": source, "timestamp": timestamp,
-              "timeframe": timeframe}
-    if candles:
-        closes = [c[4] for c in candles]
-        result.update(rsi=rsi_wilder(closes), ma5=sum(closes[-5:]) / 5,
-                      ma10=sum(closes[-10:]) / 10)
+        if cached and now - cached[0] < 1800: return cached[1]
+    result = _coingecko_technical_metrics(sym, timeframe)
     with _DISPLAY_CANDLE_CACHE_LOCK: _DISPLAY_CANDLE_CACHE[cache_key] = (now, result)
     return result
 
@@ -4346,7 +4340,8 @@ def holdings_text():
     except Exception as e: return f"❌ Could not read the live Bitget account: {str(e)[:120]}"
     free = float((bal.get('free') or {}).get('USDT', 0) or 0)
     total_usdt = float((bal.get('total') or {}).get('USDT', free) or 0)
-    lines = ["💼 LIVE BITGET HOLDINGS", "━━━━━━━━━━"] + (["📝 Paper trading remains separate · live monitoring is read-only"] if PAPER["on"] else []); coins_val = 0.0
+    lines = ["💼 LIVE BITGET HOLDINGS", "━━━━━━━━━━",
+             f"Market: {_market_sentiment_label()}"] + (["📝 Paper trading remains separate · live monitoring is read-only"] if PAPER["on"] else []); coins_val = 0.0
     pos = {}  # Never match virtual Paper entries/stops against real wallet assets.
     coins = held_coins(bal, min_value=1.0)
     # Keep sub-$1 assets in the total wallet valuation, but do not itemize them in Holdings.
@@ -4381,7 +4376,7 @@ def holdings_text():
             top, ent, stp = f"🔎 {coin} · Live total ${val:,.2f} (read-only monitored; entry unknown)", "—", "—"
             dca_line = "DCA indicator: not an open bot-managed position"
             stop_line = "STOP-LOSS indicator: not an open bot-managed position"
-        rsi = technical.get("rsi"); rsi_text = f"{rsi:.0f}" if rsi is not None else "unavailable after external-source checks"
+        rsi = technical.get("rsi"); rsi_text = f"{rsi:.0f}" if rsi is not None else "N/A"
         ma5 = technical.get("ma5"); ma10 = technical.get("ma10")
         ma_text = f"MA5 {ma5:.6g} | MA10 {ma10:.6g}" if ma5 is not None and ma10 is not None else "MA5/MA10 unavailable after external-source checks"
         rsi4 = technical_4h.get("rsi"); ma5_4 = technical_4h.get("ma5"); ma10_4 = technical_4h.get("ma10")
@@ -4395,7 +4390,9 @@ def holdings_text():
         ath_meta = _ATHATL_META.get(sym) or {}
         ath_source = ath_meta.get("source") or "source unavailable"
         ath_time = ath_meta.get("timestamp") or "timestamp unavailable"
-        lines += [top, f"Entry: {ent}", f"Stop: {stp}", f"Qty: {amount:.8g}", dca_line, stop_line,
+        quality = _holding_quality(technical, v)
+        lines += [f"{coin} — Price: ${price:,.2f} | Quality: {quality} | Verdict: {v}",
+                  top, f"Entry: {ent}", f"Stop: {stp}", f"Qty: {amount:.8g}", dca_line, stop_line,
                   f"Price: ${price:,.2f} | 1H RSI {rsi_text} | {ma_text}",
                   tech4_text,
                   f"Technical source: 1H {tech_source} · candle {tech_time}",
@@ -7370,6 +7367,8 @@ def ext_labels(x, c, need4=False):
 # CoinGecko market-cap data is supplemental to Bitget's working catalog; it never changes trading decisions.
 _CG_MCAP = {"at": 0.0, "rows": {}}
 _CG_MCAP_TTL = 21600
+_CG_IDS = {}
+_CG_TECH_CACHE = {}
 
 def _market_cap_map(rows):
     """Fetch a cached CoinGecko market-cap snapshot and match exact symbols with a price sanity check."""
@@ -7397,6 +7396,9 @@ def _market_cap_map(rows):
                         cg_price = float(item.get("current_price") or 0)
                         if symbol and cap > 0:
                             data.setdefault(symbol, []).append((cap, cg_price))
+                            coin_id = str(item.get("id") or "")
+                            if coin_id:
+                                _CG_IDS.setdefault(symbol, []).append((coin_id, cg_price))
                     if len(batch) < 250: break
             _CG_MCAP.update(at=now, rows=data)
         except Exception as e:
@@ -7412,6 +7414,73 @@ def _market_cap_map(rows):
         elif len(choices) == 1 and not price:
             result[base] = choices[0][0]
     return result
+
+def _coingecko_technical_metrics(sym, timeframe="1h"):
+    """RSI/MA5/MA10 from CoinGecko prices only; no Bitget or third-party exchange candles."""
+    empty = {"rsi": None, "ma5": None, "ma10": None, "source": "CoinGecko unavailable",
+             "timestamp": None, "timeframe": timeframe}
+    try:
+        base = str(sym).split("/")[0].upper()
+        choices = _CG_IDS.get(base) or []
+        if not choices:
+            _market_cap_map([(base, 0, 0, float((exchange.fetch_ticker(sym) or {}).get("last") or 0))])
+            choices = _CG_IDS.get(base) or []
+        if not choices or not cg_ready(): return empty
+        ticker = exchange.fetch_ticker(sym) or {}
+        live_price = float(ticker.get("last") or 0)
+        valid = [(cid, cp) for cid, cp in choices if cp and live_price and 0.5 <= cp / live_price <= 2.0]
+        if not valid: return empty
+        coin_id = min(valid, key=lambda z: abs((z[1] / live_price) - 1))[0]
+        ck = (coin_id, timeframe)
+        cached = _CG_TECH_CACHE.get(ck)
+        if cached and time.time() - cached[0] < 1800: return cached[1]
+        with _CG_DATA_LOCK:
+            resp = requests.get(f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart",
+                                params={"vs_currency": "usd", "days": "7", "interval": "hourly"}, timeout=12)
+        if resp.status_code == 429:
+            cg_hit(resp)
+            return empty
+        resp.raise_for_status()
+        points = resp.json().get("prices") or []
+        closes = [float(p[1]) for p in points if isinstance(p, (list, tuple)) and len(p) > 1 and float(p[1]) > 0]
+        if timeframe == "4h": closes = closes[::4]
+        if len(closes) < 21: return empty
+        stamp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(float(points[-1][0]) / 1000)) if points else None
+        result = {"rsi": rsi_wilder(closes), "ma5": sum(closes[-5:]) / 5,
+                  "ma10": sum(closes[-10:]) / 10, "source": "CoinGecko market_chart",
+                  "timestamp": stamp, "timeframe": timeframe}
+        _CG_TECH_CACHE[ck] = (time.time(), result)
+        return result
+    except Exception as e:
+        log(f"CoinGecko technicals {sym} {timeframe}: {str(e)[:90]}")
+        return empty
+
+
+def _query_rsi_map(bases, limit=40):
+    """Bound CoinGecko calls per list screen; unqueried or unavailable values remain N/A."""
+    selected = list(dict.fromkeys(str(b).upper() for b in bases))[:max(0, int(limit))]
+    def one(base):
+        data = holdings_technical_metrics(f"{base}/USDT", "1h")
+        return base, data.get("rsi")
+    with CtxPool(max_workers=min(5, max(1, len(selected)))) as pool:
+        return dict(pool.map(one, selected)) if selected else {}
+
+
+def _holding_quality(technical, verdict):
+    rsi, ma5, ma10 = (technical.get(k) for k in ("rsi", "ma5", "ma10"))
+    if rsi is None or ma5 is None or ma10 is None: return "N/A"
+    if str(verdict).upper() in ("SELL", "STRONG SELL", "KNIFE") or (rsi < 40 and ma5 < ma10):
+        return "Weak"
+    if ma5 > ma10 and 48 <= rsi <= 70: return "Strong"
+    return "Good"
+
+
+def _market_sentiment_label():
+    name = str((STATE.get("market_regime") or {}).get("name") or "").upper()
+    if name == "TRENDING_BULLISH": return "Bullish"
+    if name == "BEARISH": return "Bearish"
+    return "Neutral"
+
 
 def _fmt_market_cap(value):
     """Compact USD market cap: 1.4M, 356K, 10K; never render a blank field."""
@@ -7429,10 +7498,15 @@ def query_coin_all(mid=None):
         rows = sorted(token_universe(True), key=lambda r: float(r[1] or 0), reverse=True)
         if not rows:
             show("🪙 COIN ALL\nBitget catalog is not ready yet.", back, None, mid); return
-        caps = _market_cap_map(rows)
-        head = f"{'Coin':<12} {'Price':>13} {'24H %':>9} {'Cap USD':>10}"
-        body = [f"{str(b)[:12]:<12} {_px(p):>13} {float(chg or 0):>+8.2f}% {_fmt_market_cap(caps.get(b)):>10}" for b,chg,vol,p in rows]
-        txt = f"🪙 COIN ALL · {len(rows)} Bitget spot USDT coins\nSorted by 24H change · highest first\n<pre>{html.escape(head + chr(10) + chr(10).join(body))}</pre>\nMarket cap is CoinGecko USD data, matched by ticker and checked against Bitget price; N/A means no reliable match was returned."
+        qdata = _qual_load()
+        rsi_map = _query_rsi_map([r[0] for r in rows], limit=40)
+        head = f"{'Coin':<12} {'24H %':>8} {'RSI':>6} Verdict"
+        body = []
+        for b,chg,vol,price in rows:
+            verdict, _ = _query_stage_verdict(f"{b}/USDT", float(chg or 0), qdata)
+            rv = rsi_map.get(b)
+            body.append(f"{str(b)[:12]:<12} {float(chg or 0):>+7.2f}% {f'{rv:.1f}' if rv is not None else 'N/A':>6} {verdict}")
+        txt = f"🪙 COIN ALL · {len(rows)} Bitget spot USDT coins\nSorted by 24H change · highest first\n<pre>{html.escape(head + chr(10) + chr(10).join(body))}</pre>\nRSI from CoinGecko only; up to 40 top rows are refreshed per screen, other unavailable values show N/A. Verdict is the bot's current read-only six-stage assessment."
         show(txt, back, "HTML", mid)
     except Exception as e:
         show(f"🪙 COIN ALL: ❌ {str(e)[:120]}", back, None, mid)
@@ -7485,13 +7559,16 @@ def query_verdict(mid=None):
         classified.sort(key=lambda z:(order.get(z[0],9),-float(z[3] or 0),-float(z[5] or 0)))
         if not classified:
             show("🧭 VERDICT\nNo coins are currently listed in the Bitget catalog.",back,None,mid); return
-        head=f"{'Coin':<12} {'Price':>12} {'24H %':>9} Verdict"
-        body=[f"{b[:12]:<12} {_px(p):>12} {float(chg or 0):>+8.2f}% {v}" for v,b,p,chg,why,vol in classified]
+        caps = _market_cap_map(all_rows)
+        rsi_map = _query_rsi_map([z[1] for z in classified], limit=40)
+        head=f"{'Coin':<12} {'24H Cap':>10} {'RSI':>6} Verdict"
+        body=[f"{b[:12]:<12} {_fmt_market_cap(caps.get(b)):>10} {f'{rsi_map[b]:.1f}' if rsi_map.get(b) is not None else 'N/A':>6} {v}"
+              for v,b,p,chg,why,vol in classified]
         txt=(f"🧭 VERDICT · {len(classified)} coins\n"
              f"Six-stage scan: {len(scanned)} of {len(liquid)} liquidity-qualified coins checked; lower-volume coins fail Stage 3.\n"
              "Sorted: STRONG BUY → BUY → WATCH → SELL → STRONG SELL → KNIFE\n"
              f"<pre>{html.escape(head + chr(10) + chr(10).join(body))}</pre>\n"
-             "BUY requires all six stages, including the 30-minute Paper Mode. Unscanned eligible coins remain WATCH. This view is read-only.")
+             "Market cap and RSI are CoinGecko data; unavailable values show N/A. BUY requires all six stages, including the 30-minute Paper Mode. This view is read-only.")
         show(txt,back,"HTML",mid)
     except Exception as e:
         show(f"🧭 VERDICT: ❌ {str(e)[:120]}",back,None,mid)
@@ -7518,9 +7595,12 @@ def query_verdict_buy(mid=None):
         candidates.sort(key=lambda z:float(z[2] or 0),reverse=True)
         if not candidates:
             show("🟢 VERDICT BUY\nNo current BUY candidates have passed all six stages and remain valid.", back, None, mid); return
-        head=f"{'Coin':<12} {'Price':>12} {'24H %':>9} Verdict"
-        body=[f"{b[:12]:<12} {_px(p):>12} {float(chg or 0):>+8.2f}% {v}" for b,p,chg,v in candidates]
-        show(f"🟢 VERDICT BUY · {len(candidates)} valid candidates\n<pre>{html.escape(head + chr(10) + chr(10).join(body))}</pre>\nOnly current BUY verdicts are shown; the execution queue still rechecks wallet, fees and risk limits.", back, "HTML", mid)
+        market_rows = token_universe(True)
+        caps = _market_cap_map(market_rows)
+        rsi_map = _query_rsi_map([z[0] for z in candidates], limit=40)
+        head=f"{'Coin':<12} {'24H Cap':>10} {'RSI':>6} Verdict"
+        body=[f"{b[:12]:<12} {_fmt_market_cap(caps.get(b)):>10} {f'{rsi_map[b]:.1f}' if rsi_map.get(b) is not None else 'N/A':>6} {v}" for b,p,chg,v in candidates]
+        show(f"🟢 VERDICT BUY · {len(candidates)} valid candidates\n<pre>{html.escape(head + chr(10) + chr(10).join(body))}</pre>\nMarket cap and RSI are CoinGecko data; unavailable values show N/A. Only current BUY candidates are shown; execution still rechecks wallet, fees and risk limits.", back, "HTML", mid)
     except Exception as e:
         show(f"🟢 VERDICT BUY: ❌ {str(e)[:120]}", back, None, mid)
 
@@ -7537,18 +7617,22 @@ def query_individual_analysis(query, mid=None):
         price=float(t.get("last") or 0)
         one=holdings_technical_metrics(sym, "1h")
         four=holdings_technical_metrics(sym, "4h")
+        qrow=(_qual_load().get(sym) or {})
+        pct = float(t.get("percentage") or 0)
+        cap = _market_cap_map([(base, pct, float(t.get("quoteVolume") or 0), price)]).get(base)
+        verdict, _why = _query_stage_verdict(sym, pct, _qual_load())
+        rsi = one.get("rsi")
         head=f"{'Timeframe':<10} {'RSI':>7} {'MA5':>13} {'MA10':>13}"
         def _tech_row(label, data):
-            rsi, ma5, ma10 = data.get("rsi"), data.get("ma5"), data.get("ma10")
-            return f"{label:<10} {('%.1f'%rsi) if rsi is not None else '—':>7} {_px(ma5) if ma5 is not None else '—':>13} {_px(ma10) if ma10 is not None else '—':>13}"
+            rv, ma5, ma10 = data.get("rsi"), data.get("ma5"), data.get("ma10")
+            return f"{label:<10} {('%.1f'%rv) if rv is not None else 'N/A':>7} {_px(ma5) if ma5 is not None else 'N/A':>13} {_px(ma10) if ma10 is not None else 'N/A':>13}"
         rows_tech = _tech_row("1H", one) + chr(10) + _tech_row("4H", four)
-        qrow=(_qual_load().get(sym) or {})
         rows=[[("📋 Full analysis",f"analyze:{base}")]]
         if qrow.get("status")=="BUY": rows.append([("⭐ Mark BUY for execution",f"qb:{base}")])
         rows.append([("🔙 Query","q:menu"),("🏠 Main menu","m:main")])
         source_note = (f"1H source: {one.get('source')} · {one.get('timestamp') or 'no timestamp'}\n"
                        f"4H source: {four.get('source')} · {four.get('timestamp') or 'no timestamp'}")
-        show(f"🔬 INDIVIDUAL COIN ANALYSIS · {sym}\nBitget live price: {_px(price)}\n<pre>{html.escape(head + chr(10) + rows_tech)}</pre>\n{html.escape(source_note)}\nSix-stage status: {qrow.get('status','NOT QUALIFIED')}\n{qrow.get('reason','No completed qualification record yet.')}", inline(rows), "HTML", mid)
+        show(f"🔬 INDIVIDUAL COIN ANALYSIS · {sym}\n24H market cap: {_fmt_market_cap(cap)}\nBitget price: {_px(price)}\nRSI: {f'{rsi:.1f}' if rsi is not None else 'N/A'}\nVerdict: {verdict}\n\nON-DEMAND TECHNICALS\n<pre>{html.escape(head + chr(10) + rows_tech)}</pre>\n{html.escape(source_note)}\nSix-stage status: {qrow.get('status','NOT QUALIFIED')}\n{qrow.get('reason','No completed qualification record yet.')}", inline(rows), "HTML", mid)
     except Exception as e:
         show(f"🔬 {sym}: ❌ {str(e)[:120]}", back, None, mid)
 
