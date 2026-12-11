@@ -7636,23 +7636,23 @@ def query_verdict(mid=None):
         order = {"STRONG BUY":0,"BUY":1,"WATCH":2,"SELL":3,"STRONG SELL":4,"KNIFE":5}
         classified.sort(key=lambda z:(order.get(z[0],9),-float(z[3] or 0),-float(z[5] or 0)))
         if not classified:
-            show("🧭 VERDICT\\nNo coins are currently listed in the Bitget catalog.",back,None,mid); return
+            show("🧭 VERDICT\nNo coins are currently listed in the Bitget catalog.",back,None,mid); return
         rsi_map = _query_rsi_map([z[1] for z in classified], limit=40)
         icons = {"STRONG BUY":"🟢","BUY":"🟢","WATCH":"🟡","SELL":"🔴","STRONG SELL":"🔴","KNIFE":"⚠️"}
         blocks = []
         for verdict,b,price,pct,why,vol in classified:
             rv = rsi_map.get(b)
             blocks.append(
-                f"🪙 {b} · {float(pct or 0):+.2f}%\\n"
-                f"RSI: {f'{rv:.1f}' if rv is not None else 'N/A'}\\n"
-                f"Verdict: {icons.get(verdict, '⚪')} {verdict}\\n"
+                f"🪙 {b} · {float(pct or 0):+.2f}%\n"
+                f"RSI: {f'{rv:.1f}' if rv is not None else 'N/A'}\n"
+                f"Verdict: {icons.get(verdict, '⚪')} {verdict}\n"
                 "____________"
             )
-        txt=(f"🧭 VERDICT · {len(classified)} coins\\n"
-             f"Six-stage scan: {len(scanned)} of {len(liquid)} liquidity-qualified coins checked; lower-volume coins fail Stage 3.\\n"
-             "Sorted: STRONG BUY → BUY → WATCH → SELL → STRONG SELL → KNIFE\\n\\n"
-             + "\\n".join(blocks)
-             + "\\nRSI is from CoinGecko; up to 40 coin values are refreshed per screen, and unavailable values show N/A. BUY requires all six stages, including the 30-minute Paper Mode. This view is read-only.")
+        txt=(f"🧭 VERDICT · {len(classified)} coins\n"
+             f"Six-stage scan: {len(scanned)} of {len(liquid)} liquidity-qualified coins checked; lower-volume coins fail Stage 3.\n"
+             "Sorted: STRONG BUY → BUY → WATCH → SELL → STRONG SELL → KNIFE\n\n"
+             + "\n".join(blocks)
+             + "\nRSI is from CoinGecko; up to 40 coin values are refreshed per screen, and unavailable values show N/A. BUY requires all six stages, including the 30-minute Paper Mode. This view is read-only.")
         show(txt,back,None,mid)
     except Exception as e:
         show(f"🧭 VERDICT: ❌ {str(e)[:120]}",back,None,mid)
