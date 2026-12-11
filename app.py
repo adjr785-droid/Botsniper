@@ -7605,7 +7605,7 @@ def query_verdict(mid=None):
              f"Six-stage scan: {len(scanned)} of {len(liquid)} liquidity-qualified coins checked; lower-volume coins fail Stage 3.\n"
              "Sorted: STRONG BUY → BUY → WATCH → SELL → STRONG SELL → KNIFE\n"
              f"<pre>{html.escape(head + chr(10) + chr(10).join(body))}</pre>\n"
-             "Market cap and RSI are CoinGecko data; unavailable values show N/A. BUY requires all six stages, including the 30-minute Paper Mode. This view is read-only.\\n____________")
+             "Market cap and RSI are CoinGecko data; unavailable values show N/A. BUY requires all six stages, including the 30-minute Paper Mode. This view is read-only.\n____________")
         show(txt,back,"HTML",mid)
     except Exception as e:
         show(f"🧭 VERDICT: ❌ {str(e)[:120]}",back,None,mid)
@@ -7637,7 +7637,7 @@ def query_verdict_buy(mid=None):
         rsi_map = _query_rsi_map([z[0] for z in candidates], limit=40)
         head=f"{'Coin':<12} {'24H Cap':>10} {'RSI':>6} Verdict"
         body=[f"{b[:12]:<12} {_fmt_market_cap(caps.get(b)):>10} {f'{rsi_map[b]:.1f}' if rsi_map.get(b) is not None else 'N/A':>6} {v}" for b,p,chg,v in candidates]
-        show(f"🟢 VERDICT BUY · {len(candidates)} valid candidates\n<pre>{html.escape(head + chr(10) + chr(10).join(body))}</pre>\nMarket cap and RSI are CoinGecko data; unavailable values show N/A. Only current BUY candidates are shown; execution still rechecks wallet, fees and risk limits.\\n____________", back, "HTML", mid)
+        show(f"🟢 VERDICT BUY · {len(candidates)} valid candidates\n<pre>{html.escape(head + chr(10) + chr(10).join(body))}</pre>\nMarket cap and RSI are CoinGecko data; unavailable values show N/A. Only current BUY candidates are shown; execution still rechecks wallet, fees and risk limits.\n____________", back, "HTML", mid)
     except Exception as e:
         show(f"🟢 VERDICT BUY: ❌ {str(e)[:120]}", back, None, mid)
 
@@ -7669,7 +7669,7 @@ def query_individual_analysis(query, mid=None):
         rows.append([("🔙 Query","q:menu"),("🏠 Main menu","m:main")])
         source_note = (f"1H source: {one.get('source')} · {one.get('timestamp') or 'no timestamp'}\n"
                        f"4H source: {four.get('source')} · {four.get('timestamp') or 'no timestamp'}")
-        show(f"🔬 INDIVIDUAL COIN ANALYSIS · {sym}\n24H market cap: {_fmt_market_cap(cap)}\nBitget price: {_px(price)}\nRSI: {f'{rsi:.1f}' if rsi is not None else 'N/A'}\nVerdict: {verdict}\n\nON-DEMAND TECHNICALS\n<pre>{html.escape(head + chr(10) + rows_tech)}</pre>\n{html.escape(source_note)}\nSix-stage status: {qrow.get('status','NOT QUALIFIED')}\n{qrow.get('reason','No completed qualification record yet.')}\\n____________", inline(rows), "HTML", mid)
+        show(f"🔬 INDIVIDUAL COIN ANALYSIS · {sym}\n24H market cap: {_fmt_market_cap(cap)}\nBitget price: {_px(price)}\nRSI: {f'{rsi:.1f}' if rsi is not None else 'N/A'}\nVerdict: {verdict}\n\nON-DEMAND TECHNICALS\n<pre>{html.escape(head + chr(10) + rows_tech)}</pre>\n{html.escape(source_note)}\nSix-stage status: {qrow.get('status','NOT QUALIFIED')}\n{qrow.get('reason','No completed qualification record yet.')}\n____________", inline(rows), "HTML", mid)
     except Exception as e:
         show(f"🔬 {sym}: ❌ {str(e)[:120]}", back, None, mid)
 
@@ -7740,7 +7740,7 @@ def search_coin(query, mid=None):
              f"RSI: {rsi:.1f}" if rsi is not None else "RSI: N/A",
              f"Verdict: {verdict}"]
     if is_untradable(sym): lines.append("⚠️ Bitget refused this coin through the bot's API; buy it in the Bitget app.")
-    show("\n".join(lines), inline([[("🔬 Full analysis", f"analyze:{base}")], back]), None, mid)
+    show("\n".join(lines + ["____________"]), inline([[("🔬 Full analysis", f"analyze:{base}")], back]), None, mid)
 
 def paper_screen(mid=None, note=""):
     if PAPER["on"]:
