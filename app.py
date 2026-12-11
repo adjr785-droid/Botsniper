@@ -504,7 +504,7 @@ def live_bal(block=True, max_age=20):
         bal = REAL.fetch_balance(); free = float((bal.get("free") or {}).get("USDT", 0) or 0)
         total_usdt = float((bal.get("total") or {}).get("USDT", free) or 0)
         cv = sum(a * px for _, _, a, px in held_coins(bal)); tot = total_usdt + cv; r = _NGN.get("r")
-        _LB["s"] = f"💰 ${tot:,.2f}" + (f" (₦{tot * r:,.0f})" if r else "") + f" · Cash ${max(0.0, free - pending_rebuy_usdt()):,.2f}"; _LB["t"] = time.time()
+        _LB["s"] = f"💰 ${tot:,.2f}" + (f" (₦{tot * r:,.0f})" if r else "") + f" · Cash ${free:,.2f}"; _LB["t"] = time.time()
     except Exception as _e: _swallow(_e)
     return _LB["s"]
 
@@ -524,12 +524,15 @@ def _live_inventory_poll():
     try:
         c.execute("CREATE TABLE IF NOT EXISTS live_holdings (coin TEXT PRIMARY KEY, symbol TEXT, amount REAL NOT NULL, price REAL, value_usdt REAL, checked_at INTEGER NOT NULL)")
         previous = {r["coin"]: dict(r) for r in c.execute("SELECT * FROM live_holdings")}
+        seeded_row = c.execute("SELECT v FROM kv WHERE k='live_inventory_seeded'").fetchone()
+        seeded = bool(seeded_row and seeded_row[0] == "1")
         current = {r[0]: r for r in rows}
         c.execute("DELETE FROM live_holdings")
         c.executemany("INSERT INTO live_holdings (coin,symbol,amount,price,value_usdt,checked_at) VALUES (?,?,?,?,?,?)", rows)
+        c.execute("INSERT OR REPLACE INTO kv (k,v) VALUES ('live_inventory_seeded','1')")
         c.commit()
     finally: c.close()
-    if previous:
+    if seeded:
         changes = []
         for coin, row in current.items():
             old = previous.get(coin)
