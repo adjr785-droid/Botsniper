@@ -7967,7 +7967,7 @@ def handle_command(txt):
         if STATE.get("chat_mode"):
             _L.ctx = "chat"; chat_room(raw)
         else:
-            tech_request = re.fullmatch(r"([A-Z0-9]{2,15})\\s+(?:(?:RSI|MA5|MA10)\\s*)+", raw.strip().upper())
+            tech_request = re.fullmatch(r"([A-Z0-9]{2,15})\s+(?:(?:RSI|MA5|MA10)\s*)+", raw.strip().upper())
             if tech_request:
                 query_individual_analysis(tech_request.group(1)); return
             waiting_query = time.time() - STATE.get("await_query_coin", 0) < 180
