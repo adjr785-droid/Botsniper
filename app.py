@@ -4361,7 +4361,7 @@ def holdings_text():
     except Exception as e: return f"❌ Could not read the live Bitget account: {str(e)[:120]}"
     free = float((bal.get('free') or {}).get('USDT', 0) or 0)
     total_usdt = float((bal.get('total') or {}).get('USDT', free) or 0)
-    lines = [f"💼 LIVE BITGET HOLDINGS · {_market_sentiment_label()}", "━━━━━━━━━━"] + (["📝 Paper trading remains separate · live monitoring is read-only"] if PAPER["on"] else []); coins_val = 0.0
+    lines = ["💼 LIVE BITGET HOLDINGS", f"Market Sentiment: {_market_sentiment_label()}", "━━━━━━━━━━", "COIN ALL"] + (["📝 Paper trading remains separate · live monitoring is read-only"] if PAPER["on"] else []); coins_val = 0.0
     pos = {}  # Never match virtual Paper entries/stops against real wallet assets.
     coins = held_coins(bal, min_value=1.0)
     # Resolve CoinGecko IDs once before concurrent per-coin technical lookups.
@@ -4400,6 +4400,12 @@ def holdings_text():
             dca_line = "DCA indicator: not an open bot-managed position"
             stop_line = "STOP-LOSS indicator: not an open bot-managed position"
         rsi = technical.get("rsi"); rsi_text = f"{rsi:.0f}" if rsi is not None else "N/A"
+        try:
+            _ticker = tickers_cached().get(sym) or {}
+            _change = _ticker.get("percentage")
+            change_text = f"{float(_change):+.2f}%" if _change is not None else "N/A"
+        except Exception:
+            change_text = "N/A"
         ma5 = technical.get("ma5"); ma10 = technical.get("ma10")
         ma_text = f"MA5 {ma5:.6g} | MA10 {ma10:.6g}" if ma5 is not None and ma10 is not None else "MA5/MA10 unavailable after external-source checks"
         rsi4 = technical_4h.get("rsi"); ma5_4 = technical_4h.get("ma5"); ma10_4 = technical_4h.get("ma10")
@@ -4414,9 +4420,12 @@ def holdings_text():
         ath_source = ath_meta.get("source") or "source unavailable"
         ath_time = ath_meta.get("timestamp") or "timestamp unavailable"
         quality = _holding_quality(technical, v)
-        lines += [f"{coin} — Price: ${price:,.2f} | Quality: {quality} | Verdict: {v}",
+        lines += [f"{coin:<12}{change_text:>9}",
+                  f"{'RSI':<12}{rsi_text:>9}",
+                  f"{'Verdict':<12}{v:>9}",
+                  f"Price: ${price:,.2f} | Quality: {quality}",
                   top, f"Entry: {ent}", f"Stop: {stp}", f"Qty: {amount:.8g}", dca_line, stop_line,
-                  f"Price: ${price:,.2f} | 1H RSI {rsi_text} | {ma_text}",
+                  f"Price: ${price:,.2f} | {ma_text}",
                   tech4_text,
                   f"Technical source: 1H {tech_source} · candle {tech_time}",
                   f"Technical source: 4H {technical_4h.get('source') or 'unavailable'} · candle {technical_4h.get('timestamp') or 'unavailable'}",
