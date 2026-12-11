@@ -2499,17 +2499,17 @@ def place_market_buy(sym, spend):
             room = max(0.0, min(free, available_capital * LIVE_BUY_CAP_PCT / 100.0 - exposure))
             total_allocation = min(total_allocation, math.floor(room * 100) / 100)
             if total_allocation < MIN_ORDER_USDT:
-                raise ValueError(f"10% aggregate live allocation limit reached or insufficient free USDT (free ${{free:.2f}, open tracked exposure ${{exposure:.2f}, remaining live room ${{room:.2f})")
+                raise ValueError(f"10% aggregate live allocation limit reached or insufficient free USDT (free ${free:.2f}, open tracked exposure ${exposure:.2f}, remaining live room ${room:.2f})")
         quote = math.floor(total_allocation / (1 + _fee_rate(sym)) * 100) / 100
         if quote < MIN_ORDER_USDT:
-            raise ValueError(f"Total allocation ${{total_allocation:.2f} is too small to cover the Bitget minimum order ${{MIN_ORDER_USDT:.2f} plus fees")
+            raise ValueError(f"Total allocation ${total_allocation:.2f} is too small to cover the Bitget minimum order ${MIN_ORDER_USDT:.2f} plus fees")
         try:
             o = exchange.create_market_buy_order(sym, quote, {'createMarketBuyOrderRequiresPrice': False})
             try: o["_quote"] = quote
             except Exception as _e: _swallow(_e)
             _record_successful_buy()
             if total_allocation + 1e-9 < requested_allocation:
-                send_alert(f"⚠️ LIVE BUY SIZE CAPPED: requested ${{requested_allocation:.2f}; submitted within remaining 10% aggregate room (${{total_allocation:.2f}).", layer="alert")
+                send_alert(f"⚠️ LIVE BUY SIZE CAPPED: requested ${requested_allocation:.2f}; submitted within remaining 10% aggregate room (${total_allocation:.2f}).", layer="alert")
             return o
         except Exception as e:
             if _unified_only_error(e):
@@ -7584,7 +7584,7 @@ def search_coin(query, mid=None):
 def paper_screen(mid=None, note=""):
     if PAPER["on"]:
         w, eq, start, n = paper_summary()
-        txt = (f"📝 PAPER MODE · ON\n━━━━━━━━━━\nVirtual account: ${{eq:,.2f} (started ${{start:,.0f}) · {((eq / start - 1) * 100 if start else 0):+.2f}%\n"
+        txt = (f"📝 PAPER MODE · ON\n━━━━━━━━━━\nVirtual account: ${eq:,.2f} (started ${start:,.0f}) · {((eq / start - 1) * 100 if start else 0):+.2f}%\n"
                f"Open {len(get_positions())}/{MAX_OPEN_POSITIONS} · closed trades {n}\nFees {_fee_rate('BTC/USDT') * 100:.2f}% per side + {PAPER_SLIPPAGE_PCT:g}% slippage per fill. Real orders are blocked.\n"
                "Same gates, AI, sizing, stops and take-profits as live.")
         rows = [[("📊 Paper report", "a:pnl"), ("💼 Holdings", "pf:r")], [("♻️ Reset account", "pp:reset")]]
