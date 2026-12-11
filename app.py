@@ -4273,7 +4273,8 @@ def holdings_text():
     lines = ["💼 LIVE BITGET HOLDINGS", "━━━━━━━━━━"] + (["📝 Paper trading remains separate · live monitoring is read-only"] if PAPER["on"] else []); coins_val = 0.0
     pos = {}  # Never match virtual Paper entries/stops against real wallet assets.
     coins = held_coins(bal, min_value=1.0)
-    dust = [x for x in held_coins(bal, min_value=0.0) if x[2] * x[3] < 1.0]
+    # Keep sub-$1 assets in the total wallet valuation, but do not itemize them in Holdings.
+    dust_value = sum(amount * price for _, _, amount, price in held_coins(bal, min_value=0.0) if amount * price < 1.0)
     with CtxPool(max_workers=min(8, max(1, len(coins)))) as ex:
         verdicts = list(ex.map(lambda c: position_advice(c[0]), coins)) if coins else []
         technicals = list(ex.map(lambda c: holdings_technical_metrics(c[0]), coins)) if coins else []
@@ -4319,14 +4320,7 @@ def holdings_text():
                   f"Technical source: {tech_source} · candle {tech_time}",
                   f"Market view: {v} | {ath_text} | {atl_text}",
                   f"ATH/ATL source: {ath_source} · checked {ath_time}", ""]
-    if dust:
-        dust_value = sum(amount * price for _, _, amount, price in dust)
-        coins_val += dust_value
-        lines += ["🪙 LOW-VALUE / DUST BALANCES (display only; not eligible for bot trades):"]
-        lines += [f"{coin}: {amount:.8g} · ${amount * price:.4f}" for _, coin, amount, price in dust[:30]]
-        if len(dust) > 30:
-            lines.append(f"...and {len(dust) - 30} more low-value balances")
-        lines.append("")
+    coins_val += dust_value
     try:
         sk = [f"{c} {float(a_):.6g}" for c, a_ in (bal.get('total') or {}).items() if a_ and float(a_) > 0 and is_stock_token(c)]
     except Exception: sk = []
