@@ -4420,9 +4420,10 @@ def holdings_text():
         ath_source = ath_meta.get("source") or "source unavailable"
         ath_time = ath_meta.get("timestamp") or "timestamp unavailable"
         quality = _holding_quality(technical, v)
+        verdict_icon = "🟢" if str(v).upper().startswith("BUY") else "🔴" if str(v).upper().startswith("SELL") else "⚪"
         lines += [f"{coin:<12}{change_text:>9}",
                   f"{'RSI':<12}{rsi_text:>9}",
-                  f"{'Verdict':<12}{v:>9}",
+                  f"{'Verdict':<12}{verdict_icon} {v:>7}",
                   f"Price: ${price:,.2f} | Quality: {quality}",
                   top, f"Entry: {ent}", f"Stop: {stp}", f"Qty: {amount:.8g}", dca_line, stop_line,
                   f"Price: ${price:,.2f} | {ma_text}",
