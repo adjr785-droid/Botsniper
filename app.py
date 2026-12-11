@@ -4478,7 +4478,8 @@ def holdings_text():
     summary.append("Wallet monitor: " + (f"updated {int(time.time() - monitor_at)}s ago" if monitor_at else "waiting for first successful live check"))
     summary += ([f"Rate: $1 = ₦{r:,.0f}"] if r else [])
     return "\n".join(lines[:2] + summary + ["━━━━━━━━━━"] + lines[2:] + ["____________"])
-l entry-timing label from 1h structure, RSI, extension and short-term impulse."""
+def entry_timing(sym, ticker=None, force=False):
+    """Build an entry-timing label from 1h structure, RSI, extension and short-term impulse."""
     cached = _ENTRY_TIMING_CACHE.get(sym)
     if cached and not force and time.time() - cached[0] < 90:
         return cached[1]
