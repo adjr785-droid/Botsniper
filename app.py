@@ -3712,18 +3712,25 @@ def held_coins(bal=None, min_value=1.0):
     return out
 
 def _bitget_private_call(names, params=None):
-    """Call a Bitget private implicit CCXT endpoint across CCXT naming variants."""
-    last = None
+    """Allow only Bitget's three dedicated BGB-conversion endpoints through Paper Mode."""
+    allowed = {
+        "privateConvertGetV2ConvertBgbConvertCoinList",
+        "private_convert_get_v2_convert_bgb_convert_coin_list",
+        "privateConvertPostV2ConvertBgbConvert",
+        "private_convert_post_v2_convert_bgb_convert",
+        "privateConvertGetV2ConvertBgbConvertRecords",
+        "private_convert_get_v2_convert_bgb_convert_records",
+    }
     for name in names:
-        fn = getattr(exchange, name, None)
+        if name not in allowed:
+            continue
+        fn = getattr(REAL, name, None)
         if callable(fn):
             return fn(params or {})
     raise RuntimeError("Your installed CCXT version does not expose Bitget's BGB-convert API; update ccxt and redeploy.")
 
 def bgb_convert_eligible():
     """Read Bitget's authoritative small-balance conversion list (Classic Spot account)."""
-    if PAPER.get("on"):
-        raise RuntimeError("BGB dust conversion is disabled in Paper Mode; switch to Live Mode first.")
     response = _bitget_private_call(
         ("privateConvertGetV2ConvertBgbConvertCoinList", "private_convert_get_v2_convert_bgb_convert_coin_list")
     ) or {}
@@ -3797,8 +3804,6 @@ def bgb_dust_convert(mid=None):
     if not coins or time.time() - float(pending.get("time", 0)) > 300:
         STATE.pop("bgb_dust_pending", None)
         show("⌛ The conversion preview expired. Refresh the eligible list before confirming.", inline([[ ("🪙 Refresh dust list", "a:dust") ]]), None, mid); return
-    if PAPER.get("on"):
-        show("⛔ Dust conversion is unavailable in Paper Mode.", inline([[ ("🛠 Tools", "m:tool") ]]), None, mid); return
     confirmed, pending_orders, failed = [], [], []
     try:
         with EXEC_LOCK:
