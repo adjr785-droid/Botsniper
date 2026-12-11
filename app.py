@@ -8473,6 +8473,7 @@ if __name__ == "__main__":
         PAPER["on"] = True
         _fallback_mode = "PAPER"
         log(f"account mode restore failed closed to {_fallback_mode}: {str(e)[:100]}")
+    STATE["live_stop_gate"] = not PAPER["on"]
     try: STATE["boot_recent"], STATE["boot_why"] = boot_check()
     except Exception as e: log(f"boot_check: {e}")
     try:
