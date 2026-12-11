@@ -1186,15 +1186,30 @@ PAPER_START_USDT = max(10.0, _efloat("PAPER_START_USDT", "100"))
 PAPER_SLIPPAGE_PCT = max(0.0, _efloat("PAPER_SLIPPAGE_PCT", "0.05"))   # every simulated market fill is this much worse than the quote
 PAPER_LOCK = threading.RLock()
 
+def _paper_wallet_get():
+    # Qualification simulation uses one stable virtual wallet in both account modes.
+    c = conn(True)
+    try:
+        r = c.execute("SELECT v FROM kv WHERE k=?", ("paper:paper_wallet",)).fetchone()
+        return r["v"] if r else ""
+    finally: c.close()
+
+def _paper_wallet_set(value):
+    c = conn(True)
+    try:
+        c.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", ("paper:paper_wallet", str(value)))
+        c.commit()
+    finally: c.close()
+
 class PaperEx:
     """A simulated account. Prices, candles and markets come from the real exchange; balances, orders, stops and fees are simulated.
     The bot's own buy/sell/stop code runs unchanged on top of it, so paper results show what the real code would have done."""
     def _w(self):
-        try: w = json.loads(kv_get("paper_wallet", "") or "")
+        try: w = json.loads(_paper_wallet_get() or "")
         except Exception: w = None
         if not isinstance(w, dict) or "free" not in w: w = {"free": {"USDT": PAPER_START_USDT}, "orders": [], "nid": 1, "start": PAPER_START_USDT}
         return w
-    def _save(self, w): kv_set("paper_wallet", json.dumps(w))
+    def _save(self, w): _paper_wallet_set(json.dumps(w))
     def _quote(self, sym, side):
         t = REAL.fetch_ticker(sym); last = float(t.get("last") or 0)
         q = float((t.get("ask") if side == "buy" else t.get("bid")) or last or 0)
