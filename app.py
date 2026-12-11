@@ -548,6 +548,9 @@ def _live_inventory_loop():
     while True:
         try:
             n = _live_inventory_poll(); STATE["live_inventory_at"] = time.time(); STATE["live_inventory_count"] = n
+            if not STATE.get("live_inventory_logged"):
+                log(f"live wallet monitor active: {n} non-stable holdings snapshotted; read-only")
+                STATE["live_inventory_logged"] = True
         except Exception as e: log(f"live wallet monitor unavailable (no order action taken): {str(e)[:140]}")
         time.sleep(60)
 
@@ -4271,6 +4274,8 @@ def holdings_text():
                f"Total live spot balance: ${total_spot:,.2f}{_ngn(total_spot, r)}", f"Coins: ${coins_val:,.2f}"]
     if PAPER["on"]: summary.append(f"Paper-mode PnL (separate virtual account): {d['pnl']:+,.2f} USDT")
     else: summary.append(f"Today's PnL: {d['pnl']:+,.2f} USDT")
+    monitor_at = STATE.get("live_inventory_at")
+    summary.append("Wallet monitor: " + (f"updated {int(time.time() - monitor_at)}s ago" if monitor_at else "waiting for first successful live check"))
     summary += ([f"Rate: $1 = ₦{r:,.0f}"] if r else []) + ["━━━━━━━━━━"]
     return "\n".join(head + summary + lines[len(head):])
 
