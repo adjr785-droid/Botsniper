@@ -464,7 +464,7 @@ def alert_layer(msg, kb=None):
 
 def send_alert(msg, kb=None, mode=None, layer=None):
     ctx = getattr(_L, "ctx", None)
-    if PAPER["on"] and not str(msg).startswith("📝") and (layer or "alert") != "chat" and ctx != "chat": msg = "📝 PAPER · " + str(msg)
+    if PAPER["on"] and not str(msg).startswith(("📝", "🔎 LIVE WALLET")) and (layer or "alert") != "chat" and ctx != "chat": msg = "📝 PAPER · " + str(msg)
     layer = layer or ("chat" if ctx == "chat" else "out" if ctx == "out" else "alert")
     if layer == "chat" and SINGLE_SCREEN:
         alert_layer(msg, kb)      # one-screen mode: notifications go to the Inbox, never as extra messages
@@ -501,11 +501,52 @@ def live_bal(block=True, max_age=20):
             threading.Thread(target=bg, daemon=True).start()
         return _LB["s"]
     try:
-        bal = exchange.fetch_balance(); free = float((bal.get("free") or {}).get("USDT", 0) or 0)
-        cv = sum(a * px for _, _, a, px in held_coins(bal)); tot = free + cv; r = _NGN.get("r")
+        bal = REAL.fetch_balance(); free = float((bal.get("free") or {}).get("USDT", 0) or 0)
+        total_usdt = float((bal.get("total") or {}).get("USDT", free) or 0)
+        cv = sum(a * px for _, _, a, px in held_coins(bal)); tot = total_usdt + cv; r = _NGN.get("r")
         _LB["s"] = f"💰 ${tot:,.2f}" + (f" (₦{tot * r:,.0f})" if r else "") + f" · Cash ${max(0.0, free - pending_rebuy_usdt()):,.2f}"; _LB["t"] = time.time()
     except Exception as _e: _swallow(_e)
     return _LB["s"]
+
+def _live_inventory_poll():
+    """Read-only real Bitget wallet snapshot; never submits, edits, or cancels orders."""
+    bal = REAL.fetch_balance() or {}; totals = bal.get("total") or {}; now = int(time.time()); rows = []
+    for coin, raw in totals.items():
+        coin = str(coin).upper()
+        try: amount = float(raw or 0)
+        except (TypeError, ValueError): continue
+        if amount <= 0 or coin in STABLES or coin in EXCLUDE_COINS or is_stock_token(coin) or re.search(r"\d+[LS]$", coin): continue
+        try: price = float(_asset_usdt_price(coin))
+        except Exception: price = None
+        value = amount * price if price is not None and price > 0 else None
+        rows.append((coin, f"{coin}/USDT", amount, price, value, now))
+    c = conn(True)
+    try:
+        c.execute("CREATE TABLE IF NOT EXISTS live_holdings (coin TEXT PRIMARY KEY, symbol TEXT, amount REAL NOT NULL, price REAL, value_usdt REAL, checked_at INTEGER NOT NULL)")
+        previous = {r["coin"]: dict(r) for r in c.execute("SELECT * FROM live_holdings")}
+        current = {r[0]: r for r in rows}
+        c.execute("DELETE FROM live_holdings")
+        c.executemany("INSERT INTO live_holdings (coin,symbol,amount,price,value_usdt,checked_at) VALUES (?,?,?,?,?,?)", rows)
+        c.commit()
+    finally: c.close()
+    if previous:
+        changes = []
+        for coin, row in current.items():
+            old = previous.get(coin)
+            if old is None: changes.append(f"{coin} appeared · {row[2]:.8g}")
+            elif abs(float(row[2]) - float(old.get("amount") or 0)) > max(1e-10, abs(float(old.get("amount") or 0)) * 0.01): changes.append(f"{coin} quantity changed: {float(old.get("amount") or 0):.8g} → {row[2]:.8g}")
+        for coin in previous:
+            if coin not in current: changes.append(f"{coin} no longer in wallet")
+        if changes: send_alert("🔎 LIVE WALLET CHANGE (read-only)\n" + "\n".join(changes[:12]), layer="alert")
+    return len(rows)
+
+def _live_inventory_loop():
+    time.sleep(8)
+    while True:
+        try:
+            n = _live_inventory_poll(); STATE["live_inventory_at"] = time.time(); STATE["live_inventory_count"] = n
+        except Exception as e: log(f"live wallet monitor unavailable (no order action taken): {str(e)[:140]}")
+        time.sleep(60)
 
 def carrier_text():
     try: return live_bal(False, 25) or KB_TEXT
@@ -931,6 +972,7 @@ def init_db():
             live_c.execute("""CREATE TABLE IF NOT EXISTS coins (base TEXT PRIMARY KEY, status TEXT, reason TEXT, price REAL, pct REAL, vol REAL, first_seen INTEGER, last_seen INTEGER)""")
             live_c.execute("""CREATE TABLE IF NOT EXISTS coin_history (base TEXT NOT NULL, bucket INTEGER NOT NULL, price REAL, pct REAL, vol REAL, PRIMARY KEY(base,bucket))""")
             live_c.execute("CREATE INDEX IF NOT EXISTS idx_coin_history_bucket ON coin_history(bucket)")
+            live_c.execute("""CREATE TABLE IF NOT EXISTS live_holdings (coin TEXT PRIMARY KEY, symbol TEXT, amount REAL NOT NULL, price REAL, value_usdt REAL, checked_at INTEGER NOT NULL)""")
             live_c.commit()
         finally:
             live_c.close()
@@ -1008,7 +1050,9 @@ def _snapshot(path):
             c.commit()
             import hashlib
             h = hashlib.sha1()      # hash of the CONTENT (not the file bytes), ignoring Telegram message ids, so only real changes cause a new commit
+            names = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             for t in ("positions", "trades", "daily", "kv"):
+                if t not in names: continue
                 try:
                     for r in c.execute(f"SELECT * FROM {t} ORDER BY 1"):
                         if t == "kv" and str(r[0]).startswith(("disp_", "alert_mid", "kb_")): continue
@@ -4151,12 +4195,13 @@ def lock_protected_reserve():
 
 
 def holdings_text():
-    try: bal = exchange.fetch_balance()
-    except Exception as e: return f"❌ Could not read the account: {str(e)[:120]}"
+    # Read-only real Bitget wallet; Paper positions remain strictly separate.
+    try: bal = REAL.fetch_balance()
+    except Exception as e: return f"❌ Could not read the live Bitget account: {str(e)[:120]}"
     free = float((bal.get('free') or {}).get('USDT', 0) or 0)
     total_usdt = float((bal.get('total') or {}).get('USDT', free) or 0)
-    lines = ["💼 HOLDINGS", "━━━━━━━━━━"] + ([_ptag().strip()] if PAPER["on"] else []); coins_val = 0.0
-    pos = {p['symbol']: p for p in get_positions()}
+    lines = ["💼 LIVE BITGET HOLDINGS", "━━━━━━━━━━"] + (["📝 Paper trading remains separate · live monitoring is read-only"] if PAPER["on"] else []); coins_val = 0.0
+    pos = {}  # Never match virtual Paper entries/stops against real wallet assets.
     coins = held_coins(bal, min_value=1.0)
     dust = [x for x in held_coins(bal, min_value=0.0) if x[2] * x[3] < 1.0]
     with CtxPool(max_workers=min(8, max(1, len(coins)))) as ex:
@@ -4186,7 +4231,7 @@ def holdings_text():
             dca_line = f"DCA indicator: {dca_state}"
             stop_line = f"STOP-LOSS indicator: {sl_dist:.2f}% price distance to {stp}"
         else:
-            top, ent, stp = f"⚪ {coin} · Live total ${val:,.2f} (not tracked by the bot)", "—", "—"
+            top, ent, stp = f"🔎 {coin} · Live total ${val:,.2f} (read-only monitored; entry unknown)", "—", "—"
             dca_line = "DCA indicator: not an open bot-managed position"
             stop_line = "STOP-LOSS indicator: not an open bot-managed position"
         rsi = technical.get("rsi"); rsi_text = f"{rsi:.0f}" if rsi is not None else "unavailable after fallback checks"
@@ -4219,15 +4264,11 @@ def holdings_text():
     d = daily_row(); r = ngn_rate()
     head = lines[:2 + (1 if PAPER["on"] else 0)]
     total_spot = total_usdt + coins_val
-    reserve = reserve_breakdown(free)
     summary = [f"USDT: ${total_usdt:,.2f} total · ${free:,.2f} free",
-               f"RESERVE TOTAL: ${reserve['total']:,.2f} (excludes pending buybacks)",
-               f"Protected 20% locked: ${reserve['protected']:,.2f}",
-               f"Released for MANUAL buys only: ${reserve['released']:,.2f}",
-               f"Bot-accessible reserve: ${reserve['bot_accessible']:,.2f}"]
-    if reserve['pending'] > 0: summary.append(f"Pending coin buybacks (ring-fenced): ${reserve['pending']:,.2f}")
-    summary += [f"Total live spot balance: ${total_spot:,.2f}{_ngn(total_spot, r)}", f"Coins: ${coins_val:,.2f}",
-                f"Today's PnL: {d['pnl']:+,.2f} USDT"] + ([f"Rate: $1 = ₦{r:,.0f}"] if r else []) + ["━━━━━━━━━━"]
+               f"Total live spot balance: ${total_spot:,.2f}{_ngn(total_spot, r)}", f"Coins: ${coins_val:,.2f}"]
+    if PAPER["on"]: summary.append(f"Paper-mode PnL (separate virtual account): {d['pnl']:+,.2f} USDT")
+    else: summary.append(f"Today's PnL: {d['pnl']:+,.2f} USDT")
+    summary += ([f"Rate: $1 = ₦{r:,.0f}"] if r else []) + ["━━━━━━━━━━"]
     return "\n".join(head + summary + lines[len(head):])
 
 def _px(p): return f"{p:,.2f}" if p >= 100 else (f"{p:.4f}" if p >= 0.1 else f"{p:.6f}")
@@ -8125,6 +8166,8 @@ def run_bot():
         STATE["qualification_thread"] = threading.Thread(target=_qualification_loop, daemon=True); STATE["qualification_thread"].start()
     if not (STATE.get("watch_dca_thread") and STATE["watch_dca_thread"].is_alive()):
         STATE["watch_dca_thread"] = threading.Thread(target=_watch_dca_loop, daemon=True); STATE["watch_dca_thread"].start()
+    if not (STATE.get("live_inventory_thread") and STATE["live_inventory_thread"].is_alive()):
+        STATE["live_inventory_thread"] = threading.Thread(target=_live_inventory_loop, daemon=True); STATE["live_inventory_thread"].start()
     if STATE.get("boot_recent", 0) >= 3 or STATE.get("boot_why", "").startswith("it was killed"):
         send_alert(f"♻️ RESTART NOTICE: started {STATE.get('boot_recent', 1)} time(s) in the last hour" + (f"; the last stop: {STATE['boot_why']}" if STATE.get("boot_why") else "") + f". Memory now {_mem_mb()} MB. Your settings and positions are restored from the latest backup.", layer="alert")
     ensure_keyboard(); send_alert(f"🚀 Bot started (v{BOT_VERSION})" + (" in 📝 PAPER MODE (virtual money)" if PAPER["on"] else "") + ". Continuous scanner enabled; top 15 market-cap coins excluded.", layer="alert"); last_scan = 0
