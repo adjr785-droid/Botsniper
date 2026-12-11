@@ -6417,12 +6417,21 @@ def buy_menu(mid=None):
     names = ", ".join(cands) if cands else "No coin has buy advice right now."
     show("MANUAL BUY\nCurrent screened candidates: " + names + "\nType /buy COIN for automatic risk-based sizing, or /buy COIN AMOUNT for a maximum spend. No Buy action buttons are shown; normal market, account and risk checks remain active.", inline([[ ("🏠 Main menu", "m:main") ]]), None, mid)
 
+def query_menu(mid=None):
+    rows = [[("🪙 Coin All", "q:all"), ("🧭 Verdict", "q:verdict")],
+            [("🟢 Verdict Buy", "q:buy"), ("🔬 Individual Coin Analysis", "q:coin")],
+            [("🏠 Main menu", "m:main")]]
+    show("🧭 QUERY\nChoose one of the four market views.", inline(rows), None, mid)
+
+
 def coin_picker(mid=None):
     held = [p["symbol"].split("/")[0] for p in get_positions()]
-    cands = [r["sym"].split("/")[0] for r in (STATE.get("momentum") or [])][:6]
-    bases = list(dict.fromkeys(held + cands))[:9]
-    rows = [[(b, f"analyze:{b}") for b in bases[i:i + 3]] for i in range(0, len(bases), 3)] + [[("🔙 Tool", "m:tool")]]
-    show("🔬 COIN ANALYSIS\nTap a coin, or type any coin name (e.g. SOL).", inline(rows), None, mid)
+    cands = [r["sym"].split("/")[0] for r in (STATE.get("momentum") or [])][:9]
+    bases = list(dict.fromkeys(held + cands))[:12]
+    rows = [[(b, f"qi:{b}") for b in bases[i:i + 3]] for i in range(0, len(bases), 3)]
+    rows += [[("🔙 Query", "q:menu"), ("🏠 Main menu", "m:main")]]
+    STATE["await_query_coin"] = time.time()
+    show("🔬 INDIVIDUAL COIN ANALYSIS\nTap a listed coin or type any Bitget spot coin name (e.g. SOL) within 3 minutes.", inline(rows), None, mid)
 
 def _grid(items, per=2): return [items[i:i + per] for i in range(0, len(items), per)]
 MENUS = {
@@ -6557,35 +6566,27 @@ def _find_base(q):
 
 # ---------------- TYPE-A-QUESTION MARKET QUERIES ----------------
 # Type "gainers", "losers", "looking good", "early entry", "late entry", "overbought", "oversold", "neutral", "volume" (add a number for more rows, e.g. "gainers 12").
-QUERY_HELP = ("🧭 ASK THE MARKET (type in the message box)\n"
-              "• gainers\n• losers\n"
-              "• buy · sell · hold · watch  (or 'verdict' for all four) → coins with that verdict, with price, RSI, MA5, MA10, 24H, volume and short/long term\n"
-              "• strong buy · strong sell · bullish · strong bullish · falling knife → same list for those labels (words can be combined, e.g. 'bullish strong buy')\n"
-              "• signals → ONE word that shows all seven lists together (buy, sell, falling knife, bullish, strong bullish, strong buy, strong sell), one line per coin; add a number for more rows\n"
-              "• or a coin name: SOL, PEPE…\n• /plan → today's strategies chosen by the AI vote\nAdd a number for more rows, e.g. gainers 12 or buy 5.")
-_Q_LABEL = {"gainers": "Gainers", "losers": "Losers", "good": "Tokens looking good", "early": "Early entries", "late": "Late entries", "neutral": "Neutral tokens",
-            "overbought": "Overbought tokens", "oversold": "Oversold tokens", "volume": "Most traded", "help": "Market help", "filter": "RSI and volume filter", "verdict": "Verdict list"}
+QUERY_HELP = ("🧭 QUERY\n"
+              "1. Coin All — all catalogued Bitget spot USDT coins, sorted by 24H change.\n"
+              "2. Verdict — six-stage verdicts, strongest BUY first.\n"
+              "3. Verdict Buy — coins that have passed all six stages, including 30-minute Paper Mode.\n"
+              "4. Individual Coin Analysis — Price, RSI, MA5 and MA10.\n"
+              "Market cap is not supplied by the current Bitget catalog and is shown as —; no value is estimated.")
+_Q_LABEL = {"coin_all": "Coin All", "verdict": "Verdict", "verdict_buy": "Verdict Buy", "individual": "Individual Coin Analysis",
+            "help": "Query help", "gainers": "Gainers", "losers": "Losers", "good": "Tokens looking good", "early": "Early entries",
+            "late": "Late entries", "neutral": "Neutral tokens", "overbought": "Overbought tokens", "oversold": "Oversold tokens",
+            "volume": "Most traded", "filter": "RSI and volume filter"}
 
 def market_intent(text):
-    """Map a typed phrase to (kind, arg) or None. Words: gainers, losers, buy/sell/hold/watch/verdict. A single word that is a real coin is a coin search, except the verdict words."""
-    t = re.sub(r"[^a-z0-9 ]", " ", str(text).lower()).strip(); w = t.split()
-    if not w or len(w) > 6: return None
-    ws = set(w); nums = [int(x) for x in w if x.isdigit()]; n = max(3, min(15, nums[0])) if nums else 8
-    if ws & {"signals", "signal"} and ws <= {"signals", "signal", "all", "list", "coins", "tokens"} | {x for x in w if x.isdigit()}:
-        return "verdict", {"v": ["BUY", "SELL", "FALLING KNIFE", "BULLISH", "STRONG BULLISH", "STRONG BUY", "STRONG SELL"], "n": nums[0] if nums else None, "compact": True}      # ONE word shows all seven lists, one line per coin
-    tt = " " + " ".join(w) + " "; ext = []                      # multi-word labels first, so "strong buy" is not read as "buy"
-    for ph, lab in (("strong bullish", "STRONG BULLISH"), ("strong buy", "STRONG BUY"), ("strong sell", "STRONG SELL"), ("falling knives", "FALLING KNIFE"), ("falling knife", "FALLING KNIFE"),
-                    ("knives", "FALLING KNIFE"), ("knife", "FALLING KNIFE"), ("bullish", "BULLISH")):
-        if f" {ph} " in tt: ext.append(lab); tt = tt.replace(f" {ph} ", " ", 1)
-    w2 = tt.split(); ws2 = set(w2)
-    vs = ext + [v.upper() for v in ("buy", "sell", "hold", "watch") if v in ws2]
-    if ws2 & {"verdict", "verdicts"} and not vs: vs = ["BUY", "SELL", "HOLD", "WATCH"]
-    if vs and ws2 <= {"buy", "sell", "hold", "watch", "verdict", "verdicts", "list", "all", "coins", "coin", "tokens", "token", "and"} | {x for x in w2 if x.isdigit()}:
-        return "verdict", {"v": list(dict.fromkeys(vs)), "n": nums[0] if nums else None}          # checked BEFORE the coin search, because HOLD and others are also real coin names
-    if len(w) == 1 and (is_stock_token(w[0]) or f"{w[0].upper()}/USDT" in exchange.markets): return None
-    if ws & {"help", "queries", "commands"} and len(w) <= 3: return "help", n
-    if ws & {"gainers", "gainer", "pumping", "pumps", "movers"}: return "gainers", n
-    if ws & {"losers", "loser", "dumping", "dropping", "dips"}: return "losers", n
+    t = re.sub(r"[^a-z0-9 ]", " ", str(text).lower()).strip()
+    if not t: return None
+    if t in ("help", "query", "queries", "commands"): return "help", None
+    if t in ("coin all", "all coins", "coins all"): return "coin_all", None
+    if t in ("verdict buy", "buy verdict", "buy list"): return "verdict_buy", None
+    if t in ("verdict", "verdicts", "all verdicts", "signals", "signal"): return "verdict", None
+    if t in ("individual", "individual coin", "coin analysis", "individual coin analysis"): return "individual", None
+    w=t.split()
+    if len(w)==1 and (is_stock_token(w[0]) or f"{w[0].upper()}/USDT" in exchange.markets): return None
     return None
 
 def top_token_set():
@@ -7153,44 +7154,129 @@ def ext_labels(x, c, need4=False):
         if t4 and t4["p4"] < t4["m5_4"] < t4["m10_4"]: out["STRONG SELL"] = f"1H and 4H both falling, RSI {rsi:.0f}/{(t4.get('rsi4') or 0):.0f}"
     return out
 
-def verdict_query(f, mid=None):
-    back = inline([[("🧭 Help", "a:qhelp"), ("🌐 Market", "m:market"), ("💼 Holdings", "pf:r")]])
+def query_coin_all(mid=None):
+    back = inline([[("🔙 Query", "q:menu"), ("🏠 Main menu", "m:main")]])
     try:
-        want = f["v"]; n = max(3, min(15, f["n"])) if f.get("n") else (5 if f.get("compact") else 8 if len(want) == 1 else 4)
-        uni = token_universe(True)
-        tm = _timed(sorted(uni, key=lambda r: r[2], reverse=True), QUERY_SCAN)
-        held = {p["symbol"].split("/")[0] for p in get_positions()}
-        groups = {v: [] for v in want}; counts = {}; need4 = any(v.startswith("STRONG") for v in want)
-        for b, p, c, r, e, lab, v in tm:
+        rows = sorted(token_universe(True), key=lambda r: float(r[1] or 0), reverse=True)
+        if not rows:
+            show("🪙 COIN ALL\nBitget catalog is not ready yet.", back, None, mid); return
+        head = f"{'Coin':<12} {'Price':>13} {'24H %':>9} {'Cap':>10}"
+        body = [f"{str(b)[:12]:<12} {_px(p):>13} {float(chg or 0):>+8.2f}% {'—':>10}" for b,chg,vol,p in rows]
+        txt = f"🪙 COIN ALL · {len(rows)} Bitget spot USDT coins\nSorted by 24H change · highest first\n<pre>{html.escape(head + chr(10) + chr(10).join(body))}</pre>\nCap is unavailable in the current Bitget catalog; shown as —."
+        show(txt, back, "HTML", mid)
+    except Exception as e:
+        show(f"🪙 COIN ALL: ❌ {str(e)[:120]}", back, None, mid)
+
+
+def _query_stage_verdict(sym, pct, x, qdata):
+    # Querying is read-only: it never starts a Paper Mode test or marks a coin for execution.
+    if verdict_flag(x, pct) == "FALLING KNIFE":
+        return "KNIFE", "confirmed severe downside flag"
+    pre = qualification_stages(sym)
+    stages = pre.get("stages") or []
+    if not pre.get("data_ready") or not stages:
+        return "WATCH", pre.get("reason", "awaiting complete stage data")
+    early = [z for z in stages if z[0] in (1,2,3) and not z[1]]
+    late = [z for z in stages if z[0] in (4,5) and not z[1]]
+    if early: return "STRONG SELL", "; ".join(z[2] for z in early)
+    if late: return "SELL", "; ".join(z[2] for z in late)
+    row = qdata.get(sym) or {}
+    if row.get("status") == "BUY" and all(z[1] for z in stages):
+        return ("STRONG BUY" if row.get("strong") or pre.get("strong") else "BUY"), row.get("reason", "all six stages passed")
+    return "WATCH", row.get("reason", "Stages 1–5 passed or are awaiting Stage 6 Paper Mode")
+
+
+def query_verdict(mid=None):
+    back = inline([[("🔙 Query", "q:menu"), ("🏠 Main menu", "m:main")]])
+    try:
+        uni = sorted((r for r in token_universe(True) if float(r[2] or 0) >= QUAL_MIN_VOLUME_USDT),
+                     key=lambda r: float(r[2] or 0), reverse=True)
+        scan_limit = min(len(uni), max(1, QUERY_SCAN))
+        tm = _timed(uni[:scan_limit], scan_limit)
+        qdata = _qual_load()
+        def classify(item):
+            b,p,pct,rsi,ext,label,vol = item
             x = (_MA_LAST.get(b) or (0, {}))[1]
-            labs = ext_labels(x, c, need4)
-            for k in labs: counts[k] = counts.get(k, 0) + 1
-            for k in want:
-                if k in labs: groups[k].append((b, p, c, r, x, v, labs[k]))
-        icon = {"BUY": "🟢", "SELL": "🔴", "HOLD": "🟡", "WATCH": "👀", "FALLING KNIFE": "🔪", "BULLISH": "📈", "STRONG BULLISH": "🚀", "STRONG BUY": "🟢🟢", "STRONG SELL": "🔴🔴"}
-        shown_ = ["STRONG BUY", "BUY", "STRONG SELL", "SELL", "WATCH"] + [k for k in want if k not in ("BUY", "SELL", "HOLD", "WATCH", "STRONG BUY", "STRONG SELL")]
-        out = [f"🧭 VERDICT LIST", f"Checked {len(tm)} of {len(uni)} tokens · " + " · ".join(f"{k} {counts.get(k, 0)}" for k in shown_)]
-        for v in want:
-            rows = groups[v][:n]
-            out.append(f"\n{icon[v]} {v} · {len(groups[v])} found" + (f" (top {len(rows)} by volume)" if len(groups[v]) > len(rows) else ""))
-            if not rows: out.append("Nothing right now."); continue
-            if f.get("compact"):
-                out += [f"{'★ ' if b in held else ''}{b} ${_px(p)} · 24H {c:+.1f}% · RSI {r:.0f} · {why[:46]}" for b, p, c, r, x, vol, why in rows]; continue
-            for b, p, c, r, x, vol, why in rows:
-                term, tw = coin_term(b)
-                out += ["", f"{'★ ' if b in held else ''}{b} — {v} · {term} TERM" + (f" · ⛔ {_fl}: buying blocked" if (_fl := verdict_flag(x, c)) and _fl not in v else ""), f"Price ${_px(p)}", f"1H RSI {r:.0f}" + f" · MA5 {_px(x['ma5'])} · MA10 {_px(x['ma10'])}", *([f"4H RSI {x['tf4']['rsi4']:.0f} · MA5 {_px(x['tf4']['m5_4'])} · MA10 {_px(x['tf4']['m10_4'])}"] if x.get("tf4") and x["tf4"].get("rsi4") is not None else []),
-                                                                       f"24H {c:+.1f}% · Vol {vol / 1e6:.1f}M" + (f" · now x{x['volx']:.1f} of normal" if x.get("volx") is not None else ""), f"Why: {why}", f"Term: {tw}"]
-        out.append("\nBUY needs 1H + 4H both up, RSI in range and normal volume (no AI). Strong = 1H and 4H agree with RSI and volume in range. Term is from the daily chart. ★ you hold it. Advisory only.")
-        txt = "\n".join(out)
-        if len(txt) > 3900: txt = txt[:3850].rsplit("\n", 1)[0] + "\n… (shortened: add a smaller number, e.g. buy 5)"
-        show(txt, back, None, mid)
-    except Exception as e: show(f"🧭 verdict: ❌ {str(e)[:120]}", back, None, mid)
+            verdict, why = _query_stage_verdict(f"{b}/USDT", float(pct or 0), x, qdata)
+            return (verdict,b,p,pct,rsi,why,vol)
+        with CtxPool(max_workers=min(8, max(1, len(tm)))) as pool:
+            classified = list(pool.map(classify, tm)) if tm else []
+        order = {"STRONG BUY":0,"BUY":1,"WATCH":2,"SELL":3,"STRONG SELL":4,"KNIFE":5}
+        classified.sort(key=lambda z:(order.get(z[0],9),-float(z[3] or 0),-float(z[6] or 0)))
+        if not classified:
+            show("🧭 VERDICT\nNo coins had enough current market data for a verdict.", back, None, mid); return
+        head=f"{'Coin':<12} {'Price':>12} {'24H %':>9} Verdict"
+        body=[f"{b[:12]:<12} {_px(p):>12} {float(chg or 0):>+8.2f}% {v}" for v,b,p,chg,rsi,why,vol in classified]
+        txt=(f"🧭 VERDICT · {len(classified)} classified of {len(token_universe())} catalogued coins\n"
+             "Sorted: STRONG BUY → BUY → WATCH → SELL → STRONG SELL → KNIFE\n"
+             f"<pre>{html.escape(head + chr(10) + chr(10).join(body))}</pre>\n"
+             "BUY requires all six stages, including the 30-minute Paper Mode. Query is read-only; it does not start tests or trades.")
+        show(txt, back, "HTML", mid)
+    except Exception as e:
+        show(f"🧭 VERDICT: ❌ {str(e)[:120]}", back, None, mid)
+
+
+def query_verdict_buy(mid=None):
+    back = inline([[("🔙 Query", "q:menu"), ("🏠 Main menu", "m:main")]])
+    try:
+        uni = {r[0]:r for r in token_universe(True)}
+        candidates = []
+        qdata = _qual_load()
+        for sym,row in qdata.items():
+            if row.get("status") != "BUY": continue
+            b=sym.split("/")[0]; market=uni.get(b)
+            if not market: continue
+            try:
+                pre=qualification_stages(sym)
+                if not pre.get("passed"): continue
+                verdict="STRONG BUY" if row.get("strong") or pre.get("strong") else "BUY"
+                candidates.append((b,market[3],market[1],verdict))
+            except Exception:
+                continue
+        candidates.sort(key=lambda z:float(z[2] or 0),reverse=True)
+        if not candidates:
+            show("🟢 VERDICT BUY\nNo current BUY candidates have passed all six stages and remain valid.", back, None, mid); return
+        head=f"{'Coin':<12} {'Price':>12} {'24H %':>9} Verdict"
+        body=[f"{b[:12]:<12} {_px(p):>12} {float(chg or 0):>+8.2f}% {v}" for b,p,chg,v in candidates]
+        show(f"🟢 VERDICT BUY · {len(candidates)} valid candidates\n<pre>{html.escape(head + chr(10) + chr(10).join(body))}</pre>\nOnly current BUY verdicts are shown; the execution queue still rechecks wallet, fees and risk limits.", back, "HTML", mid)
+    except Exception as e:
+        show(f"🟢 VERDICT BUY: ❌ {str(e)[:120]}", back, None, mid)
+
+
+def query_individual_analysis(query, mid=None):
+    base, near = _find_base(query)
+    back = inline([[("🔙 Query", "q:menu"), ("🏠 Main menu", "m:main")]])
+    if not base:
+        rows = [[(b, f"qi:{b}") for b in near[:3]]] if near else []
+        show(f"🔬 INDIVIDUAL ANALYSIS\nNo Bitget spot USDT market for '{str(query)[:20].upper()}'.", inline(rows + [[("🔙 Query", "q:menu")]]), None, mid); return
+    sym=f"{base}/USDT"
+    try:
+        t=exchange.fetch_ticker(sym) or {}
+        x=entry_timing(sym,t,force=True)
+        price=float(t.get("last") or x.get("price") or 0)
+        rsi=x.get("rsi"); ma5=x.get("ma5"); ma10=x.get("ma10")
+        head=f"{'Coin':<12} {'Price':>13} {'RSI':>7} {'MA5':>13} {'MA10':>13}"
+        row=f"{base:<12} {_px(price):>13} {('%.1f'%rsi) if rsi is not None else '—':>7} {_px(ma5) if ma5 else '—':>13} {_px(ma10) if ma10 else '—':>13}"
+        qrow=(_qual_load().get(sym) or {})
+        rows=[[("📋 Full analysis",f"analyze:{base}")]]
+        if qrow.get("status")=="BUY": rows.append([("⭐ Mark BUY for execution",f"qb:{base}")])
+        rows.append([("🔙 Query","q:menu"),("🏠 Main menu","m:main")])
+        show(f"🔬 INDIVIDUAL COIN ANALYSIS · {sym}\n<pre>{html.escape(head + chr(10) + row)}</pre>\nSix-stage status: {qrow.get('status','NOT QUALIFIED')}\n{qrow.get('reason','No completed qualification record yet.')}", inline(rows), "HTML", mid)
+    except Exception as e:
+        show(f"🔬 {sym}: ❌ {str(e)[:120]}", back, None, mid)
+
+
+def verdict_query(f=None, mid=None):
+    query_verdict(mid)
 
 def market_query(kind, n=8, mid=None):
     back = inline([[("🧭 Help", "a:qhelp"), ("🌐 Market", "m:market"), ("💼 Holdings", "pf:r")]])
-    if kind == "help": show(QUERY_HELP, back, None, mid); return
+    if kind == "help": query_menu(mid); return
+    if kind == "coin_all": query_coin_all(mid); return
+    if kind == "verdict_buy": query_verdict_buy(mid); return
+    if kind == "individual": coin_picker(mid); return
     if kind == "filter": market_filter(n, mid); return
-    if kind == "verdict": verdict_query(n, mid); return
+    if kind == "verdict": query_verdict(mid); return
     try:
         base_rows = token_universe(True)
         held = {p["symbol"].split("/")[0] for p in get_positions()}
@@ -7290,7 +7376,7 @@ def menu_callback(data, use):
             fn, back, mode = screens[a]; show(fn(), _BACK(back), mode, use)
         elif a == "newl": newtok_screen(use)
         elif a == "dust": bgb_dust_screen(use)
-        elif a == "qhelp": show(QUERY_HELP, inline([[("🌐 Market", "m:market"), ("💼 Holdings", "pf:r")]]), None, use)
+        elif a == "qhelp": query_menu(use)
         elif a == "ask": handle_command("/chat")
         elif a == "search":
             STATE["await_search"] = time.time()
@@ -7491,6 +7577,9 @@ def handle_command(txt):
         if STATE.get("chat_mode"):
             _L.ctx = "chat"; chat_room(raw)
         else:
+            waiting_query = time.time() - STATE.get("await_query_coin", 0) < 180
+            if waiting_query:
+                STATE.pop("await_query_coin", None); query_individual_analysis(raw); return
             waiting = time.time() - STATE.get("await_search", 0) < 180
             if waiting: STATE.pop("await_search", None)
             q = None if waiting else market_intent(raw)
@@ -7500,7 +7589,7 @@ def handle_command(txt):
             else: send_alert("Not in chat room. Type a coin name (e.g. SOL), use 🌐 Market ▸ 🔍 Search Coin, or press 💬 Ask AI.")
     else: send_alert("Unknown command.")
 
-DISPLAY_CB = ("x:", "dr:", "rt:", "mk:", "mkr:", "pf:", "sys:panel", "sys:status", "analyze:", "moms", "pg:", "m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:", "qb:")
+DISPLAY_CB = ("x:", "dr:", "rt:", "mk:", "mkr:", "pf:", "sys:panel", "sys:status", "analyze:", "moms", "pg:", "m:", "a:", "q:", "qi:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:", "qb:")
 
 def _claim_display(mid):
     # only a tap on the real output-layer message may edit it; stale older ones are deleted
@@ -7569,6 +7658,16 @@ def handle_callback(data, mid=None):
     finally: work_end(w)
 
 def _handle_callback(data, mid, use):
+    if data.startswith("q:"):
+        action=data[2:]
+        if action=="menu": query_menu(use)
+        elif action=="all": query_coin_all(use)
+        elif action=="verdict": query_verdict(use)
+        elif action=="buy": query_verdict_buy(use)
+        elif action=="coin": coin_picker(use)
+        return
+    if data.startswith("qi:"):
+        STATE.pop("await_query_coin",None); query_individual_analysis(data[3:],use); return
     if data.startswith(("m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:", "qb:", "dr:", "rt:", "du:")) and menu_callback(data, use): return
     if data == "du:confirm": bgb_dust_convert(use); return
     if data == "du:cancel":
