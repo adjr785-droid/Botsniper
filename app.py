@@ -619,11 +619,14 @@ def _tg_http():
         _TGS.s = s_
     return s_
 
-def _sweep_strays(older_than=60):
-    """Delete bot messages that are not the Menu carrier, the screen, the AI room or saved chat pages (e.g. a leftover sound-text or a duplicate screen)."""
+def _sweep_strays(older_than=120):
+    """Delete bot messages after two minutes unless they are a persistent UI layer or the AI room is currently active."""
     sent = STATE.get("sent_ts") or {}
     if not sent: return 0
-    keep = _layer_ids() | set(_ids_get("chat_ids")); now = time.time()
+    keep = _layer_ids()
+    if STATE.get("view") == "chat" or STATE.get("chat_mode"):
+        keep |= set(_ids_get("chat_ids"))
+    now = time.time()
     old = [m for m, t in list(sent.items()) if now - t >= older_than]
     stray = [m for m in old if m not in keep]
     for m in old: sent.pop(m, None)
@@ -723,7 +726,9 @@ def janitor(delay=1.5):
             with _LAYER_LOCK:
                 top = int(STATE.get("max_mid") or 0); kb = kv_get("kb_mid")
                 if not top or not str(kb or "").isdigit(): return
-                keep = _layer_ids() | set(_ids_get("chat_ids"))
+                keep = _layer_ids()
+                if STATE.get("view") == "chat" or STATE.get("chat_mode"):
+                    keep |= set(_ids_get("chat_ids"))
                 ids = [i for i in range(max(int(kb) + 1, top - 80), top + 1) if i not in keep]
                 if ids: _del_many(ids)
         except Exception as e: log(f"janitor err: {e}")
