@@ -6939,7 +6939,7 @@ def qualification_stages(sym, force=False):
                     and volume24>=QUAL_MIN_VOLUME_USDT*1.2 and volx>=1.2 and rr>=QUAL_MIN_RR*1.2
                     and rsi is not None and 55<=rsi<=65)
         data_ready=bool(price>0 and len(c1)>=25 and len(c4)>=10 and len(cd)>=2 and t.get("percentage") is not None and t.get("quoteVolume") is not None)
-        out.update(passed=all(x[1] for x in stages), data_ready=data_ready, stages=stages, price=price, stop=stop,
+        out.update(passed=all(x[1] for x in stages), data_ready=data_ready, stages=stages, price=price, ma5=m5, ma10=m10, stop=stop,
                    stop_pct=stop_pct, target=resistance if resistance>price else 0, rr=rr, strong=strong,
                    rsi=rsi, volume=volume24, volx=volx, change24=change24,
                    reason="; ".join(f"Stage {i}: {'PASS' if ok else 'FAIL'} ({why})" for i,ok,why in stages))
@@ -7168,13 +7168,13 @@ def query_coin_all(mid=None):
         show(f"🪙 COIN ALL: ❌ {str(e)[:120]}", back, None, mid)
 
 
-def _query_stage_verdict(sym, pct, x, qdata):
+def _query_stage_verdict(sym, pct, qdata):
     # Querying is read-only: it never starts a Paper Mode test or marks a coin for execution.
-    rsi, price, ma5 = x.get("rsi"), x.get("price"), x.get("ma5")
-    if rsi is not None and price is not None and ma5 is not None and pct is not None and pct <= -8.0 and price < ma5:
-        return "KNIFE", "24H decline of at least 8% with price below 1H MA5"
     pre = qualification_stages(sym)
     stages = pre.get("stages") or []
+    price, ma5 = pre.get("price"), pre.get("ma5")
+    if price is not None and ma5 is not None and pct is not None and pct <= -8.0 and price < ma5:
+        return "KNIFE", "24H decline of at least 8% with price below 1H MA5"
     if not pre.get("data_ready") or not stages:
         return "WATCH", pre.get("reason", "awaiting complete stage data")
     early = [z for z in stages if z[0] in (1,2,3) and not z[1]]
@@ -7190,31 +7190,42 @@ def _query_stage_verdict(sym, pct, x, qdata):
 def query_verdict(mid=None):
     back = inline([[("🔙 Query", "q:menu"), ("🏠 Main menu", "m:main")]])
     try:
-        uni = sorted((r for r in token_universe(True) if float(r[2] or 0) >= QUAL_MIN_VOLUME_USDT),
-                     key=lambda r: float(r[2] or 0), reverse=True)
-        scan_limit = min(len(uni), max(1, QUERY_SCAN))
-        tm = _timed(uni[:scan_limit], scan_limit)
+        all_rows = sorted(token_universe(True), key=lambda r: float(r[2] or 0), reverse=True)
+        liquid = [r for r in all_rows if float(r[2] or 0) >= QUAL_MIN_VOLUME_USDT]
+        scan_limit = min(len(liquid), max(1, min(QUERY_SCAN, 100)))
+        scan = liquid[:scan_limit]
         qdata = _qual_load()
-        def classify(item):
-            b,p,pct,rsi,ext,label,vol = item
-            x = (_MA_LAST.get(b) or (0, {}))[1]
-            verdict, why = _query_stage_verdict(f"{b}/USDT", float(pct or 0), x, qdata)
-            return (verdict,b,p,pct,rsi,why,vol)
-        with CtxPool(max_workers=min(8, max(1, len(tm)))) as pool:
-            classified = list(pool.map(classify, tm)) if tm else []
+        def classify(market):
+            b,pct,vol,price = market
+            verdict,why = _query_stage_verdict(f"{b}/USDT",float(pct or 0),qdata)
+            return (verdict,b,price,pct,why,vol)
+        with CtxPool(max_workers=min(8,max(1,len(scan)))) as pool:
+            classified = list(pool.map(classify,scan)) if scan else []
+        scanned = {z[1] for z in classified}
+        # Stage 3 is an explicit liquidity gate: every catalogued coin below the
+        # required quote volume receives STRONG SELL without additional API calls.
+        for b,pct,vol,price in all_rows:
+            if float(vol or 0) < QUAL_MIN_VOLUME_USDT:
+                classified.append(("STRONG SELL",b,price,pct,
+                                   f"Stage 3 failed: 24H quote volume below {QUAL_MIN_VOLUME_USDT:,.0f} USDT",vol))
+            elif b not in scanned:
+                classified.append(("WATCH",b,price,pct,
+                                   "Not yet evaluated in this screen scan; awaiting six-stage check",vol))
         order = {"STRONG BUY":0,"BUY":1,"WATCH":2,"SELL":3,"STRONG SELL":4,"KNIFE":5}
-        classified.sort(key=lambda z:(order.get(z[0],9),-float(z[3] or 0),-float(z[6] or 0)))
+        classified.sort(key=lambda z:(order.get(z[0],9),-float(z[3] or 0),-float(z[5] or 0)))
         if not classified:
-            show("🧭 VERDICT\nNo coins had enough current market data for a verdict.", back, None, mid); return
+            show("🧭 VERDICT\nNo coins are currently listed in the Bitget catalog.",back,None,mid); return
         head=f"{'Coin':<12} {'Price':>12} {'24H %':>9} Verdict"
-        body=[f"{b[:12]:<12} {_px(p):>12} {float(chg or 0):>+8.2f}% {v}" for v,b,p,chg,rsi,why,vol in classified]
-        txt=(f"🧭 VERDICT · {len(classified)} classified of {len(token_universe())} catalogued coins\n"
+        body=[f"{b[:12]:<12} {_px(p):>12} {float(chg or 0):>+8.2f}% {v}" for v,b,p,chg,why,vol in classified]
+        txt=(f"🧭 VERDICT · {len(classified)} coins\n"
+             f"Six-stage scan: {len(scanned)} of {len(liquid)} liquidity-qualified coins checked; lower-volume coins fail Stage 3.\n"
              "Sorted: STRONG BUY → BUY → WATCH → SELL → STRONG SELL → KNIFE\n"
              f"<pre>{html.escape(head + chr(10) + chr(10).join(body))}</pre>\n"
-             "BUY requires all six stages, including the 30-minute Paper Mode. Query is read-only; it does not start tests or trades.")
-        show(txt, back, "HTML", mid)
+             "BUY requires all six stages, including the 30-minute Paper Mode. Unscanned eligible coins remain WATCH. This view is read-only.")
+        show(txt,back,"HTML",mid)
     except Exception as e:
-        show(f"🧭 VERDICT: ❌ {str(e)[:120]}", back, None, mid)
+        show(f"🧭 VERDICT: ❌ {str(e)[:120]}",back,None,mid)
+
 
 
 def query_verdict_buy(mid=None):
