@@ -7540,6 +7540,18 @@ def _market_sentiment_label():
     return "Neutral"
 
 
+def _px(value):
+    """Format a token price without hiding small-price precision."""
+    try: value = float(value)
+    except (TypeError, ValueError): return "N/A"
+    if not math.isfinite(value) or value <= 0: return "N/A"
+    if value >= 1000: return f"{value:,.2f}"
+    if value >= 1: return f"{value:,.4f}".rstrip("0").rstrip(".")
+    if value >= 0.01: return f"{value:.6f}".rstrip("0").rstrip(".")
+    if value >= 0.0001: return f"{value:.8f}".rstrip("0").rstrip(".")
+    return f"{value:.10g}"
+
+
 def _fmt_market_cap(value):
     """Compact USD market cap: 1.4M, 356K, 10K; never render a blank field."""
     try: value = float(value)
