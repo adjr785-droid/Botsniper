@@ -7636,22 +7636,26 @@ def query_verdict(mid=None):
         order = {"STRONG BUY":0,"BUY":1,"WATCH":2,"SELL":3,"STRONG SELL":4,"KNIFE":5}
         classified.sort(key=lambda z:(order.get(z[0],9),-float(z[3] or 0),-float(z[5] or 0)))
         if not classified:
-            show("🧭 VERDICT\nNo coins are currently listed in the Bitget catalog.",back,None,mid); return
-        caps = _market_cap_map(all_rows)
+            show("🧭 VERDICT\\nNo coins are currently listed in the Bitget catalog.",back,None,mid); return
         rsi_map = _query_rsi_map([z[1] for z in classified], limit=40)
-        head=f"{'Coin':<12} {'24H Cap':>10} {'RSI':>6} Verdict"
-        body=[f"{b[:12]:<12} {_fmt_market_cap(caps.get(b)):>10} {f'{rsi_map[b]:.1f}' if rsi_map.get(b) is not None else 'N/A':>6} {v}"
-              for v,b,p,chg,why,vol in classified]
-        txt=(f"🧭 VERDICT · {len(classified)} coins\n"
-             f"Six-stage scan: {len(scanned)} of {len(liquid)} liquidity-qualified coins checked; lower-volume coins fail Stage 3.\n"
-             "Sorted: STRONG BUY → BUY → WATCH → SELL → STRONG SELL → KNIFE\n"
-             f"<pre>{html.escape(head + chr(10) + chr(10).join(body))}</pre>\n"
-             "Market cap and RSI are CoinGecko data; unavailable values show N/A. BUY requires all six stages, including the 30-minute Paper Mode. This view is read-only.\n____________")
-        show(txt,back,"HTML",mid)
+        icons = {"STRONG BUY":"🟢","BUY":"🟢","WATCH":"🟡","SELL":"🔴","STRONG SELL":"🔴","KNIFE":"⚠️"}
+        blocks = []
+        for verdict,b,price,pct,why,vol in classified:
+            rv = rsi_map.get(b)
+            blocks.append(
+                f"🪙 {b} · {float(pct or 0):+.2f}%\\n"
+                f"RSI: {f'{rv:.1f}' if rv is not None else 'N/A'}\\n"
+                f"Verdict: {icons.get(verdict, '⚪')} {verdict}\\n"
+                "____________"
+            )
+        txt=(f"🧭 VERDICT · {len(classified)} coins\\n"
+             f"Six-stage scan: {len(scanned)} of {len(liquid)} liquidity-qualified coins checked; lower-volume coins fail Stage 3.\\n"
+             "Sorted: STRONG BUY → BUY → WATCH → SELL → STRONG SELL → KNIFE\\n\\n"
+             + "\\n".join(blocks)
+             + "\\nRSI is from CoinGecko; up to 40 coin values are refreshed per screen, and unavailable values show N/A. BUY requires all six stages, including the 30-minute Paper Mode. This view is read-only.")
+        show(txt,back,None,mid)
     except Exception as e:
         show(f"🧭 VERDICT: ❌ {str(e)[:120]}",back,None,mid)
-
-
 
 def query_verdict_buy(mid=None):
     back = inline([[("🔙 Query", "q:menu"), ("🏠 Main menu", "m:main")]])
