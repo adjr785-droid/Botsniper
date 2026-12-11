@@ -4234,47 +4234,60 @@ def _validated_display_candles(rows, timeframe="1h", minimum=21):
     if now_ms - valid[-1][0] > seconds * 1000 * 3: return []
     return valid
 
-def _market_candles_with_fallback(sym, timeframe="1h", limit=40, minimum=21):
-    """Fetch completed, validated spot candles from Bitget first, then public spot exchanges."""
-    providers = [("Bitget", exchange, False)]
-    for label, ex, fallback in providers:
+def _market_symbol_for_base(ex, base):
+    """Map a Bitget base asset to a real external USD/stablecoin spot market."""
+    markets = getattr(ex, "markets", {}) or {}
+    choices = []
+    for market in markets.values():
         try:
-            raw = ex.fetch_ohlcv(sym, timeframe, limit=limit)
-            candles = _validated_display_candles(raw, timeframe, minimum)
-            if candles:
-                ts = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(candles[-1][0] / 1000))
-                return candles, label, ts
-        except Exception as e:
-            log(f"market candles {label} {sym} {timeframe}: {str(e)[:80]}")
-    for name in ("binance", "okx", "kucoin"):
+            if str(market.get("base") or "").upper() != str(base).upper(): continue
+            if str(market.get("quote") or "").upper() not in ("USDT", "USDC", "USD"): continue
+            if market.get("active") is False or market.get("spot") is False: continue
+            symbol = market.get("symbol")
+            if symbol: choices.append(({"USDT": 0, "USDC": 1, "USD": 2}.get(str(market.get("quote")).upper(), 9), symbol))
+        except Exception: continue
+    return min(choices)[1] if choices else None
+
+def _market_candles_with_fallback(sym, timeframe="1h", limit=40, minimum=21):
+    """Fetch verified completed candles from external spot exchanges only; Bitget is never an indicator source."""
+    base = str(sym).split("/")[0].upper()
+    providers = ("binance", "okx", "kucoin", "bybit", "gateio", "mexc", "coinbase")
+    failures = []
+    for name in providers:
         label = name.capitalize()
         try:
             ex = _display_exchange(name)
-            market = (getattr(ex, "markets", {}) or {}).get(sym)
-            if not market or market.get("active") is False or market.get("spot") is False: continue
+            market_symbol = _market_symbol_for_base(ex, base)
+            if not market_symbol:
+                failures.append(label + ": pair not listed")
+                continue
             with _DISPLAY_EXCHANGE_LOCK:
-                raw = ex.fetch_ohlcv(sym, timeframe, limit=limit)
+                raw = ex.fetch_ohlcv(market_symbol, timeframe, limit=limit)
             candles = _validated_display_candles(raw, timeframe, minimum)
             if candles:
                 ts = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(candles[-1][0] / 1000))
-                return candles, label, ts
+                return candles, label + " (" + market_symbol + ")", ts
+            failures.append(label + ": insufficient/stale candles")
         except Exception as e:
+            failures.append(label + ": " + str(e)[:55])
             log(f"market candles {label} {sym} {timeframe}: {str(e)[:80]}")
-    return [], "Bitget/Binance/OKX/KuCoin unavailable", None
+    return [], "No verified external source (" + "; ".join(failures[:4]) + ")", None
 
-def holdings_technical_metrics(sym):
-    """Display-only RSI/MA metrics; Bitget first, then validated Binance/OKX/KuCoin spot candles."""
+def holdings_technical_metrics(sym, timeframe="1h"):
+    """Display-only RSI/MA metrics from validated external exchange candles."""
     now = time.time()
+    cache_key = (sym, timeframe)
     with _DISPLAY_CANDLE_CACHE_LOCK:
-        cached = _DISPLAY_CANDLE_CACHE.get(sym)
+        cached = _DISPLAY_CANDLE_CACHE.get(cache_key)
         if cached and now - cached[0] < 120: return cached[1]
-    candles, source, timestamp = _market_candles_with_fallback(sym, "1h", 40, 21)
-    result = {"rsi": None, "ma5": None, "ma10": None, "source": source, "timestamp": timestamp}
+    candles, source, timestamp = _market_candles_with_fallback(sym, timeframe, 60, 21)
+    result = {"rsi": None, "ma5": None, "ma10": None, "source": source, "timestamp": timestamp,
+              "timeframe": timeframe}
     if candles:
         closes = [c[4] for c in candles]
         result.update(rsi=rsi_wilder(closes), ma5=sum(closes[-5:]) / 5,
                       ma10=sum(closes[-10:]) / 10)
-    with _DISPLAY_CANDLE_CACHE_LOCK: _DISPLAY_CANDLE_CACHE[sym] = (now, result)
+    with _DISPLAY_CANDLE_CACHE_LOCK: _DISPLAY_CANDLE_CACHE[cache_key] = (now, result)
     return result
 
 def reserve_breakdown(free_usdt):
@@ -4340,9 +4353,9 @@ def holdings_text():
     dust_value = sum(amount * price for _, _, amount, price in held_coins(bal, min_value=0.0) if amount * price < 1.0)
     with CtxPool(max_workers=min(8, max(1, len(coins)))) as ex:
         verdicts = list(ex.map(lambda c: position_advice(c[0]), coins)) if coins else []
-        technicals = list(ex.map(lambda c: holdings_technical_metrics(c[0]), coins)) if coins else []
+        technicals = list(ex.map(lambda c: (holdings_technical_metrics(c[0], "1h"), holdings_technical_metrics(c[0], "4h")), coins)) if coins else []
         extremes = list(ex.map(lambda c: ath_atl(c[0]), coins)) if coins else []
-    for (sym, coin, amount, price), (v, _advice_rsi), technical, (ath, atl) in zip(coins, verdicts, technicals, extremes):
+    for (sym, coin, amount, price), (v, _advice_rsi), (technical, technical_4h), (ath, atl) in zip(coins, verdicts, technicals, extremes):
         val = amount * price; coins_val += val; p = pos.get(sym)
         if p:
             pnl = (price - p['entry_price']) * amount
@@ -4368,9 +4381,13 @@ def holdings_text():
             top, ent, stp = f"🔎 {coin} · Live total ${val:,.2f} (read-only monitored; entry unknown)", "—", "—"
             dca_line = "DCA indicator: not an open bot-managed position"
             stop_line = "STOP-LOSS indicator: not an open bot-managed position"
-        rsi = technical.get("rsi"); rsi_text = f"{rsi:.0f}" if rsi is not None else "unavailable after fallback checks"
+        rsi = technical.get("rsi"); rsi_text = f"{rsi:.0f}" if rsi is not None else "unavailable after external-source checks"
         ma5 = technical.get("ma5"); ma10 = technical.get("ma10")
-        ma_text = f"MA5 {ma5:.6g} | MA10 {ma10:.6g}" if ma5 is not None and ma10 is not None else "MA5/MA10 unavailable after fallback checks"
+        ma_text = f"MA5 {ma5:.6g} | MA10 {ma10:.6g}" if ma5 is not None and ma10 is not None else "MA5/MA10 unavailable after external-source checks"
+        rsi4 = technical_4h.get("rsi"); ma5_4 = technical_4h.get("ma5"); ma10_4 = technical_4h.get("ma10")
+        tech4_text = (f"4H RSI {rsi4:.0f} | MA5 {ma5_4:.6g} | MA10 {ma10_4:.6g}"
+                      if rsi4 is not None and ma5_4 is not None and ma10_4 is not None
+                      else "4H indicators unavailable after external-source checks")
         ath_text = f"ATH ${ath:.8g}" if ath is not None else "ATH unavailable (Bitget/CoinGecko checks failed)"
         atl_text = f"ATL ${atl:.8g}" if atl is not None else "ATL unavailable (Bitget/CoinGecko checks failed)"
         tech_source = technical.get("source") or "source unavailable"
@@ -4379,8 +4396,10 @@ def holdings_text():
         ath_source = ath_meta.get("source") or "source unavailable"
         ath_time = ath_meta.get("timestamp") or "timestamp unavailable"
         lines += [top, f"Entry: {ent}", f"Stop: {stp}", f"Qty: {amount:.8g}", dca_line, stop_line,
-                  f"Price: ${price:,.2f} | RSI {rsi_text} | {ma_text}",
-                  f"Technical source: {tech_source} · candle {tech_time}",
+                  f"Price: ${price:,.2f} | 1H RSI {rsi_text} | {ma_text}",
+                  tech4_text,
+                  f"Technical source: 1H {tech_source} · candle {tech_time}",
+                  f"Technical source: 4H {technical_4h.get('source') or 'unavailable'} · candle {technical_4h.get('timestamp') or 'unavailable'}",
                   f"Market view: {v} | {ath_text} | {atl_text}",
                   f"ATH/ATL source: {ath_source} · checked {ath_time}", ""]
     coins_val += dust_value
@@ -7515,16 +7534,21 @@ def query_individual_analysis(query, mid=None):
     sym=f"{base}/USDT"
     try:
         t=exchange.fetch_ticker(sym) or {}
-        x=entry_timing(sym,t,force=True)
-        price=float(t.get("last") or x.get("price") or 0)
-        rsi=x.get("rsi"); ma5=x.get("ma5"); ma10=x.get("ma10")
-        head=f"{'Coin':<12} {'Price':>13} {'RSI':>7} {'MA5':>13} {'MA10':>13}"
-        row=f"{base:<12} {_px(price):>13} {('%.1f'%rsi) if rsi is not None else '—':>7} {_px(ma5) if ma5 else '—':>13} {_px(ma10) if ma10 else '—':>13}"
+        price=float(t.get("last") or 0)
+        one=holdings_technical_metrics(sym, "1h")
+        four=holdings_technical_metrics(sym, "4h")
+        head=f"{'Timeframe':<10} {'RSI':>7} {'MA5':>13} {'MA10':>13}"
+        def _tech_row(label, data):
+            rsi, ma5, ma10 = data.get("rsi"), data.get("ma5"), data.get("ma10")
+            return f"{label:<10} {('%.1f'%rsi) if rsi is not None else '—':>7} {_px(ma5) if ma5 is not None else '—':>13} {_px(ma10) if ma10 is not None else '—':>13}"
+        rows_tech = _tech_row("1H", one) + chr(10) + _tech_row("4H", four)
         qrow=(_qual_load().get(sym) or {})
         rows=[[("📋 Full analysis",f"analyze:{base}")]]
         if qrow.get("status")=="BUY": rows.append([("⭐ Mark BUY for execution",f"qb:{base}")])
         rows.append([("🔙 Query","q:menu"),("🏠 Main menu","m:main")])
-        show(f"🔬 INDIVIDUAL COIN ANALYSIS · {sym}\n<pre>{html.escape(head + chr(10) + row)}</pre>\nSix-stage status: {qrow.get('status','NOT QUALIFIED')}\n{qrow.get('reason','No completed qualification record yet.')}", inline(rows), "HTML", mid)
+        source_note = (f"1H source: {one.get('source')} · {one.get('timestamp') or 'no timestamp'}\n"
+                       f"4H source: {four.get('source')} · {four.get('timestamp') or 'no timestamp'}")
+        show(f"🔬 INDIVIDUAL COIN ANALYSIS · {sym}\nBitget live price: {_px(price)}\n<pre>{html.escape(head + chr(10) + rows_tech)}</pre>\n{html.escape(source_note)}\nSix-stage status: {qrow.get('status','NOT QUALIFIED')}\n{qrow.get('reason','No completed qualification record yet.')}", inline(rows), "HTML", mid)
     except Exception as e:
         show(f"🔬 {sym}: ❌ {str(e)[:120]}", back, None, mid)
 
