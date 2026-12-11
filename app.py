@@ -8329,7 +8329,10 @@ def newtok_screen(mid=None):
 
 # ---------------- MAIN ENGINE ----------------
 def run_bot():
-    saved_mode = kv_get("paper_mode", None)
+    try: saved_mode = kv_get("paper_mode", None)
+    except Exception as e:
+        log(f"account mode read failed; forcing Paper Mode: {str(e)[:100]}")
+        saved_mode = "1"
     PAPER["on"] = (not LIVE_TRADING_ENABLED) or str(saved_mode if saved_mode is not None else ("0" if LIVE_TRADING_ENABLED else "1")) != "0"
     init_db(); restore_proposals(); apply_settings()
     kv_set("paper_mode", "1" if PAPER["on"] else "0")
@@ -8467,8 +8470,8 @@ if __name__ == "__main__":
         _saved_mode = kv_get("paper_mode", None)
         PAPER["on"] = (not LIVE_TRADING_ENABLED) or str(_saved_mode if _saved_mode is not None else ("0" if LIVE_TRADING_ENABLED else "1")) != "0"
     except Exception as e:
-        PAPER["on"] = not LIVE_TRADING_ENABLED
-        _fallback_mode = "PAPER" if PAPER["on"] else "LIVE"
+        PAPER["on"] = True
+        _fallback_mode = "PAPER"
         log(f"account mode restore failed closed to {_fallback_mode}: {str(e)[:100]}")
     try: STATE["boot_recent"], STATE["boot_why"] = boot_check()
     except Exception as e: log(f"boot_check: {e}")
