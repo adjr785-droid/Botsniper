@@ -7703,15 +7703,16 @@ def search_coin(query, mid=None):
     sym = f"{base}/USDT"
     try: t = exchange.fetch_ticker(sym)
     except Exception as e: show(f"🔍 {sym}\n❌ {str(e)[:120]}", inline([back]), None, mid); return
-    x = entry_timing(sym, t, force=True); name, icon, why = search_label(x)
-    price = float(t.get("last") or x.get("price") or 0); pct = t.get("percentage"); vol = t.get("quoteVolume")
-    lines = [f"🔍 {sym}", "━━━━━━━━━━",
+    price = float(t.get("last") or 0); pct = float(t.get("percentage") or 0)
+    cap = _market_cap_map([(base, pct, float(t.get("quoteVolume") or 0), price)]).get(base)
+    technical = holdings_technical_metrics(sym, "1h")
+    rsi = technical.get("rsi")
+    verdict, _why = _query_stage_verdict(sym, pct, _qual_load())
+    lines = [f"🔍 INDIVIDUAL COIN SEARCH · {sym}", "━━━━━━━━━━",
+             f"24H market cap: {_fmt_market_cap(cap)}",
              f"Price: ${_px(price)}" if price else "Price: unavailable",
-             f"RSI (1h): {x['rsi']:.0f}" if x.get("rsi") is not None else "RSI (1h): unavailable (not enough candles)",
-             f"24H: {float(pct):+.2f}%" if pct is not None else "24H: unavailable",
-             f"Volume 24H: ${float(vol) / 1e6:.1f}M" if vol else "Volume 24H: —",
-             "", f"{icon} {name}", why]
-    if x.get("extension") is not None: lines.append(f"{x['extension']:+.1f}% vs MA20 · last 3h {x['impulse']:+.1f}%")
+             f"RSI: {rsi:.1f}" if rsi is not None else "RSI: N/A",
+             f"Verdict: {verdict}"]
     if is_untradable(sym): lines.append("⚠️ Bitget refused this coin through the bot's API; buy it in the Bitget app.")
     show("\n".join(lines), inline([[("🔬 Full analysis", f"analyze:{base}")], back]), None, mid)
 
