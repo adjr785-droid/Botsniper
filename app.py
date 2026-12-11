@@ -8314,9 +8314,9 @@ def newtok_screen(mid=None):
 
 # ---------------- MAIN ENGINE ----------------
 def run_bot():
-    init_db(); restore_proposals(); apply_settings()
     saved_mode = kv_get("paper_mode", None)
     PAPER["on"] = (not LIVE_TRADING_ENABLED) or str(saved_mode if saved_mode is not None else ("0" if LIVE_TRADING_ENABLED else "1")) != "0"
+    init_db(); restore_proposals(); apply_settings()
     kv_set("paper_mode", "1" if PAPER["on"] else "0")
     init_db()
     STATE["live_stop_gate"] = not PAPER["on"]
