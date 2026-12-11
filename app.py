@@ -926,6 +926,11 @@ def init_db():
         live_c = conn(True)
         try:
             live_c.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
+            # The market catalog and hourly history are shared across Paper Mode
+            # and public market-data scanners, which access them through conn(True).
+            live_c.execute("""CREATE TABLE IF NOT EXISTS coins (base TEXT PRIMARY KEY, status TEXT, reason TEXT, price REAL, pct REAL, vol REAL, first_seen INTEGER, last_seen INTEGER)""")
+            live_c.execute("""CREATE TABLE IF NOT EXISTS coin_history (base TEXT NOT NULL, bucket INTEGER NOT NULL, price REAL, pct REAL, vol REAL, PRIMARY KEY(base,bucket))""")
+            live_c.execute("CREATE INDEX IF NOT EXISTS idx_coin_history_bucket ON coin_history(bucket)")
             live_c.commit()
         finally:
             live_c.close()
