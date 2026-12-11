@@ -8333,7 +8333,7 @@ def run_bot():
     except Exception as e:
         log(f"account mode read failed; forcing Paper Mode: {str(e)[:100]}")
         saved_mode = "1"
-    PAPER["on"] = (not LIVE_TRADING_ENABLED) or str(saved_mode if saved_mode is not None else ("0" if LIVE_TRADING_ENABLED else "1")) != "0"
+    PAPER["on"] = (not LIVE_TRADING_ENABLED) or str(saved_mode if saved_mode is not None else "1") != "0"
     init_db(); restore_proposals(); apply_settings()
     kv_set("paper_mode", "1" if PAPER["on"] else "0")
     init_db()
@@ -8468,7 +8468,7 @@ if __name__ == "__main__":
     except Exception as e: log(f"db_boot error: {e}")
     try:
         _saved_mode = kv_get("paper_mode", None)
-        PAPER["on"] = (not LIVE_TRADING_ENABLED) or str(_saved_mode if _saved_mode is not None else ("0" if LIVE_TRADING_ENABLED else "1")) != "0"
+        PAPER["on"] = (not LIVE_TRADING_ENABLED) or str(_saved_mode if _saved_mode is not None else "1") != "0"
     except Exception as e:
         PAPER["on"] = True
         _fallback_mode = "PAPER"
