@@ -6708,7 +6708,7 @@ QUERY_HELP = ("🧭 QUERY\n"
               "2. Verdict — six-stage verdicts, strongest BUY first.\n"
               "3. Verdict Buy — coins that have passed all six stages, including 30-minute Paper Mode.\n"
               "4. Individual Coin Analysis — Price, RSI, MA5 and MA10.\n"
-              "Market cap is not supplied by the current Bitget catalog and is shown as —; no value is estimated.")
+              "Market cap is fetched separately from CoinGecko and displayed in compact USD units when a verified match is available; unavailable values are shown as N/A.")
 _Q_LABEL = {"coin_all": "Coin All", "verdict": "Verdict", "verdict_buy": "Verdict Buy", "individual": "Individual Coin Analysis",
             "help": "Query help", "gainers": "Gainers", "losers": "Losers", "good": "Tokens looking good", "early": "Early entries",
             "late": "Late entries", "neutral": "Neutral tokens", "overbought": "Overbought tokens", "oversold": "Oversold tokens",
@@ -7291,15 +7291,72 @@ def ext_labels(x, c, need4=False):
         if t4 and t4["p4"] < t4["m5_4"] < t4["m10_4"]: out["STRONG SELL"] = f"1H and 4H both falling, RSI {rsi:.0f}/{(t4.get('rsi4') or 0):.0f}"
     return out
 
+# CoinGecko market-cap data is supplemental to Bitget's working catalog; it never changes trading decisions.
+_CG_MCAP = {"at": 0.0, "rows": {}}
+_CG_MCAP_TTL = 21600
+
+def _market_cap_map(rows):
+    """Fetch a cached CoinGecko market-cap snapshot and match exact symbols with a price sanity check."""
+    now = time.time()
+    if now - _CG_MCAP["at"] < _CG_MCAP_TTL and _CG_MCAP["rows"]:
+        data = _CG_MCAP["rows"]
+    elif not cg_ready():
+        data = _CG_MCAP["rows"]
+    else:
+        data = {}
+        try:
+            with _CG_DATA_LOCK:
+                for page in range(1, 5):
+                    r = requests.get("https://api.coingecko.com/api/v3/coins/markets",
+                                     params={"vs_currency": "usd", "order": "market_cap_desc",
+                                             "per_page": 250, "page": page, "sparkline": "false"}, timeout=12)
+                    if r.status_code == 429:
+                        cg_hit(r)
+                        raise RuntimeError("CoinGecko rate limit")
+                    r.raise_for_status()
+                    batch = r.json() or []
+                    for item in batch:
+                        symbol = str(item.get("symbol") or "").upper()
+                        cap = float(item.get("market_cap") or 0)
+                        cg_price = float(item.get("current_price") or 0)
+                        if symbol and cap > 0:
+                            data.setdefault(symbol, []).append((cap, cg_price))
+                    if len(batch) < 250: break
+            _CG_MCAP.update(at=now, rows=data)
+        except Exception as e:
+            log(f"CoinGecko market-cap lookup: {str(e)[:90]}")
+            data = _CG_MCAP["rows"]
+    result = {}
+    for base, change, volume, price in rows:
+        choices = data.get(str(base).upper(), [])
+        valid = [(cap, cp) for cap, cp in choices
+                 if price and cp and 0.5 <= cp / float(price) <= 2.0]
+        if valid:
+            result[base] = max(valid, key=lambda z: z[0])[0]
+        elif len(choices) == 1 and not price:
+            result[base] = choices[0][0]
+    return result
+
+def _fmt_market_cap(value):
+    """Compact USD market cap: 1.4M, 356K, 10K; never render a blank field."""
+    try: value = float(value)
+    except (TypeError, ValueError): return "N/A"
+    if value <= 0: return "N/A"
+    if value >= 1_000_000_000: return f"{value / 1_000_000_000:.1f}B"
+    if value >= 1_000_000: return f"{value / 1_000_000:.1f}M"
+    if value >= 1_000: return f"{value / 1_000:.0f}K"
+    return f"{value:,.0f}"
+
 def query_coin_all(mid=None):
     back = inline([[("🔙 Query", "q:menu"), ("🏠 Main menu", "m:main")]])
     try:
         rows = sorted(token_universe(True), key=lambda r: float(r[1] or 0), reverse=True)
         if not rows:
             show("🪙 COIN ALL\nBitget catalog is not ready yet.", back, None, mid); return
-        head = f"{'Coin':<12} {'Price':>13} {'24H %':>9} {'Cap':>10}"
-        body = [f"{str(b)[:12]:<12} {_px(p):>13} {float(chg or 0):>+8.2f}% {'—':>10}" for b,chg,vol,p in rows]
-        txt = f"🪙 COIN ALL · {len(rows)} Bitget spot USDT coins\nSorted by 24H change · highest first\n<pre>{html.escape(head + chr(10) + chr(10).join(body))}</pre>\nCap is unavailable in the current Bitget catalog; shown as —."
+        caps = _market_cap_map(rows)
+        head = f"{'Coin':<12} {'Price':>13} {'24H %':>9} {'Cap USD':>10}"
+        body = [f"{str(b)[:12]:<12} {_px(p):>13} {float(chg or 0):>+8.2f}% {_fmt_market_cap(caps.get(b)):>10}" for b,chg,vol,p in rows]
+        txt = f"🪙 COIN ALL · {len(rows)} Bitget spot USDT coins\nSorted by 24H change · highest first\n<pre>{html.escape(head + chr(10) + chr(10).join(body))}</pre>\nMarket cap is CoinGecko USD data, matched by ticker and checked against Bitget price; N/A means no reliable match was returned."
         show(txt, back, "HTML", mid)
     except Exception as e:
         show(f"🪙 COIN ALL: ❌ {str(e)[:120]}", back, None, mid)
