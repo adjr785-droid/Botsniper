@@ -187,7 +187,7 @@ class _RealRouter:
         if ctx not in ("out", "chat"): return getattr(_ENGINE_EX, name)
         _sync_markets(_UI_EX); return getattr(_UI_EX, name)
 REAL = _RealRouter()
-PAPER = {"on": os.getenv("PAPER_MODE") == "1"}
+PAPER = {"on": True}  # SAFETY LOCK: this deployment is paper-only; live execution is disabled.
 PAPER_METHODS = {"fetch_balance", "create_market_buy_order", "create_market_sell_order", "create_order", "fetch_open_orders", "cancel_order", "fetch_order", "fetch_my_trades", "fetch_closed_orders", "fetch_orders"}
 class _ExRouter:
     """Every exchange call goes through here. In paper mode, account and order calls go to the simulator; market data stays real, and any other order-changing call is blocked."""
@@ -1215,16 +1215,19 @@ def paper_summary():
     return w, eq, start, n
 
 def set_paper(on):
-    """Switch mode. Refused while positions are open, so real and virtual positions can never mix."""
+    """Paper-only deployment lock: live mode cannot be enabled from the UI or runtime."""
     with EXEC_LOCK:
-        if bool(on) == PAPER["on"]: return True, "Already " + ("in paper mode." if on else "live.")
-        if get_positions(): return False, f"Close the {len(get_positions())} open position(s) first (TOOL ▸ Sell), then switch."
-        PAPER["on"] = bool(on); kv_set("paper_mode", "1" if on else "0")
+        if not on:
+            PAPER["on"] = True
+            kv_set("paper_mode", "1")
+            return False, "⛔ Live mode is disabled by the deployment safety lock. Paper Mode remains ON."
+        PAPER["on"] = True
+        kv_set("paper_mode", "1")
         init_db()
         for k in ("gates", "gate_rows", "momentum", "monitor", "best"): STATE[k] = [] if k in ("gates", "gate_rows", "momentum") else None
         STATE["daily_equity_alert"] = False; STATE.pop("equity_error", None); _TICKS["t"] = 0; _VC.clear()
         daily_row()
-        return True, ("📝 Paper mode ON: virtual $%.0f account, real prices, no real orders." % float(PAPER_EX._w().get("start") or PAPER_START_USDT)) if on else "💵 LIVE mode: real orders are enabled again."
+        return True, ("📝 Paper mode ON: virtual $%.0f account, real prices, no real orders." % float(PAPER_EX._w().get("start") or PAPER_START_USDT))
 
 def paper_reset():
     with EXEC_LOCK:
@@ -7250,11 +7253,11 @@ def paper_screen(mid=None, note=""):
         txt = (f"📝 PAPER MODE · ON\n━━━━━━━━━━\nVirtual account: ${eq:,.2f} (started ${start:,.0f}) · {((eq / start - 1) * 100 if start else 0):+.2f}%\n"
                f"Open {len(get_positions())}/{MAX_OPEN_POSITIONS} · closed trades {n}\nFees {_fee_rate('BTC/USDT') * 100:.2f}% per side + {PAPER_SLIPPAGE_PCT:g}% slippage per fill. Real orders are blocked.\n"
                "Same gates, AI, sizing, stops and take-profits as live.")
-        rows = [[("📊 Paper report", "a:pnl"), ("💼 Holdings", "pf:r")], [("♻️ Reset account", "pp:reset"), ("💵 Go live", "pp:off")], [("🔙 Setting", "m:setting")]]
+        rows = [[("📊 Paper report", "a:pnl"), ("💼 Holdings", "pf:r")], [("♻️ Reset account", "pp:reset")], [("🔙 Setting", "m:setting")]]
     else:
-        txt = ("📝 PAPER MODE · OFF (LIVE trading)\n━━━━━━━━━━\nTurn it on to test with a virtual $%.0f account: real prices, the same buy and sell code, no real orders.\n"
-               "You can only switch while no positions are open." % PAPER_START_USDT)
-        rows = [[("📝 Turn paper mode ON", "pp:on")], [("🔙 Setting", "m:setting")]]
+        PAPER["on"] = True
+        txt = ("📝 PAPER MODE · ON (LOCKED)\n━━━━━━━━━━\nVirtual account: $%.0f · real prices · simulated orders only.\nLive trading is disabled by the deployment safety lock." % PAPER_START_USDT)
+        rows = [[("📊 Paper report", "a:pnl")], [("🔙 Setting", "m:setting")]]
     show((note + "\n\n" if note else "") + txt, inline(rows), None, mid)
 
 def scancfg_text():
@@ -7327,8 +7330,8 @@ def menu_callback(data, use):
     elif data.startswith("pp:"):
         a = data[3:]
         if a == "on": ok, msg = set_paper(True); paper_screen(use, msg)
-        elif a == "off": show("💵 SWITCH TO LIVE?\nReal orders with real money will be enabled again.", inline([[("✅ Yes, go live", "pp:offy"), ("✖ Stay in paper", "m:paper")]]), None, use)
-        elif a == "offy": ok, msg = set_paper(False); paper_screen(use, msg)
+        elif a in ("off", "offy"):
+            ok, msg = set_paper(False); paper_screen(use, msg)
         elif a == "reset": show("♻️ RESET PAPER ACCOUNT?\nVirtual positions, trades and balance are erased. Your real account is not touched.", inline([[("✅ Yes, reset", "pp:resety"), ("✖ Cancel", "m:paper")]]), None, use)
         elif a == "resety": ok, msg = paper_reset(); paper_screen(use, msg)
     elif data.startswith("sq:"): STATE.pop("await_search", None); search_coin(data[3:], use)
@@ -7950,8 +7953,10 @@ def newtok_screen(mid=None):
 # ---------------- MAIN ENGINE ----------------
 def run_bot():
     init_db(); restore_proposals(); apply_settings()
-    if os.getenv("PAPER_MODE") == "1" or kv_get("paper_mode", "0") == "1":
-        PAPER["on"] = True; init_db(); log("PAPER MODE ON: virtual account, no real orders")
+    PAPER["on"] = True
+    kv_set("paper_mode", "1")
+    init_db()
+    log("PAPER MODE LOCKED ON: virtual account only; live orders are disabled")
     exchange.load_markets()
     health_scores()
     daily_row()  # capture the UTC-day baseline before adoption or automated trading
