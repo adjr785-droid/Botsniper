@@ -4344,6 +4344,9 @@ def holdings_text():
              f"Market: {_market_sentiment_label()}"] + (["📝 Paper trading remains separate · live monitoring is read-only"] if PAPER["on"] else []); coins_val = 0.0
     pos = {}  # Never match virtual Paper entries/stops against real wallet assets.
     coins = held_coins(bal, min_value=1.0)
+    # Resolve CoinGecko IDs once before concurrent per-coin technical lookups.
+    try: _market_cap_map([(coin, 0, 0, price) for sym, coin, amount, price in coins])
+    except Exception as _e: log(f"holdings CoinGecko ID warmup: {str(_e)[:70]}")
     # Keep sub-$1 assets in the total wallet valuation, but do not itemize them in Holdings.
     dust_value = sum(amount * price for _, _, amount, price in held_coins(bal, min_value=0.0) if amount * price < 1.0)
     with CtxPool(max_workers=min(8, max(1, len(coins)))) as ex:
@@ -7499,12 +7502,20 @@ def query_coin_all(mid=None):
         if not rows:
             show("🪙 COIN ALL\nBitget catalog is not ready yet.", back, None, mid); return
         qdata = _qual_load()
-        rsi_map = _query_rsi_map([r[0] for r in rows], limit=40)
+        _market_cap_map(rows)  # primes CoinGecko coin IDs once for the RSI requests
+        selected = rows[:40]
+        rsi_map = _query_rsi_map([r[0] for r in selected], limit=40)
+        verdict_map = {}
+        def _classify_coin(row):
+            b, chg, vol, price = row
+            return b, _query_stage_verdict(f"{b}/USDT", float(chg or 0), qdata)[0]
+        with CtxPool(max_workers=min(8, max(1, len(selected)))) as pool:
+            verdict_map = dict(pool.map(_classify_coin, selected)) if selected else {}
         head = f"{'Coin':<12} {'24H %':>8} {'RSI':>6} Verdict"
         body = []
         for b,chg,vol,price in rows:
-            verdict, _ = _query_stage_verdict(f"{b}/USDT", float(chg or 0), qdata)
             rv = rsi_map.get(b)
+            verdict = verdict_map.get(b, "N/A")
             body.append(f"{str(b)[:12]:<12} {float(chg or 0):>+7.2f}% {f'{rv:.1f}' if rv is not None else 'N/A':>6} {verdict}")
         txt = f"🪙 COIN ALL · {len(rows)} Bitget spot USDT coins\nSorted by 24H change · highest first\n<pre>{html.escape(head + chr(10) + chr(10).join(body))}</pre>\nRSI from CoinGecko only; up to 40 top rows are refreshed per screen, other unavailable values show N/A. Verdict is the bot's current read-only six-stage assessment."
         show(txt, back, "HTML", mid)
@@ -7615,11 +7626,11 @@ def query_individual_analysis(query, mid=None):
     try:
         t=exchange.fetch_ticker(sym) or {}
         price=float(t.get("last") or 0)
+        pct = float(t.get("percentage") or 0)
+        cap = _market_cap_map([(base, pct, float(t.get("quoteVolume") or 0), price)]).get(base)
         one=holdings_technical_metrics(sym, "1h")
         four=holdings_technical_metrics(sym, "4h")
         qrow=(_qual_load().get(sym) or {})
-        pct = float(t.get("percentage") or 0)
-        cap = _market_cap_map([(base, pct, float(t.get("quoteVolume") or 0), price)]).get(base)
         verdict, _why = _query_stage_verdict(sym, pct, _qual_load())
         rsi = one.get("rsi")
         head=f"{'Timeframe':<10} {'RSI':>7} {'MA5':>13} {'MA10':>13}"
@@ -7956,6 +7967,9 @@ def handle_command(txt):
         if STATE.get("chat_mode"):
             _L.ctx = "chat"; chat_room(raw)
         else:
+            tech_request = re.fullmatch(r"([A-Z0-9]{2,15})\\s+(?:(?:RSI|MA5|MA10)\\s*)+", raw.strip().upper())
+            if tech_request:
+                query_individual_analysis(tech_request.group(1)); return
             waiting_query = time.time() - STATE.get("await_query_coin", 0) < 180
             if waiting_query:
                 STATE.pop("await_query_coin", None); query_individual_analysis(raw); return
