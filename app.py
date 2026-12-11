@@ -919,6 +919,16 @@ def init_db():
         except Exception as _e: _swallow(_e)
     c.execute("PRAGMA journal_mode=WAL")
     c.commit(); c.close()
+    # In Paper Mode, positions/trades use the paper DB, but shared Telegram and
+    # safety keys are deliberately stored in the live DB via conn(True).
+    # Ensure that DB has its kv table before any kv_get/kv_set call.
+    if PAPER.get("on"):
+        live_c = conn(True)
+        try:
+            live_c.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
+            live_c.commit()
+        finally:
+            live_c.close()
     global BOT_PAUSED
     BOT_PAUSED = (kv_get("bot_paused", "0") == "1") or (kv_get("circuit_breaker", "0") == "1")
     STATE["breaker"] = kv_get("circuit_breaker", "0") == "1"
@@ -1009,7 +1019,9 @@ def _snapshot(path):
 def _db_files():
     out = {"sniper.db.gz": DB_PATH}
     pp = DB_PATH[:-3] + "_paper.db" if DB_PATH.endswith(".db") else DB_PATH + "_paper"
-    if os.path.exists(pp): out["sniper_paper.db.gz"] = pp
+    # Paper Mode has its own position/trade database; include it even after an
+    # ephemeral deploy so its GitHub backup can be restored when the local file is absent.
+    if PAPER.get("on") or os.path.exists(pp): out["sniper_paper.db.gz"] = pp
     return out
 
 def backup_now(force=False):
@@ -1055,16 +1067,23 @@ def db_boot():
                 if not _BK["checked"].get(name): raise RuntimeError("GitHub unreachable at start; uploads stay blocked so the good backup is not overwritten")
                 _BK["checked"][name] = True           # GitHub answered (a backup, or "none yet"); if it raised, this stays unset and uploads stay blocked
                 if raw:
-                    tmp = tempfile.mktemp(suffix=".db"); open(tmp, "wb").write(gzip.decompress(raw)); ok2, n2 = _db_rows(tmp)
-                    if ok2 and n2 > n:
-                        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-                        for ext in ("", "-wal", "-shm"):
-                            try: os.remove(path + ext)
+                    folder = os.path.dirname(os.path.abspath(path)) or "."
+                    os.makedirs(folder, exist_ok=True)
+                    fd, tmp = tempfile.mkstemp(prefix=".sniper-restore-", suffix=".db", dir=folder)
+                    try:
+                        with os.fdopen(fd, "wb") as out:
+                            out.write(gzip.decompress(raw)); out.flush(); os.fsync(out.fileno())
+                        ok2, n2 = _db_rows(tmp)
+                        if ok2 and n2 > n:
+                            for ext in ("", "-wal", "-shm"):
+                                try: os.remove(path + ext)
+                                except Exception as _e: _swallow(_e)
+                            os.replace(tmp, path); tmp = None
+                            _BK["restored"] += f"{name} ({n2} rows) "; log(f"DB restored from GitHub backup: {name}")
+                    finally:
+                        if tmp:
+                            try: os.remove(tmp)
                             except Exception as _e: _swallow(_e)
-                        os.replace(tmp, path); _BK["restored"] += f"{name} ({n2} rows) "; log(f"DB restored from GitHub backup: {name}")
-                    else:
-                        try: os.remove(tmp)
-                        except Exception as _e: _swallow(_e)
         except Exception as e: log(f"db_boot {name}: {str(e)[:100]}")
     try: init_db()
     except Exception as e:
