@@ -4361,7 +4361,7 @@ def holdings_text():
     except Exception as e: return f"❌ Could not read the live Bitget account: {str(e)[:120]}"
     free = float((bal.get('free') or {}).get('USDT', 0) or 0)
     total_usdt = float((bal.get('total') or {}).get('USDT', free) or 0)
-    lines = ["💼 LIVE BITGET HOLDINGS", f"Market Sentiment: {_market_sentiment_label()}", "━━━━━━━━━━"] + (["📝 Paper trading remains separate · live monitoring is read-only"] if PAPER["on"] else []); coins_val = 0.0
+    lines = [f"💼 HOLDINGS · {_market_sentiment_label()}", "━━━━━━━━━━"]; coins_val = 0.0
     pos = {}  # Never match virtual Paper entries/stops against real wallet assets.
     coins = held_coins(bal, min_value=1.0)
     # Resolve CoinGecko IDs once before concurrent per-coin technical lookups.
@@ -4437,24 +4437,20 @@ def holdings_text():
         sk = [f"{c} {float(a_):.6g}" for c, a_ in (bal.get('total') or {}).items() if a_ and float(a_) > 0 and is_stock_token(c)]
     except Exception: sk = []
     if sk: lines += ["⚠️ Stock tokens in the account (ignored by the bot): " + ", ".join(sk[:6]), ""]
+    d = daily_row(); r =     if sk: lines += ["⚠️ Stock tokens in the account (ignored by the bot): " + ", ".join(sk[:6]), ""]
+    if not coins: lines.append("No coin Held")
     d = daily_row(); r = ngn_rate()
-    head = lines[:2 + (1 if PAPER["on"] else 0)]
     total_spot = total_usdt + coins_val
     summary = [f"USDT: ${total_usdt:,.2f} total · ${free:,.2f} free",
                f"Total live spot balance: ${total_spot:,.2f}{_ngn(total_spot, r)}", f"Coins: ${coins_val:,.2f}"]
     if PAPER["on"]: summary.append(f"Paper-mode PnL (separate virtual account): {d['pnl']:+,.2f} USDT")
     else: summary.append(f"Today's PnL: {d['pnl']:+,.2f} USDT")
+    if PAPER["on"]: summary.append("📝 Paper trading remains separate · live monitoring is read-only")
     monitor_at = STATE.get("live_inventory_at")
     summary.append("Wallet monitor: " + (f"updated {int(time.time() - monitor_at)}s ago" if monitor_at else "waiting for first successful live check"))
-    summary += ([f"Rate: $1 = ₦{r:,.0f}"] if r else []) + ["━━━━━━━━━━"]
-    return "\n".join(head + summary + lines[len(head):])
-
-def _px(p): return f"{p:,.2f}"
-
-_ENTRY_TIMING_CACHE = {}
-
-def entry_timing(sym, ticker=None, force=False):
-    """Informational entry-timing label from 1h structure, RSI, extension and short-term impulse."""
+    summary += ([f"Rate: $1 = ₦{r:,.0f}"] if r else [])
+    return "\n".join(lines[:2] + summary + ["━━━━━━━━━━"] + lines[2:])
+l entry-timing label from 1h structure, RSI, extension and short-term impulse."""
     cached = _ENTRY_TIMING_CACHE.get(sym)
     if cached and not force and time.time() - cached[0] < 90:
         return cached[1]
