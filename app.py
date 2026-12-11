@@ -620,16 +620,24 @@ def _tg_http():
     return s_
 
 def _sweep_strays(older_than=120):
-    """Delete bot messages after two minutes unless they are a persistent UI layer or the AI room is currently active."""
+    """Delete tracked bot messages after two minutes, including messages sent before a process restart."""
+    try: tracked = json.loads(kv_get("disp_msg_expiry", "[]") or "[]")
+    except Exception: tracked = []
     sent = STATE.get("sent_ts") or {}
-    if not sent: return 0
+    now = time.time()
+    known = {int(m): float(t) for m, t in sent.items() if str(m).isdigit()}
+    for item in tracked:
+        try: known[int(item[0])] = float(item[1])
+        except Exception: continue
+    if not known: return 0
     keep = _layer_ids()
     if STATE.get("view") == "chat" or STATE.get("chat_mode"):
         keep |= set(_ids_get("chat_ids"))
-    now = time.time()
-    old = [m for m, t in list(sent.items()) if now - t >= older_than]
+    old = [m for m, t in known.items() if now - t >= older_than]
     stray = [m for m in old if m not in keep]
     for m in old: sent.pop(m, None)
+    remaining = [[m, t] for m, t in known.items() if m not in old]
+    kv_set("disp_msg_expiry", json.dumps(remaining[-10000:]))
     return _del_many(stray) if stray else 0
 
 def _stray_loop():
@@ -669,8 +677,16 @@ def tg_api(method, body, quiet=False, _retry=True):
             except Exception: pass
             time.sleep(wait); return tg_api(method, body, quiet, False)
         if method == "sendMessage" and data.get("ok"):
-            _note_mid((data.get("result") or {}).get("message_id"))
-            try: STATE.setdefault("sent_ts", {})[int((data.get("result") or {}).get("message_id"))] = time.time()
+            mid = int((data.get("result") or {}).get("message_id"))
+            _note_mid(mid)
+            try:
+                sent_at = time.time()
+                STATE.setdefault("sent_ts", {})[mid] = sent_at
+                with _IDLOCK:
+                    try: tracked = json.loads(kv_get("disp_msg_expiry", "[]") or "[]")
+                    except Exception: tracked = []
+                    tracked.append([mid, sent_at])
+                    kv_set("disp_msg_expiry", json.dumps(tracked[-10000:]))
             except Exception as _e: _swallow(_e)
         if not quiet and (not r.ok or not data.get("ok")): log(f"TG {method} FAILED HTTP {r.status_code}: {data.get('description', r.text[:250])}")
         return data
