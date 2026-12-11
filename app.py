@@ -3763,6 +3763,24 @@ def bgb_convert_eligible():
         eligible.append({"coin": coin, "available": available, "bgb_est": est, "fee_pct": fee_rate})
     return eligible, skipped
 
+def _bgb_dust_preview(pending, mid=None):
+    rows = pending.get("rows") or []
+    skipped = pending.get("skipped") or []
+    selected = bool(pending.get("selected"))
+    lines = ["🪙 CONVERT SMALL BALANCES TO BGB", "━━━━━━━━━━━━━━━━", "Bitget-eligible assets:"]
+    for x in rows[:30]:
+        fee = f" · fee {x['fee_pct']:.2f}%" if x["fee_pct"] is not None else ""
+        lines.append(f"• {x['coin']}: {x['available']:.8g} → ~{x['bgb_est']:.8g} BGB{fee}")
+    if len(rows) > 30: lines.append(f"…and {len(rows)-30} more eligible assets")
+    lines += ["", f"Total eligible assets: {len(rows)}",
+              ("☑️ All eligible coins selected for this one-time conversion." if selected else "☐ Select all eligible coins to prepare a one-time conversion."),
+              "Conversion is final and cannot be reversed. Bitget calculates the live BGB amount at execution."]
+    if skipped: lines.append("\nSkipped active bot positions: " + ", ".join(skipped))
+    select_label = "☑️ All coins selected" if selected else "☐ Select all eligible coins"
+    show("\n".join(lines), inline([[ (select_label, "du:all") ],
+         [ ("✅ Confirm one-time conversion", "du:confirm") ],
+         [ ("🔄 Refresh", "a:dust"), ("✖ Cancel", "du:cancel") ]]), None, mid)
+
 def bgb_dust_screen(mid=None):
     try:
         rows, skipped = bgb_convert_eligible()
@@ -3770,15 +3788,10 @@ def bgb_dust_screen(mid=None):
             msg = "🪙 CONVERT SMALL BALANCES TO BGB\n\nBitget reports no eligible small balances right now."
             if skipped: msg += "\nSkipped active bot positions: " + ", ".join(skipped)
             show(msg, inline([[ ("🔄 Refresh", "a:dust"), ("🛠 Tools", "m:tool") ]]), None, mid); return
-        STATE["bgb_dust_pending"] = {"coins": [x["coin"] for x in rows], "time": time.time()}
-        lines = ["🪙 CONVERT SMALL BALANCES TO BGB", "━━━━━━━━━━━━━━━━", "Bitget-eligible assets:"]
-        for x in rows[:30]:
-            fee = f" · fee {x['fee_pct']:.2f}%" if x["fee_pct"] is not None else ""
-            lines.append(f"• {x['coin']}: {x['available']:.8g} → ~{x['bgb_est']:.8g} BGB{fee}")
-        if len(rows) > 30: lines.append(f"…and {len(rows)-30} more eligible assets")
-        lines += ["", f"Total eligible assets: {len(rows)}", "Conversion is final and cannot be reversed. Bitget calculates the live BGB amount at execution."]
-        if skipped: lines.append("\nSkipped active bot positions: " + ", ".join(skipped))
-        show("\n".join(lines), inline([[ ("✅ Confirm convert to BGB", "du:confirm") ], [ ("🔄 Refresh", "a:dust"), ("✖ Cancel", "du:cancel") ]]), None, mid)
+        pending = {"coins": [x["coin"] for x in rows], "rows": rows, "skipped": skipped,
+                   "selected": False, "time": time.time()}
+        STATE["bgb_dust_pending"] = pending
+        _bgb_dust_preview(pending, mid)
     except Exception as e:
         msg = str(e)
         if any(k in msg.lower() for k in ("permission", "access", "api key", "unauthorized", "forbidden")):
@@ -3845,6 +3858,8 @@ def bgb_convert_sold_dust(coins):
 def bgb_dust_convert(mid=None):
     pending = STATE.get("bgb_dust_pending") or {}
     coins = pending.get("coins") or []
+    if not pending.get("selected"):
+        show("☐ Select all eligible coins first. No conversion has been submitted.", inline([[ ("☐ Select all eligible coins", "du:all") ], [ ("✖ Cancel", "du:cancel") ]]), None, mid); return
     if not coins or time.time() - float(pending.get("time", 0)) > 300:
         STATE.pop("bgb_dust_pending", None)
         show("⌛ The conversion preview expired. Refresh the eligible list before confirming.", inline([[ ("🪙 Refresh dust list", "a:dust") ]]), None, mid); return
@@ -7802,6 +7817,13 @@ def _handle_callback(data, mid, use):
         return
     if data.startswith("qi:"):
         STATE.pop("await_query_coin",None); query_individual_analysis(data[3:],use); return
+    if data == "du:all":
+        pending = STATE.get("bgb_dust_pending") or {}
+        if not pending.get("coins") or time.time() - float(pending.get("time", 0)) > 300:
+            STATE.pop("bgb_dust_pending", None)
+            show("⌛ The conversion preview expired. Refresh the eligible list.", inline([[ ("🪙 Refresh dust list", "a:dust") ]]), None, use); return
+        pending["selected"] = not bool(pending.get("selected"))
+        _bgb_dust_preview(pending, use); return
     if data.startswith(("m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:", "qb:", "dr:", "rt:", "du:")) and menu_callback(data, use): return
     if data == "du:confirm": bgb_dust_convert(use); return
     if data == "du:cancel":
