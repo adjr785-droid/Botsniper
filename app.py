@@ -640,11 +640,38 @@ def _sweep_strays(older_than=120):
     kv_set("disp_msg_expiry", json.dumps(remaining[-10000:]))
     return _del_many(stray) if stray else 0
 
+def _clear_expired_output():
+    """Clear the persistent command-output screen after 24 hours without deleting the permanent Menu keyboard."""
+    try: sent_at = float(kv_get("disp_last_at", "0") or 0)
+    except (TypeError, ValueError): sent_at = 0
+    if not sent_at or time.time() - sent_at < 86400: return False
+    with _LAYER_LOCK:
+        # Re-check after taking the lock: a fresh command may have replaced the output.
+        try: sent_at = float(kv_get("disp_last_at", "0") or 0)
+        except (TypeError, ValueError): sent_at = 0
+        if not sent_at or time.time() - sent_at < 86400: return False
+        mid = kv_get("disp_mid")
+        cleared = "⌛ This output was automatically cleared after 24 hours.\nUse Menu to request a fresh output."
+        kb = with_exit(nav_kb())
+        if str(mid or "").isdigit():
+            r = tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": cleared, "reply_markup": kb}, quiet=True)
+            desc = str((r or {}).get("description", "")).lower()
+            if not (r or {}).get("ok") and "not modified" not in desc:
+                if not any(x in desc for x in ("message to edit not found", "message_id_invalid")):
+                    return False
+        STATE["disp_last"] = {"text": cleared, "kb": kb, "mode": None}
+        STATE["out_cur"] = (cleared, kb, None)
+        STATE["pg"] = None
+        kv_set("disp_last_at", "0")
+        return True
+
 def _stray_loop():
     while True:
         time.sleep(30)
-        try: _sweep_strays()
-        except Exception as e: log(f"stray sweep: {e}")
+        try:
+            _sweep_strays()
+            _clear_expired_output()
+        except Exception as e: log(f"stray sweep/output clear: {e}")
 
 def _note_mid(m):
     try: STATE["max_mid"] = max(int(STATE.get("max_mid") or 0), int(m))
@@ -898,6 +925,7 @@ def show(text, kb=None, mode=None, mid=None, page=None):
         elif page is None: STATE["pg"] = None
     elif page is None: STATE["pg"] = None
     STATE["disp_last"] = {"text": text, "kb": kb, "mode": mode}
+    kv_set("disp_last_at", str(int(time.time())))  # reset the 24-hour output-clear clock on every fresh result
     _display_write(text, kb, mode, mid)
     janitor()
 
@@ -4437,7 +4465,7 @@ def holdings_text():
         sk = [f"{c} {float(a_):.6g}" for c, a_ in (bal.get('total') or {}).items() if a_ and float(a_) > 0 and is_stock_token(c)]
     except Exception: sk = []
     if sk: lines += ["⚠️ Stock tokens in the account (ignored by the bot): " + ", ".join(sk[:6]), ""]
-    d = daily_row(); r =     if sk: lines += ["⚠️ Stock tokens in the account (ignored by the bot): " + ", ".join(sk[:6]), ""]
+    # Daily PnL and NGN conversion are loaded below.
     if not coins: lines.append("No coin Held")
     d = daily_row(); r = ngn_rate()
     total_spot = total_usdt + coins_val
