@@ -4361,7 +4361,7 @@ def holdings_text():
     except Exception as e: return f"❌ Could not read the live Bitget account: {str(e)[:120]}"
     free = float((bal.get('free') or {}).get('USDT', 0) or 0)
     total_usdt = float((bal.get('total') or {}).get('USDT', free) or 0)
-    lines = ["💼 LIVE BITGET HOLDINGS", f"Market Sentiment: {_market_sentiment_label()}", "━━━━━━━━━━", "COIN ALL"] + (["📝 Paper trading remains separate · live monitoring is read-only"] if PAPER["on"] else []); coins_val = 0.0
+    lines = ["💼 LIVE BITGET HOLDINGS", f"Market Sentiment: {_market_sentiment_label()}", "━━━━━━━━━━"] + (["📝 Paper trading remains separate · live monitoring is read-only"] if PAPER["on"] else []); coins_val = 0.0
     pos = {}  # Never match virtual Paper entries/stops against real wallet assets.
     coins = held_coins(bal, min_value=1.0)
     # Resolve CoinGecko IDs once before concurrent per-coin technical lookups.
