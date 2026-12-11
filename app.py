@@ -4316,7 +4316,7 @@ def holdings_text():
         ath_source = ath_meta.get("source") or "source unavailable"
         ath_time = ath_meta.get("timestamp") or "timestamp unavailable"
         lines += [top, f"Entry: {ent}", f"Stop: {stp}", f"Qty: {amount:.8g}", dca_line, stop_line,
-                  f"Price: ${price:.8g} | RSI {rsi_text} | {ma_text}",
+                  f"Price: ${price:,.2f} | RSI {rsi_text} | {ma_text}",
                   f"Technical source: {tech_source} · candle {tech_time}",
                   f"Market view: {v} | {ath_text} | {atl_text}",
                   f"ATH/ATL source: {ath_source} · checked {ath_time}", ""]
@@ -4337,7 +4337,7 @@ def holdings_text():
     summary += ([f"Rate: $1 = ₦{r:,.0f}"] if r else []) + ["━━━━━━━━━━"]
     return "\n".join(head + summary + lines[len(head):])
 
-def _px(p): return f"{p:,.2f}" if p >= 100 else (f"{p:.4f}" if p >= 0.1 else f"{p:.6f}")
+def _px(p): return f"{p:,.2f}"
 
 _ENTRY_TIMING_CACHE = {}
 
