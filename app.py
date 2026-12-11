@@ -534,7 +534,7 @@ def _live_inventory_poll():
         for coin, row in current.items():
             old = previous.get(coin)
             if old is None: changes.append(f"{coin} appeared · {row[2]:.8g}")
-            elif abs(float(row[2]) - float(old.get("amount") or 0)) > max(1e-10, abs(float(old.get("amount") or 0)) * 0.01): changes.append(f"{coin} quantity changed: {float(old.get("amount") or 0):.8g} → {row[2]:.8g}")
+            elif abs(float(row[2]) - float(old.get("amount") or 0)) > max(1e-10, abs(float(old.get("amount") or 0)) * 0.01): changes.append(f"{coin} quantity changed: {float(old.get('amount') or 0):.8g} → {row[2]:.8g}")
         for coin in previous:
             if coin not in current: changes.append(f"{coin} no longer in wallet")
         if changes: send_alert("🔎 LIVE WALLET CHANGE (read-only)\n" + "\n".join(changes[:12]), layer="alert")
