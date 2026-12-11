@@ -8453,7 +8453,8 @@ if __name__ == "__main__":
         PAPER["on"] = (not LIVE_TRADING_ENABLED) or str(_saved_mode if _saved_mode is not None else ("0" if LIVE_TRADING_ENABLED else "1")) != "0"
     except Exception as e:
         PAPER["on"] = not LIVE_TRADING_ENABLED
-        log(f"account mode restore failed closed to {'PAPER' if PAPER['on'] else 'LIVE'}: {str(e)[:100]}")
+        _fallback_mode = "PAPER" if PAPER["on"] else "LIVE"
+        log(f"account mode restore failed closed to {_fallback_mode}: {str(e)[:100]}")
     try: STATE["boot_recent"], STATE["boot_why"] = boot_check()
     except Exception as e: log(f"boot_check: {e}")
     try:
