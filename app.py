@@ -47,6 +47,7 @@ EXCLUDE_COINS = {c.strip().upper() for c in os.getenv("EXCLUDE_COINS", "BGB").sp
 # - New-token entries and manual buys use risk-based sizing; typed amounts are ceilings, not risk overrides.
 # ---------------- STRATEGY ----------------
 MIN_TRADE_USDT = 5.0
+DEFAULT_TRADE_USDT = max(5.0, _efloat("DEFAULT_TRADE_USDT", "5"))
 MIN_ORDER_USDT = 1.02
 RISK_PER_TRADE_PCT = 0.5  # maximum combined risk for the whole coin holding cycle, including its one DCA
 INITIAL_ENTRY_RISK_PCT = RISK_PER_TRADE_PCT / 2.0  # reserve the other half for the one permitted DCA
@@ -186,7 +187,7 @@ class _RealRouter:
         if ctx not in ("out", "chat"): return getattr(_ENGINE_EX, name)
         _sync_markets(_UI_EX); return getattr(_UI_EX, name)
 REAL = _RealRouter()
-PAPER = {"on": False}
+PAPER = {"on": os.getenv("PAPER_MODE") == "1"}
 PAPER_METHODS = {"fetch_balance", "create_market_buy_order", "create_market_sell_order", "create_order", "fetch_open_orders", "cancel_order", "fetch_order", "fetch_my_trades", "fetch_closed_orders", "fetch_orders"}
 class _ExRouter:
     """Every exchange call goes through here. In paper mode, account and order calls go to the simulator; market data stays real, and any other order-changing call is blocked."""
@@ -2340,9 +2341,35 @@ def mark_untradable(sym):
     m = untradable_map(); m[sym] = time.time(); kv_set("untradable", json.dumps(m))
 
 def _spent(o, spend):
-    """What was really sent to the exchange for a buy (the amount minus the fee share)."""
-    try: return float((o or {}).get("_quote") or spend)
-    except Exception: return float(spend)
+    """Report the owner's total trade allocation, including the fee allowance."""
+    try: return max(0.0, float(spend))
+    except Exception: return 0.0
+
+def _trade_allocation_key():
+    """Persistent count of successful buys for the current bot day."""
+    return "successful_buys:" + today()
+
+def default_trade_budget(free_usdt, risk_cap, allocation_cap):
+    """First default buy is 5 USDT; later default buys may use the remaining wallet.
+    Existing risk, reserve, exposure, fee and exchange-minimum limits remain binding.
+    """
+    try:
+        free = max(0.0, float(free_usdt))
+        cap = max(0.0, min(float(risk_cap), float(allocation_cap), free))
+        count = int(kv_get(_trade_allocation_key(), 0) or 0)
+        requested = DEFAULT_TRADE_USDT if count <= 0 else free
+        amount = math.floor(min(requested, cap) * 100) / 100
+        return amount if amount >= MIN_ORDER_USDT else 0.0
+    except Exception as e:
+        log(f"default trade allocation failed closed: {str(e)[:100]}")
+        return 0.0
+
+def _record_successful_buy():
+    try:
+        key = _trade_allocation_key()
+        kv_set(key, int(kv_get(key, 0) or 0) + 1)
+    except Exception as e:
+        log(f"buy allocation counter could not be saved: {str(e)[:100]}")
 
 def place_market_buy(sym, spend):
     """The one place a market buy is sent; revalidate strict active spot-USDT eligibility immediately before submission."""
@@ -2354,12 +2381,17 @@ def place_market_buy(sym, spend):
     if is_untradable(sym): raise UntradableError(f"{base} can't be bought through the bot's API (Bitget refused it earlier, code 40084). Buy it in the Bitget app. The bot skips it for {UNTRADABLE_DAYS} days.")
     # The amount you choose is the TOTAL: the fee is inside it. Order = amount / (1 + fee rate), rounded down to the cent (5 USDT at 0.1% fee -> 4.99 sent to the exchange),
     # so the account never pays more than the amount, whether Bitget takes the fee from the coin or from USDT.
-    quote = math.floor(float(spend) / (1 + _fee_rate(sym)) * 100) / 100
-    if float(spend) >= MIN_ORDER_USDT and quote < MIN_ORDER_USDT: quote = float(spend)
+    total_allocation = float(spend)
+    if not math.isfinite(total_allocation) or total_allocation <= 0:
+        raise ValueError("Buy allocation must be a positive finite USDT amount")
+    quote = math.floor(total_allocation / (1 + _fee_rate(sym)) * 100) / 100
+    if quote < MIN_ORDER_USDT:
+        raise ValueError(f"Total allocation ${total_allocation:.2f} is too small to cover the Bitget minimum order ${MIN_ORDER_USDT:.2f} plus fees")
     try:
         o = exchange.create_market_buy_order(sym, quote, {'createMarketBuyOrderRequiresPrice': False})
         try: o["_quote"] = quote
         except Exception as _e: _swallow(_e)
+        _record_successful_buy()
         return o
     except Exception as e:
         if _unified_only_error(e):
@@ -2370,6 +2402,11 @@ def place_market_buy(sym, spend):
 def open_trade(sym, chg, rsi, reason, rebuy=False):
     try: _pre_candles = exchange.fetch_ohlcv(sym, "1h", limit=55) or []      # public data: read before the order lock so buttons never wait for it
     except Exception: _pre_candles = None
+    if not rebuy:
+        qready,qreason=qualification_gate(sym,"pullback")
+        if not qready:
+            _scan_note("pb_entry", f"{sym} awaiting six-stage qualification: {qreason[:120]}")
+            return False
     with EXEC_LOCK:
         # Final execution-time check: a stale scanner result must never bypass the regime router.
         if not rebuy and not regime_allows("pullback"):
@@ -2400,7 +2437,7 @@ def open_trade(sym, chg, rsi, reason, rebuy=False):
         try: free = float(exchange.fetch_balance().get("free", {}).get("USDT", 0) or 0)
         except Exception as e: log(f"pullback sizing balance unavailable: {e}"); return False
         risk_budget = risk_position_budget(equity(), free, sl_pct, INITIAL_ENTRY_RISK_PCT)
-        spend = math.floor(min(risk_budget, bot_reserve_room(free)) * 100) / 100
+        spend = default_trade_budget(free, risk_budget, bot_reserve_room(free))
         if rebuy:
             _cap = _rebuy_pending_for(sym)
             if _cap is not None: spend = math.floor(min(spend, _cap) * 100) / 100      # never more than the money that came out of the stop-loss
@@ -3052,6 +3089,10 @@ def scan_and_buy_momentum():
             if sl_pct <= 0 or sl_pct > MOMENTUM_MAX_STOP_PCT: continue
             if tp_pct / sl_pct < MOMENTUM_MIN_RR: continue
             if not gate_auto("momentum", sym, f"Price {price:.6g} · 24H {current_pct:+.1f}% · 1H RSI {current_rsi_1h:.0f} · 4H RSI {current_rsi_4h:.0f}\nStop {sl_pct:.1f}% below · projected RR reference +{tp_pct:.1f}% (not an automatic sell)"): continue
+            qready,qreason=qualification_gate(sym,"momentum")
+            if not qready:
+                _scan_note("mo_buy",f"{sym} awaiting six-stage qualification: {qreason[:100]}")
+                continue
             with EXEC_LOCK:
                 # Recheck immediately before order submission in case the market regime changed.
                 if not regime_allows("momentum"): continue
@@ -3059,7 +3100,7 @@ def scan_and_buy_momentum():
                 bot_health, _, _ = health_scores()
                 if bot_health < ENTRY_HEALTH_FLOOR: continue
                 free_now = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
-                spend = math.floor(min(position_size_momentum(sl_pct, btc_down=btc_down), bot_reserve_room(free_now)) * 100) / 100
+                spend = default_trade_budget(free_now, position_size_momentum(sl_pct, btc_down=btc_down), bot_reserve_room(free_now))
                 if spend < MIN_ORDER_USDT: return False
                 try: o = place_market_buy(sym, spend)
                 except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
@@ -3270,7 +3311,7 @@ def verdict_flag(x, c24):
     if rsi >= 75: return "OVERBOUGHT"
     if c24 is not None and c24 <= -8.0 and p < m5: return "FALLING KNIFE"
     d, _ = coin_verdict(x, c24)
-    return "SELL" if d == "SELL" else None
+    return "STRONG SELL" if d == "STRONG SELL" else "SELL" if d == "SELL" else None
 
 def verdict_block(sym, t=None):
     if not VERDICT_BLOCK: return None
@@ -3341,7 +3382,7 @@ def _open_new_kind(sym, price, sl, tp1, trail, kind, count_key, count, head, det
         bot_health, _, _ = health_scores()
         if bot_health < ENTRY_HEALTH_FLOOR: return False
         free_now = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
-        spend = math.floor(min(position_size_momentum(sl_pct, btc_down=btc_down), bot_reserve_room(free_now)) * 100) / 100
+        spend = default_trade_budget(free_now, position_size_momentum(sl_pct, btc_down=btc_down), bot_reserve_room(free_now))
         if spend < MIN_ORDER_USDT: return False
         try: o = place_market_buy(sym, spend)
         except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
@@ -3395,7 +3436,7 @@ def scan_new_strategies():
             v = g = None
             if not (b or n) and (do_v or gspecs) and r[2] >= top_vol:
                 x = entry_timing(sym, {"last": r[3], "percentage": r[1]})
-                if do_v and coin_verdict(x, r[1])[0] == "BUY" and not verdict_flag(x, r[1]): v = {"rsi": x["rsi"], "ma5": x["ma5"], "ma10": x["ma10"]}
+                if do_v and coin_verdict(x, r[1])[0] in ("BUY", "STRONG BUY") and not verdict_flag(x, r[1]): v = {"rsi": x["rsi"], "ma5": x["ma5"], "ma10": x["ma10"]}
                 elif gspecs and not verdict_flag(x, r[1]):
                     for q in gspecs:
                         if spec_match(q, x, o1h, r[1]): g = q; break
@@ -3508,7 +3549,7 @@ def market_summary():
     L = [f"Coins tracked {len(uni)}; {up} up / {len(uni) - up} down in 24h; median 24H {pcts[len(pcts) // 2]:+.1f}%" if pcts else "no coin data"]
     ms = {"up": (up / len(uni)) if uni else 0.5, "med": pcts[len(pcts) // 2] if pcts else 0.0}; STATE["mk_stats"] = ms
     try:
-        tm = _timed(sorted(uni, key=lambda r: -r[2]), 80, 40); cnt = {"BUY": 0, "SELL": 0, "HOLD": 0, "WATCH": 0}
+        tm = _timed(sorted(uni, key=lambda r: -r[2]), 80, 40); cnt = {"STRONG BUY": 0, "BUY": 0, "SELL": 0, "STRONG SELL": 0, "WATCH": 0}
         for b, p, c, r, e, lab, v in tm:
             d, _ = coin_verdict((_MA_LAST.get(b) or (0, {}))[1], c)
             if d: cnt[d] += 1
@@ -3658,6 +3699,21 @@ def bgb_dust_screen(mid=None):
             msg += "\nCheck that the Bitget API key has the required Spot/Convert trading permission; do not enable withdrawals for this feature."
         show("❌ Could not load Bitget's eligible dust list.\n" + msg[:700], inline([[ ("🔄 Retry", "a:dust"), ("🛠 Tools", "m:tool") ]]), None, mid)
 
+def _bgb_conversion_record(order_id):
+    """Read Bitget's BGB conversion record for an order; return its status or None."""
+    response = _bitget_private_call(
+        ("privateConvertGetV2ConvertBgbConvertRecords", "private_convert_get_v2_convert_bgb_convert_records"),
+        {"orderId": str(order_id)}
+    ) or {}
+    if str(response.get("code", "00000")) != "00000":
+        raise RuntimeError(str(response.get("msg") or response.get("code") or "Bitget history lookup failed"))
+    data = response.get("data") or []
+    records = data if isinstance(data, list) else data.get("list", []) if isinstance(data, dict) else []
+    for record in records:
+        if isinstance(record, dict) and str(record.get("orderId", "")) == str(order_id):
+            return str(record.get("status") or "").lower() or None
+    return None
+
 def bgb_dust_convert(mid=None):
     pending = STATE.get("bgb_dust_pending") or {}
     coins = pending.get("coins") or []
@@ -3666,6 +3722,7 @@ def bgb_dust_convert(mid=None):
         show("⌛ The conversion preview expired. Refresh the eligible list before confirming.", inline([[ ("🪙 Refresh dust list", "a:dust") ]]), None, mid); return
     if PAPER.get("on"):
         show("⛔ Dust conversion is unavailable in Paper Mode.", inline([[ ("🛠 Tools", "m:tool") ]]), None, mid); return
+    confirmed, pending_orders, failed = [], [], []
     try:
         with EXEC_LOCK:
             fresh, _ = bgb_convert_eligible()
@@ -3674,20 +3731,49 @@ def bgb_dust_convert(mid=None):
             if not selected:
                 STATE.pop("bgb_dust_pending", None)
                 show("No previewed assets remain eligible. Refresh the list.", inline([[ ("🔄 Refresh", "a:dust") ]]), None, mid); return
-            response = _bitget_private_call(
-                ("privateConvertPostV2ConvertBgbConvert", "private_convert_post_v2_convert_bgb_convert"),
-                {"coinList": selected}
-            ) or {}
-            if str(response.get("code", "00000")) != "00000":
-                raise RuntimeError(str(response.get("msg") or response.get("code") or "Bitget rejected the conversion"))
+            # Submit one coin per request: Bitget rejected the previous multi-coin
+            # coinList with 400172 (coinList list size invalid).
+            for coin in selected:
+                try:
+                    response = _bitget_private_call(
+                        ("privateConvertPostV2ConvertBgbConvert", "private_convert_post_v2_convert_bgb_convert"),
+                        {"coinList": [coin]}
+                    ) or {}
+                    if str(response.get("code", "00000")) != "00000":
+                        failed.append(f"{coin}: {response.get('msg') or response.get('code')}")
+                        continue
+                    data = response.get("data") or {}
+                    orders = data.get("orderList", []) if isinstance(data, dict) else []
+                    order = next((x for x in orders if isinstance(x, dict) and str(x.get("coin", "")).upper() == coin), None)
+                    order_id = order.get("orderId") if order else None
+                    if not order_id:
+                        pending_orders.append(f"{coin}: accepted, but Bitget returned no order ID")
+                        continue
+                    try:
+                        status = _bgb_conversion_record(order_id)
+                    except Exception as history_error:
+                        pending_orders.append(f"{coin}: order {order_id} accepted; history check failed ({str(history_error)[:100]})")
+                        continue
+                    if status == "success":
+                        confirmed.append(coin)
+                    elif status:
+                        pending_orders.append(f"{coin}: order {order_id} status {status}")
+                    else:
+                        pending_orders.append(f"{coin}: order {order_id} accepted; completion not yet confirmed")
+                except Exception as coin_error:
+                    failed.append(f"{coin}: {str(coin_error)[:140]}")
+                time.sleep(0.12)
         STATE.pop("bgb_dust_pending", None)
-        data = response.get("data") or {}
-        orders = data.get("orderList", []) if isinstance(data, dict) else []
-        done = [str(x.get("coin")) for x in orders if isinstance(x, dict) and x.get("coin")]
-        detail = ", ".join(done or selected)
-        show("✅ Bitget accepted the BGB conversion request.\nAssets: " + detail + "\nRefresh Holdings after Bitget completes settlement.", inline([[ ("💼 Holdings", "pf:r"), ("🪙 Convert more dust", "a:dust") ], [ ("🛠 Tools", "m:tool") ]]), None, mid)
+        lines = ["🪙 BGB CONVERSION RESULTS"]
+        if confirmed: lines.append("✅ Confirmed successful: " + ", ".join(confirmed))
+        if pending_orders: lines.append("⏳ Accepted / awaiting confirmation: " + "; ".join(pending_orders))
+        if failed: lines.append("❌ Failed: " + "; ".join(failed))
+        if not confirmed and not pending_orders and not failed:
+            lines.append("No conversion was confirmed by Bitget.")
+        lines.append("Only assets with a successful Bitget conversion-history status are reported as successful. Check Bitget history before retrying pending orders.")
+        show("\n".join(lines), inline([[ ("💼 Holdings", "pf:r"), ("🪙 Refresh dust list", "a:dust") ], [ ("🛠 Tools", "m:tool") ]]), None, mid)
     except Exception as e:
-        show("❌ BGB conversion failed: " + str(e)[:500] + "\nNo success is assumed; check Bitget conversion history before retrying.", inline([[ ("🔄 Refresh eligible list", "a:dust"), ("🛠 Tools", "m:tool") ]]), None, mid)
+        show("❌ BGB conversion could not be completed: " + str(e)[:400] + "\nNo success is assumed; check Bitget conversion history before retrying.", inline([[ ("🔄 Refresh eligible list", "a:dust"), ("🛠 Tools", "m:tool") ]]), None, mid)
 
 def sell_existing_coins():
     with EXEC_LOCK:
@@ -5418,6 +5504,11 @@ def execute_manual_buy(sym, amount_usdt=None):
         if not market_is_active_spot_usdt(sym):
             raise ValueError(f"{sym} is not confirmed as an active Bitget spot USDT crypto market")
         cur = next((p for p in get_positions() if p["symbol"] == sym), None)
+        if not cur and not getattr(_L,"qualified_buy",False):
+            ready,qreason=qualification_gate(sym,"manual")
+            if ready:
+                raise ValueError("BUY verdict is valid. Open Coin Analysis and tap Mark BUY for execution; the bot will then queue it and recheck funds and risk.")
+            raise ValueError(f"Fresh manual BUY is not executable yet: {qreason}. After a BUY verdict appears, mark it from Coin Analysis to queue execution.")
         if APPROVAL_MODE and not cur and not getattr(_L, "approved", False):
             raise ValueError("manual buying is disabled in approval mode. Turn off Ask me YES/NO to place an owner-directed manual BUY; DCA into a held coin remains available.")
         if not cur and len(get_positions()) >= MAX_OPEN_POSITIONS:
@@ -5489,12 +5580,15 @@ def execute_manual_buy(sym, amount_usdt=None):
             add_cap = _dca_risk_budget(eq, free, price, old_entry, old_qty, old_stop)
         else:
             add_cap = risk_position_budget(eq, free, STOP_LOSS_PCT, INITIAL_ENTRY_RISK_PCT)
-        requested = (free if manual_all else (float(amount_usdt) if amount_usdt is not None else (float(add_cap) if cur else float(position_size() or 0.0))))
+        requested = (free if manual_all else (float(amount_usdt) if amount_usdt is not None else (float(add_cap) if cur else DEFAULT_TRADE_USDT)))
         if not math.isfinite(requested) or requested <= 0:
             raise ValueError("Requested USDT amount must be a positive finite number")
         # ALL/MAX is a request ceiling, never a bypass of per-cycle risk sizing or the protected reserve.
         spend_cap = min(add_cap, manual_room, free)
-        spend = math.floor(min(requested, spend_cap, free) * 100) / 100
+        if amount_usdt is None and not cur:
+            spend = default_trade_budget(free, add_cap, manual_room)
+        else:
+            spend = math.floor(min(requested, spend_cap, free) * 100) / 100
         if spend < MIN_ORDER_USDT:
             raise ValueError(f"Risk limit leaves less than the minimum order (${MIN_ORDER_USDT:.2f}); requested ${requested:.2f}, risk-approved ${spend:.2f}")
         # Final live recheck immediately before the order while EXEC_LOCK is held.
@@ -6752,19 +6846,272 @@ def buy_confirm(x):
     if not (t4["p4"] > t4["m5_4"] > t4["m10_4"]): return False, "4H trend not up (price > MA5 > MA10 needed)"
     return True, f"1H and 4H both up, RSI {x.get('rsi', 0):.0f}/{r4:.0f}, volume x{vx:.1f}"
 
+# SIX-STAGE QUALIFICATION BUILD 2026-12-10
+# ---------------- SIX-STAGE QUALIFICATION + PER-COIN PAPER GATE ----------------
+# Candidate simulation is separate from the account-wide PAPER switch: it uses live public
+# prices but never submits exchange orders. A BUY verdict exists only after all six stages.
+QUAL_PAPER_MINUTES = max(30, _eint("QUAL_PAPER_MINUTES", "30"))
+QUAL_MIN_VOLUME_USDT = max(500000.0, _efloat("QUAL_MIN_VOLUME_USDT", "500000"))
+QUAL_MIN_RR = max(1.5, _efloat("QUAL_MIN_RR", "1.5"))
+QUAL_FEE_RATE = max(0.0, _efloat("QUAL_FEE_RATE", str(_fee_rate("BTC/USDT"))))
+QUAL_SLIPPAGE_PCT = max(0.0, _efloat("QUAL_SLIPPAGE_PCT", str(PAPER_SLIPPAGE_PCT)))
+QUAL_POLL_SECONDS = 60
+QUAL_LOCK = threading.RLock()
+_QUAL_STAGE_CACHE = {}
+
+
+def _qual_load():
+    try:
+        d = json.loads(kv_get("qualification_candidates", "{}") or "{}")
+        return d if isinstance(d, dict) else {}
+    except Exception: return {}
+
+
+def _qual_save(d):
+    kv_set("qualification_candidates", json.dumps(d, separators=(",", ":")))
+
+
+def _qual_queue_load():
+    try:
+        q = json.loads(kv_get("qualification_buy_queue", "[]") or "[]")
+        return q if isinstance(q, list) else []
+    except Exception: return []
+
+
+def _qual_queue_save(q):
+    kv_set("qualification_buy_queue", json.dumps(q[-100:], separators=(",", ":")))
+
+
+def qualification_stages(sym, force=False):
+    """Return five pre-paper stage results and risk levels; fail closed on missing market data."""
+    cached=_QUAL_STAGE_CACHE.get(sym)
+    if not force and cached and time.time()-cached[0]<45: return dict(cached[1])
+    out = {"passed": False, "data_ready": False, "stages": [], "reason": "market data unavailable"}
+    try:
+        t = exchange.fetch_ticker(sym) or {}
+        price = float(t.get("last") or 0); change24 = float(t.get("percentage") or 0)
+        volume24 = float(t.get("quoteVolume") or 0)
+        o1 = _closed_ohlcv(exchange.fetch_ohlcv(sym, "1h", limit=60) or [], "1h")
+        o4 = _closed_ohlcv(exchange.fetch_ohlcv(sym, "4h", limit=40) or [], "4h")
+        od = _closed_ohlcv(exchange.fetch_ohlcv(sym, "1d", limit=5) or [], "1d")
+        c1 = [float(z[4]) for z in o1 if z and z[4] is not None]
+        c4 = [float(z[4]) for z in o4 if z and z[4] is not None]
+        cd = [float(z[4]) for z in od if z and z[4] is not None]
+        stages=[]
+        # 1. Broad market direction: 1H, 4H and 24H must not be falling.
+        s1 = bool(price > 0 and len(c1)>=2 and len(c4)>=2 and len(cd)>=2 and
+                  c1[-1] >= c1[-2] and c4[-1] >= c4[-2] and cd[-1] >= cd[-2] and change24 > 0)
+        stages.append((1, s1, "market direction 1H/4H/24H"))
+        # 2. Trend alignment: price > MA5 > MA10 on both 1H and 4H.
+        m5=sum(c1[-5:])/5 if len(c1)>=10 else 0; m10=sum(c1[-10:])/10 if len(c1)>=10 else 0
+        m5_4=sum(c4[-5:])/5 if len(c4)>=10 else 0; m10_4=sum(c4[-10:])/10 if len(c4)>=10 else 0
+        s2=bool(len(c1)>=10 and len(c4)>=10 and price>m5>m10 and c4[-1]>m5_4>m10_4)
+        stages.append((2,s2,"1H and 4H trend alignment"))
+        # 3. Liquidity: $500k 24H quote volume and current 1H volume at/above recent baseline.
+        vols=[float(z[5] or 0) for z in o1 if z and len(z)>5]
+        volx=(vols[-1]/(sum(vols[-13:-1])/12)) if len(vols)>=13 and sum(vols[-13:-1])>0 else 0
+        s3=bool(volume24>=QUAL_MIN_VOLUME_USDT and volx>=1.0)
+        stages.append((3,s3,f"24H volume ${volume24:,.0f}; 1H volume x{volx:.2f}"))
+        # 4. Entry structure: stop 0.6-8%, with at least 1.5:1 reward/risk after estimated costs.
+        atr=_atr(o1,14) if len(o1)>=25 else None
+        support=min(float(z[3]) for z in o1[-20:]) if len(o1)>=20 else 0
+        stop=min(price-1.5*atr, support-0.25*atr) if atr and atr>0 and support>0 else 0
+        stop_pct=(price-stop)/price*100 if price>0 and stop>0 else 0
+        cost_pct=(2*QUAL_FEE_RATE*100)+(2*QUAL_SLIPPAGE_PCT)
+        resistance=max((float(z[2]) for z in o1[-20:] if z and len(z)>2 and z[2] is not None),default=0) if len(o1)>=20 else 0
+        reward_pct=((resistance/price)-1)*100-cost_pct if price>0 and resistance>0 else 0
+        risk_pct=stop_pct+cost_pct
+        rr=reward_pct/max(risk_pct,1e-9) if risk_pct>0 else 0
+        s4=bool(0.6<=stop_pct<=8.0 and rr>=QUAL_MIN_RR)
+        stages.append((4,s4,f"stop {stop_pct:.2f}% · resistance reward/risk {rr:.2f}:1 (minimum {QUAL_MIN_RR:.1f}:1)"))
+        # 5. Momentum: healthy RSI band; overbought/weak readings cannot qualify.
+        rsi=rsi_wilder(c1) if len(c1)>=15 else None
+        s5=bool(rsi is not None and 50<=rsi<=65)
+        stages.append((5,s5,f"1H RSI {rsi:.1f}" if rsi is not None else "1H RSI unavailable"))
+        ch1=(c1[-1]/c1[-2]-1)*100 if len(c1)>=2 and c1[-2]>0 else 0
+        ch4=(c4[-1]/c4[-2]-1)*100 if len(c4)>=2 and c4[-2]>0 else 0
+        chd=(cd[-1]/cd[-2]-1)*100 if len(cd)>=2 and cd[-2]>0 else 0
+        strong=bool(all(x[1] for x in stages) and change24>=0.2 and ch1>=0.2 and ch4>=0.2 and chd>=0.2
+                    and volume24>=QUAL_MIN_VOLUME_USDT*1.2 and volx>=1.2 and rr>=QUAL_MIN_RR*1.2
+                    and rsi is not None and 55<=rsi<=65)
+        data_ready=bool(price>0 and len(c1)>=25 and len(c4)>=10 and len(cd)>=2 and t.get("percentage") is not None and t.get("quoteVolume") is not None)
+        out.update(passed=all(x[1] for x in stages), data_ready=data_ready, stages=stages, price=price, stop=stop,
+                   stop_pct=stop_pct, target=resistance if resistance>price else 0, rr=rr, strong=strong,
+                   rsi=rsi, volume=volume24, volx=volx, change24=change24,
+                   reason="; ".join(f"Stage {i}: {'PASS' if ok else 'FAIL'} ({why})" for i,ok,why in stages))
+    except Exception as e:
+        out["reason"] = f"qualification data error: {str(e)[:100]}"
+    _QUAL_STAGE_CACHE[sym]=(time.time(),dict(out))
+    return out
+
+
+def qualification_gate(sym, source="auto"):
+    """Start/recheck a coin's six-stage cycle. True only after the 30-minute paper test passes."""
+    sym=str(sym).upper().replace("-", "/")
+    with QUAL_LOCK:
+        data=_qual_load(); old=data.get(sym) or {}
+        if old.get("status")=="BUY":
+            current=qualification_stages(sym)
+            if current.get("passed"):
+                old.update(checked=time.time(),reason="Six stages passed; current pre-paper gates remain valid")
+                data[sym]=old; _qual_save(data)
+                return True, "BUY: six stages passed; current gates revalidated"
+            _qualification_fail(sym,old,"BUY verdict revoked: "+current.get("reason","pre-paper gate failed"))
+            data[sym]=old; _qual_save(data)
+            return False,old.get("reason","BUY verdict revoked")
+        if old.get("status")=="PAPER" and time.time()-float(old.get("started",0))<QUAL_PAPER_MINUTES*60:
+            return False, f"Stage 6 Paper Mode running ({max(0,int((QUAL_PAPER_MINUTES*60-(time.time()-old['started']))/60))} min remaining)"
+        pre=qualification_stages(sym)
+        if not pre.get("passed"):
+            data[sym]={"status":"RESTART","checked":time.time(),"source":source,"reason":pre.get("reason","stage failure"),"failures":int(old.get("failures",0))+1}
+            _qual_save(data)
+            return False, pre.get("reason","Stages 1–5 not passed")
+        # Begin a fresh simulated position; entry fees and slippage are included in the outcome.
+        entry=float(pre["price"])*(1+QUAL_SLIPPAGE_PCT/100)
+        data[sym]={"status":"PAPER","started":time.time(),"entry":entry,"last":float(pre["price"]),
+                   "stop":float(pre["stop"]),"target":float(pre["target"]),"best":entry,"worst":entry,
+                   "source":source,"reason":pre["reason"],"stages":pre["stages"],"strong":bool(pre.get("strong")),"rr":float(pre.get("rr") or 0),"failures":int(old.get("failures",0))}
+        _qual_save(data)
+        return False, f"Stages 1–5 passed; 30-minute Paper Mode started at {entry:.8g}."
+
+
+def _qualification_fail(sym, row, reason):
+    row.update(status="RESTART", checked=time.time(), reason=reason,
+               failures=int(row.get("failures",0))+1)
+    row.pop("started",None); row.pop("entry",None); row.pop("stop",None); row.pop("target",None)
+
+
+def _qualification_review_14d():
+    """Read-only 14-day performance review; it reports results and never changes trading rules."""
+    now=time.time(); last=float(kv_get("qualification_14d_review_at",0) or 0)
+    if last and now-last<14*86400: return
+    c=conn(); rows=[dict(r) for r in c.execute("SELECT ts,pnl FROM trades WHERE ts>=? ORDER BY ts",(int(now-14*86400),))]; c.close()
+    if not rows: kv_set("qualification_14d_review_at",now); return
+    pnl=sum(float(r.get("pnl") or 0) for r in rows); wins=sum(1 for r in rows if float(r.get("pnl") or 0)>0)
+    peak=0.0; curve=0.0; dd=0.0
+    for r in rows:
+        curve+=float(r.get("pnl") or 0); peak=max(peak,curve); dd=max(dd,peak-curve)
+    send_alert(f"📈 14-DAY PERFORMANCE REVIEW\nTrades: {len(rows)} · wins: {wins} ({wins/len(rows)*100:.1f}%)\nNet realised PnL: ${pnl:+.2f} · max realised drawdown: ${dd:.2f}\nReview only: no automatic strategy changes or trading lock were applied.",layer="alert")
+    kv_set("qualification_14d_review_at",now)
+
+
+def qualification_tick():
+    """Monitor each virtual candidate every engine cycle; only a successful test receives BUY."""
+    with QUAL_LOCK:
+        data=_qual_load(); now=time.time(); changed=False
+        for sym,row in list(data.items()):
+            if row.get("status")!="PAPER": continue
+            try:
+                current=qualification_stages(sym)
+                if not current.get("passed"):
+                    _qualification_fail(sym,row,"Stage 1–5 condition failed during Paper Mode; full cycle restarted: "+current.get("reason",""))
+                    changed=True; continue
+                t=exchange.fetch_ticker(sym) or {}; px=float(t.get("last") or 0)
+                if px<=0: continue
+                lows=[]
+                try: lows=[float(c[3]) for c in (exchange.fetch_ohlcv(sym,"1m",limit=3) or []) if c and len(c)>3 and c[3] is not None]
+                except Exception as _e: _swallow(_e)
+                observed_low=min([px]+lows)
+                row["last"]=px; row["best"]=max(float(row.get("best",px)),px); row["worst"]=min(float(row.get("worst",px)),observed_low)
+                if observed_low<=float(row.get("stop") or 0):
+                    _qualification_fail(sym,row,"Paper stop touched on live price/1-minute low; full six-stage cycle restarted")
+                elif now-float(row.get("started",now))>=QUAL_PAPER_MINUTES*60:
+                    entry=float(row.get("entry") or 0); exit_px=px*(1-QUAL_SLIPPAGE_PCT/100)
+                    net_pct=((exit_px/entry)-1)*100-(2*QUAL_FEE_RATE*100) if entry>0 else -999
+                    if net_pct>0 and float(row.get("worst",px))>float(row.get("stop") or 0):
+                        row.update(status="BUY",checked=now,net_pct=net_pct,reason=f"All six stages passed; 30-minute paper net {net_pct:+.3f}% after estimated fees/slippage")
+                        q=_qual_queue_load()
+                        source=row.get("source","auto")
+                        queue_kind="auto" if source in ("pullback","momentum") else "manual-pending"
+                        if not any(x.get("symbol")==sym and x.get("kind") in ("auto","manual-pending","manual") for x in q):
+                            q.append({"symbol":sym,"kind":queue_kind,"source":source,"marked":False,"created":now,"strength":net_pct}); _qual_queue_save(q)
+                        send_alert(f"🟢 BUY VERDICT: {sym}\nAll six stages passed, including {QUAL_PAPER_MINUTES}-minute Paper Mode. Net simulated return {net_pct:+.3f}% after estimated fees/slippage. Eligible for execution after live safety and wallet checks.",layer="alert")
+                    else:
+                        _qualification_fail(sym,row,f"Paper test failed: net return {net_pct:+.3f}% after estimated fees/slippage; full cycle restarted")
+                changed=True
+            except Exception as e: log(f"qualification tick {sym}: {str(e)[:100]}")
+        if changed: _qual_save(data)
+    _qualification_review_14d()
+
+
+def _qualification_loop():
+    time.sleep(15)
+    while True:
+        try:
+            qualification_tick()
+            process_qualification_queue()
+        except Exception as e: log(f"qualification loop: {str(e)[:120]}")
+        time.sleep(QUAL_POLL_SECONDS)
+
+
+def qualification_buy_queue_text():
+    q=_qual_queue_load(); return "\n".join(f"{x.get('symbol')} · {'MARKED' if x.get('marked') else 'AUTO'} · queued" for x in q) or "No BUY candidates are queued."
+
+
+def mark_qualified_buy(sym):
+    sym=str(sym).upper().replace("-", "/")
+    ready,why=qualification_gate(sym,"manual-mark")
+    if not ready: return False,"BUY verdict is no longer valid: "+why
+    data=_qual_load(); row=data.get(sym) or {}
+    if row.get("status")!="BUY": return False,"Only a coin with a current BUY verdict (all six stages passed) can be marked."
+    q=_qual_queue_load(); item=next((x for x in q if x.get("symbol")==sym),None)
+    if item: item["marked"]=True; item["kind"]="manual"; item["created"]=time.time()
+    else: q.append({"symbol":sym,"kind":"manual","marked":True,"created":time.time(),"strength":float(row.get("net_pct") or 0)})
+    _qual_queue_save(q)
+    return True,f"{sym} marked and queued. The bot will recheck its BUY verdict, wallet, fees and risk limits before buying."
+
+
+def process_qualification_queue():
+    """Execute only current BUY verdicts. Unfunded items remain queued for a later balance check."""
+    q=_qual_queue_load()
+    if not q or not trading_allowed(): return
+    q.sort(key=lambda x:(bool(x.get("marked")),float(x.get("strength") or 0),float(x.get("created") or 0)),reverse=True)
+    keep=[]
+    for item in q:
+        sym=item.get("symbol",""); row=(_qual_load().get(sym) or {})
+        if row.get("status")!="BUY": continue
+        try:
+            if any(p.get("symbol")==sym for p in get_positions()): continue
+            if item.get("kind")=="manual-pending": keep.append(item); continue
+            ready,_=qualification_gate(sym,"queue")
+            if not ready: continue
+            bal=exchange.fetch_balance() or {}; free=float((bal.get("free") or {}).get("USDT",0) or 0)
+            if free<MIN_ORDER_USDT: keep.append(item); continue
+            if item.get("kind")=="manual":
+                _L.qualified_buy=True
+                try: execute_manual_buy(sym,None)
+                finally: _L.qualified_buy=False
+            elif item.get("source")=="momentum":
+                # Momentum scanner owns this execution route and its ATR/RS sizing.
+                keep.append(item)
+            elif item.get("source")=="pullback" and (not STRATEGY_PULLBACK or not plan_allows("pullback")):
+                keep.append(item)
+            else:
+                t=exchange.fetch_ticker(sym) or {}; x=entry_timing(sym,t,force=True)
+                if x.get("rsi") is None: keep.append(item); continue
+                if not open_trade(sym,float(t.get("percentage") or 0),float(x["rsi"]),"Six-stage qualification and 30-minute Paper Mode passed"):
+                    keep.append(item)
+        except Exception as e:
+            log(f"qualification queue {sym}: {str(e)[:100]}"); keep.append(item)
+    _qual_queue_save(keep)
+
 def coin_verdict(x, change24):
-    """Rule verdict from the 1h data: (BUY|SELL|HOLD|WATCH, short reason). No AI call, so hundreds of coins can be checked."""
-    rsi, p, m5, m10 = x.get("rsi"), x.get("price"), x.get("ma5"), x.get("ma10")
-    if rsi is None or p is None or m5 is None or m10 is None: return None, "not enough data"
-    if p < m5 < m10 and rsi < 45: return "SELL", "falling: price under MA5 under MA10, weak RSI"
-    if rsi >= 75: return "SELL", "overheated, RSI 75 or more: take profit"
-    if x.get("label") == "EARLY":
-        ok, why = buy_confirm(x)
-        return ("BUY", why) if ok else ("WATCH", "1H looks early but not confirmed: " + why)
-    if x.get("label") == "LATE": return "WATCH", "already stretched: wait for a pullback"
-    if rsi <= 35: return "WATCH", "oversold: wait for a bounce to show"
-    if p > m5 > m10: return "WATCH", "trend up but not confirmed yet"
-    return "HOLD", "no clear signal: keep what you have, do not add"
+    """Six-stage verdict: Stage 1–3 failure STRONG SELL; Stage 4–5 failure SELL; Stage 6 pending WATCH; all pass BUY."""
+    rsi,p,m5,m10=(x.get("rsi"),x.get("price"),x.get("ma5"),x.get("ma10"))
+    if rsi is None or p is None or m5 is None or m10 is None: return None,"not enough 1H data"
+    sym=x.get("sym")
+    if not sym: return "WATCH","waiting for a symbol-specific six-stage check"
+    pre=qualification_stages(sym)
+    stages=pre.get("stages") or []
+    if not stages or not pre.get("data_ready"): return "WATCH",pre.get("reason","qualification data unavailable")
+    early_fail=[z for z in stages if z[0] in (1,2,3) and not z[1]]
+    late_fail=[z for z in stages if z[0] in (4,5) and not z[1]]
+    if early_fail: return "STRONG SELL","Stage 1–3 failed: "+"; ".join(z[2] for z in early_fail)
+    if late_fail: return "SELL","Stage 4–5 failed: "+"; ".join(z[2] for z in late_fail)
+    ready,why=qualification_gate(sym,"verdict")
+    if not ready: return "WATCH",why
+    row=(_qual_load().get(sym) or {})
+    return ("STRONG BUY" if row.get("strong") else "BUY"),row.get("reason",why)
 
 def coin_term(base):
     """('LONG'|'SHORT', reason) from the daily chart: LONG only when price > daily MA20 > daily MA50 and daily RSI is not overheated."""
@@ -6784,6 +7131,8 @@ def ext_labels(x, c, need4=False):
     STRONG BUY = verdict BUY + STRONG BULLISH; STRONG SELL = 1H and 4H both falling (price < MA5 < MA10) with 1H RSI under 40."""
     out = {}; d, why = coin_verdict(x, c)
     if d: out[d] = why
+    if d == "STRONG BUY": out["BUY"] = why
+    if d == "STRONG SELL": out["SELL"] = why
     rsi, p, m5, m10, m20 = (x.get(k) for k in ("rsi", "price", "ma5", "ma10", "ma20"))
     if None in (rsi, p, m5, m10): return out
     if verdict_flag(x, c) == "FALLING KNIFE": out["FALLING KNIFE"] = f"24H {c:+.1f}% and price under MA5: the bot blocks buying"
@@ -6816,7 +7165,7 @@ def verdict_query(f, mid=None):
             for k in want:
                 if k in labs: groups[k].append((b, p, c, r, x, v, labs[k]))
         icon = {"BUY": "🟢", "SELL": "🔴", "HOLD": "🟡", "WATCH": "👀", "FALLING KNIFE": "🔪", "BULLISH": "📈", "STRONG BULLISH": "🚀", "STRONG BUY": "🟢🟢", "STRONG SELL": "🔴🔴"}
-        shown_ = ["BUY", "SELL", "HOLD", "WATCH"] + [k for k in want if k not in ("BUY", "SELL", "HOLD", "WATCH")]
+        shown_ = ["STRONG BUY", "BUY", "STRONG SELL", "SELL", "WATCH"] + [k for k in want if k not in ("BUY", "SELL", "HOLD", "WATCH", "STRONG BUY", "STRONG SELL")]
         out = [f"🧭 VERDICT LIST", f"Checked {len(tm)} of {len(uni)} tokens · " + " · ".join(f"{k} {counts.get(k, 0)}" for k in shown_)]
         for v in want:
             rows = groups[v][:n]
@@ -6910,6 +7259,7 @@ def paper_screen(mid=None, note=""):
 
 def scancfg_text():
     return (f"🔭 SCANNER CONFIG\nWorkers: {SCAN_WORKERS} (max 16)\nRate cap: {SCAN_RPS:g} requests/s\nPullback candidates: {PULLBACK_MAX_CANDIDATES}\nMomentum candidates: {MOMENTUM_MAX_CANDIDATES}\nPullback cycle every {SCAN_SECONDS}s\nMomentum scan every {MOMENTUM_SCAN_SECONDS}s\n\n"
+            f"Default buy allocation: first successful buy ${DEFAULT_TRADE_USDT:.2f}, later default buys use remaining available USDT within risk limits. Fees are included.\n"
             f"Portfolio exposure cap: {MAX_PORTFOLIO_EXPOSURE_PCT:.0f}% of equity; planned downside cap {MAX_PORTFOLIO_DOWNSIDE_RISK_PCT:.1f}% (MAX_PORTFOLIO_EXPOSURE_PCT / MAX_PORTFOLIO_DOWNSIDE_RISK_PCT)\n\n"
             "These are set in Render environment variables (SCAN_WORKERS, SCAN_RPS, PULLBACK_MAX_CANDIDATES, MOMENTUM_MAX_CANDIDATES, MAX_PORTFOLIO_EXPOSURE_PCT) because a wrong value can get the API key rate-limited.")
 
@@ -7147,7 +7497,7 @@ def handle_command(txt):
             else: send_alert("Not in chat room. Type a coin name (e.g. SOL), use 🌐 Market ▸ 🔍 Search Coin, or press 💬 Ask AI.")
     else: send_alert("Unknown command.")
 
-DISPLAY_CB = ("x:", "dr:", "rt:", "mk:", "mkr:", "pf:", "sys:panel", "sys:status", "analyze:", "moms", "pg:", "m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:")
+DISPLAY_CB = ("x:", "dr:", "rt:", "mk:", "mkr:", "pf:", "sys:panel", "sys:status", "analyze:", "moms", "pg:", "m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:", "qb:")
 
 def _claim_display(mid):
     # only a tap on the real output-layer message may edit it; stale older ones are deleted
@@ -7216,7 +7566,7 @@ def handle_callback(data, mid=None):
     finally: work_end(w)
 
 def _handle_callback(data, mid, use):
-    if data.startswith(("m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:", "dr:", "rt:", "du:")) and menu_callback(data, use): return
+    if data.startswith(("m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:", "qb:", "dr:", "rt:", "du:")) and menu_callback(data, use): return
     if data == "du:confirm": bgb_dust_convert(use); return
     if data == "du:cancel":
         STATE.pop("bgb_dust_pending", None)
@@ -7265,9 +7615,16 @@ def _handle_callback(data, mid, use):
         base = data.split(":", 1)[1].upper()
         sym = f"{base}/USDT"
         momo = next((r for r in (STATE.get("momentum") or []) if r["sym"] == sym), None)
-        if momo: show(analyze_coin_momentum(momo), inline([[ ("💼 Holdings", "pf:r") ]]), None, use)
-        elif sym in exchange.markets:
-            show(analyze_coin(sym), inline([[ ("💼 Holdings", "pf:r") ]]), None, use)
+        if momo: body=analyze_coin_momentum(momo)
+        elif sym in exchange.markets: body=analyze_coin(sym)
+        else: body="Coin market is unavailable."
+        qrow=(_qual_load().get(sym) or {})
+        qkb=[[ ("⭐ Mark BUY for execution",f"qb:{base}") ]] if qrow.get("status")=="BUY" else []
+        qkb += [[ ("💼 Holdings", "pf:r") ]]
+        show(body + (f"\n\nSix-stage status: {qrow.get('status','NOT QUALIFIED')} · {qrow.get('reason','Stages 1–5 and 30-minute Paper Mode are required.') }"), inline(qkb), None, use)
+    elif data.startswith("qb:"):
+        base=data[3:].upper(); ok,msg=mark_qualified_buy(f"{base}/USDT")
+        show(("✅ " if ok else "⛔ ")+msg,inline([[ ("🔬 Coin Analysis",f"analyze:{base}"),("💼 Holdings","pf:r") ]]),None,use)
     elif data == "moms": show(momentum_text(), momentum_kb(), None, use)
     elif data == "chat:new": clear_chat()
     elif data == "al:clear":
@@ -7493,7 +7850,7 @@ def open_new_token(sym, spend, auto=False):
         eq = equity()
         risk_cap = risk_position_budget(eq, free, NEW_STOP_PCT, INITIAL_ENTRY_RISK_PCT)
         if auto:
-            spend = math.floor(min(risk_cap, bot_reserve_room(free)) * 100) / 100
+            spend = default_trade_budget(free, risk_cap, bot_reserve_room(free))
         else:
             # A manually entered new-token amount is a ceiling; risk limits and the protected 20% reserve apply.
             spend = math.floor(min(float(spend), free, risk_cap, manual_reserve_room(free)) * 100) / 100
@@ -7624,6 +7981,8 @@ def run_bot():
         STATE["price_tech_reset_thread"] = threading.Thread(target=_price_technical_reset_loop, daemon=True); STATE["price_tech_reset_thread"].start()
     if not (STATE.get("newtok_thread") and STATE["newtok_thread"].is_alive()):
         STATE["newtok_thread"] = threading.Thread(target=_newtok_loop, daemon=True); STATE["newtok_thread"].start()
+    if not (STATE.get("qualification_thread") and STATE["qualification_thread"].is_alive()):
+        STATE["qualification_thread"] = threading.Thread(target=_qualification_loop, daemon=True); STATE["qualification_thread"].start()
     if not (STATE.get("watch_dca_thread") and STATE["watch_dca_thread"].is_alive()):
         STATE["watch_dca_thread"] = threading.Thread(target=_watch_dca_loop, daemon=True); STATE["watch_dca_thread"].start()
     if STATE.get("boot_recent", 0) >= 3 or STATE.get("boot_why", "").startswith("it was killed"):
