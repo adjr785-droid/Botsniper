@@ -2662,6 +2662,7 @@ def exit_position(p, price, why, qty=None):
                 send_alert(f"🚨 PARTIAL EXIT {sym}: remaining quantity {remaining:.8g} has no verified exact exchange stop. Existing stop replacement was attempted; check Bitget immediately.", layer="alert")
         else:
             remove_position(sym, why)
+            bgb_convert_sold_dust([sym])
         send_alert(f"{'🟢' if pnl >= 0 else '🔴'} *EXIT:* {why} {sym}\nSold @ {px:.6g} | Net PnL {pnl:+.2f} USDT (entry fee ${entry_fee_alloc:.4f}, exit fee ${exit_fee:.4f})", layer="alert")
 
 def _alert_throttled(key, msg, every=1800):
@@ -2759,6 +2760,7 @@ def _manage_positions_locked():
                 kv_set("cd:" + sym, time.time() + REBUY_COOLDOWN_HOURS * 3600)
                 _rebuy_note(sym, fill_px, p['entry_price'], "exchange stop", usdt=max(0.0, fill_px * fill_qty - exit_fee))
                 remove_position(sym, "exchange stop")
+                bgb_convert_sold_dust([sym])
                 tag = "actual exchange fill" if exact else "ESTIMATE: Bitget fill history unavailable; slippage may differ"
                 send_alert(f"🔴 *EXCHANGE STOP* {sym}\nExit {fill_px:.8g} | Net PnL {pnl:+.2f} USDT (entry fee ${entry_fee_alloc:.4f}, exit fee ${exit_fee:.4f})\n{tag}", layer="alert"); continue
 
@@ -3798,6 +3800,48 @@ def _bgb_conversion_record(order_id):
             return str(record.get("status") or "").lower() or None
     return None
 
+def bgb_convert_sold_dust(coins):
+    """In Live Mode, convert only Bitget-eligible dust belonging to coins just sold."""
+    if PAPER.get("on") or not coins:
+        return
+    requested = {str(c).upper().split("/")[0] for c in coins if c}
+    if not requested:
+        return
+    try:
+        eligible, _ = bgb_convert_eligible()
+        selected = [x for x in eligible if x.get("coin") in requested]
+        for item in selected:
+            coin = item["coin"]
+            try:
+                response = _bitget_private_call(
+                    ("privateConvertPostV2ConvertBgbConvert", "private_convert_post_v2_convert_bgb_convert"),
+                    {"coinList": [coin]}
+                ) or {}
+                if str(response.get("code", "00000")) != "00000":
+                    log(f"automatic BGB dust conversion rejected for {coin}: {response.get('msg') or response.get('code')}")
+                    continue
+                data = response.get("data") or {}
+                orders = data.get("orderList", []) if isinstance(data, dict) else []
+                order = next((x for x in orders if isinstance(x, dict) and str(x.get("coin", "")).upper() == coin), None)
+                order_id = order.get("orderId") if order else None
+                if not order_id:
+                    log(f"automatic BGB dust conversion accepted for {coin}, but Bitget returned no order ID")
+                    continue
+                try:
+                    status = _bgb_conversion_record(order_id)
+                except Exception as history_error:
+                    log(f"automatic BGB dust conversion history pending for {coin} order {order_id}: {history_error}")
+                    continue
+                if status == "success":
+                    send_alert(f"🪙 Automatically converted sold-coin dust: {coin} → BGB.", layer="alert")
+                else:
+                    log(f"automatic BGB dust conversion for {coin} order {order_id} not yet confirmed: {status or 'pending'}")
+            except Exception as coin_error:
+                log(f"automatic BGB dust conversion failed for {coin}: {coin_error}")
+            time.sleep(0.12)
+    except Exception as e:
+        log(f"automatic BGB dust eligibility check failed: {e}")
+
 def bgb_dust_convert(mid=None):
     pending = STATE.get("bgb_dust_pending") or {}
     coins = pending.get("coins") or []
@@ -3868,7 +3912,7 @@ def _sell_existing_coins_locked():
             try:
                 px, filled = market_sell(sym, amount)
                 if px is None: failed.append(coin); continue
-                remove_position(sym, "sold"); sold.append(f"{coin} (~${filled*px:.2f})")
+                remove_position(sym, "sold"); bgb_convert_sold_dust([coin]); sold.append(f"{coin} (~${filled*px:.2f})")
             except Exception as e: failed.append(coin); log(f"sell existing err {coin}: {e}")
         if sold: send_alert("🔴 SOLD COINS:\n" + ", ".join(sold), layer="alert")
         if failed: send_alert("⚠️ Could not sell: " + ", ".join(failed), layer="alert")
