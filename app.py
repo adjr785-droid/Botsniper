@@ -7170,8 +7170,9 @@ def query_coin_all(mid=None):
 
 def _query_stage_verdict(sym, pct, x, qdata):
     # Querying is read-only: it never starts a Paper Mode test or marks a coin for execution.
-    if verdict_flag(x, pct) == "FALLING KNIFE":
-        return "KNIFE", "confirmed severe downside flag"
+    rsi, price, ma5 = x.get("rsi"), x.get("price"), x.get("ma5")
+    if rsi is not None and price is not None and ma5 is not None and pct is not None and pct <= -8.0 and price < ma5:
+        return "KNIFE", "24H decline of at least 8% with price below 1H MA5"
     pre = qualification_stages(sym)
     stages = pre.get("stages") or []
     if not pre.get("data_ready") or not stages:
