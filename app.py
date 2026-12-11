@@ -187,7 +187,9 @@ class _RealRouter:
         if ctx not in ("out", "chat"): return getattr(_ENGINE_EX, name)
         _sync_markets(_UI_EX); return getattr(_UI_EX, name)
 REAL = _RealRouter()
-PAPER = {"on": True}  # SAFETY LOCK: this deployment is paper-only; live execution is disabled.
+LIVE_TRADING_ENABLED = os.getenv("LIVE_TRADING_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
+LIVE_BUY_CAP_PCT = 10.0  # aggregate cap across all open bot-tracked live positions, not per coin
+PAPER = {"on": not LIVE_TRADING_ENABLED}  # Live mode requires the explicit Render environment flag.
 PAPER_METHODS = {"fetch_balance", "create_market_buy_order", "create_market_sell_order", "create_order", "fetch_open_orders", "cancel_order", "fetch_order", "fetch_my_trades", "fetch_closed_orders", "fetch_orders"}
 class _ExRouter:
     """Every exchange call goes through here. In paper mode, account and order calls go to the simulator; market data stays real, and any other order-changing call is blocked."""
@@ -1184,15 +1186,30 @@ PAPER_START_USDT = max(10.0, _efloat("PAPER_START_USDT", "100"))
 PAPER_SLIPPAGE_PCT = max(0.0, _efloat("PAPER_SLIPPAGE_PCT", "0.05"))   # every simulated market fill is this much worse than the quote
 PAPER_LOCK = threading.RLock()
 
+def _paper_wallet_get():
+    # Qualification simulation uses one stable virtual wallet in both account modes.
+    c = conn(True)
+    try:
+        r = c.execute("SELECT v FROM kv WHERE k=?", ("paper:paper_wallet",)).fetchone()
+        return r["v"] if r else ""
+    finally: c.close()
+
+def _paper_wallet_set(value):
+    c = conn(True)
+    try:
+        c.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", ("paper:paper_wallet", str(value)))
+        c.commit()
+    finally: c.close()
+
 class PaperEx:
     """A simulated account. Prices, candles and markets come from the real exchange; balances, orders, stops and fees are simulated.
     The bot's own buy/sell/stop code runs unchanged on top of it, so paper results show what the real code would have done."""
     def _w(self):
-        try: w = json.loads(kv_get("paper_wallet", "") or "")
+        try: w = json.loads(_paper_wallet_get() or "")
         except Exception: w = None
         if not isinstance(w, dict) or "free" not in w: w = {"free": {"USDT": PAPER_START_USDT}, "orders": [], "nid": 1, "start": PAPER_START_USDT}
         return w
-    def _save(self, w): kv_set("paper_wallet", json.dumps(w))
+    def _save(self, w): _paper_wallet_set(json.dumps(w))
     def _quote(self, sym, side):
         t = REAL.fetch_ticker(sym); last = float(t.get("last") or 0)
         q = float((t.get("ask") if side == "buy" else t.get("bid")) or last or 0)
@@ -1289,17 +1306,42 @@ def paper_summary():
     return w, eq, start, n
 
 def set_paper(on):
-    """Paper-only deployment lock: live mode cannot be enabled from the UI or runtime."""
+    """Switch between isolated paper/live ledgers; live mode requires the deployment flag."""
     with EXEC_LOCK:
         if not on:
-            PAPER["on"] = True
-            kv_set("paper_mode", "1")
-            return False, "⛔ Live mode is disabled by the deployment safety lock. Paper Mode remains ON."
+            if not LIVE_TRADING_ENABLED:
+                return False, "⛔ Live mode remains locked. Set LIVE_TRADING_ENABLED=1 in Render first."
+            if not PAPER["on"]:
+                return True, "⚠️ LIVE MODE is already ON. Aggregate live-buy cap: 10% of available USDT capital."
+            PAPER["on"] = False
+            kv_set("paper_mode", "0")
+            init_db()
+            for k in ("gates", "gate_rows", "momentum", "monitor", "best"): STATE[k] = [] if k in ("gates", "gate_rows", "momentum") else None
+            STATE["daily_equity_alert"] = False; STATE.pop("equity_error", None); _TICKS["t"] = 0; _VC.clear()
+            STATE["last_stop_check"] = 0
+            STATE["live_stop_gate"] = bool(get_positions())
+            daily_row()
+            if get_positions():
+                verify_stops()
+                if STATE.get("live_stop_gate"):
+                    send_alert("🚨 LIVE BUY LOCK: one or more tracked live positions do not yet have a verified exchange stop. Existing positions remain monitored; new buys are blocked until protection is verified.", layer="alert")
+            return True, "⚠️ LIVE MODE ON · real orders enabled. Aggregate live buys are capped at 10% of available USDT capital across all open bot-tracked positions. Existing wallet coins are not auto-adopted or sold."
+        if not PAPER["on"]:
+            if get_positions():
+                return False, "⛔ Cannot switch to Paper while tracked live positions remain open. Close them and verify the live stop orders first."
+            try:
+                normal_orders = REAL.fetch_open_orders() or []
+                trigger_orders = REAL.fetch_open_orders(None, None, None, {"trigger": True}) or []
+                if normal_orders or trigger_orders:
+                    return False, "⛔ Cannot switch to Paper while live exchange orders remain open. Cancel/resolve them in Bitget first."
+            except Exception as e:
+                return False, f"⛔ Could not verify live open orders; staying in Live Mode: {str(e)[:100]}"
         PAPER["on"] = True
         kv_set("paper_mode", "1")
         init_db()
         for k in ("gates", "gate_rows", "momentum", "monitor", "best"): STATE[k] = [] if k in ("gates", "gate_rows", "momentum") else None
         STATE["daily_equity_alert"] = False; STATE.pop("equity_error", None); _TICKS["t"] = 0; _VC.clear()
+        STATE["live_stop_gate"] = False
         daily_row()
         return True, ("📝 Paper mode ON: virtual $%.0f account, real prices, no real orders." % float(PAPER_EX._w().get("start") or PAPER_START_USDT))
 
@@ -1551,7 +1593,7 @@ def hard_stop_all():
     except Exception as e: log(f"hard_stop_all: {e}")
 
 def trading_allowed():
-    return False if (BOT_PAUSED or STATE.get("breaker")) else daily_loss_allowed()
+    return False if (BOT_PAUSED or STATE.get("breaker") or (not PAPER["on"] and STATE.get("live_stop_gate"))) else daily_loss_allowed()
 
 # ---------------- INDICATORS ----------------
 def rsi_wilder(closes, n=14):
@@ -2449,32 +2491,46 @@ def _record_successful_buy():
         log(f"buy allocation counter could not be saved: {str(e)[:100]}")
 
 def place_market_buy(sym, spend):
-    """The one place a market buy is sent; revalidate strict active spot-USDT eligibility immediately before submission."""
+    """Single buy gateway; live orders are capped at 10% aggregate open-position exposure."""
     base = sym.split("/")[0]
     if not market_is_active_spot_usdt(sym):
         raise ValueError(f"{sym} is not confirmed as an active Bitget spot/USDT crypto market; buy blocked")
     if base in EXCLUDE_COINS or is_stock_token(base):
         raise ValueError(f"{sym} is excluded from crypto trading")
     if is_untradable(sym): raise UntradableError(f"{base} can't be bought through the bot's API (Bitget refused it earlier, code 40084). Buy it in the Bitget app. The bot skips it for {UNTRADABLE_DAYS} days.")
-    # The amount you choose is the TOTAL: the fee is inside it. Order = amount / (1 + fee rate), rounded down to the cent (5 USDT at 0.1% fee -> 4.99 sent to the exchange),
-    # so the account never pays more than the amount, whether Bitget takes the fee from the coin or from USDT.
-    total_allocation = float(spend)
-    if not math.isfinite(total_allocation) or total_allocation <= 0:
+    requested_allocation = float(spend)
+    if not math.isfinite(requested_allocation) or requested_allocation <= 0:
         raise ValueError("Buy allocation must be a positive finite USDT amount")
-    quote = math.floor(total_allocation / (1 + _fee_rate(sym)) * 100) / 100
-    if quote < MIN_ORDER_USDT:
-        raise ValueError(f"Total allocation ${total_allocation:.2f} is too small to cover the Bitget minimum order ${MIN_ORDER_USDT:.2f} plus fees")
-    try:
-        o = exchange.create_market_buy_order(sym, quote, {'createMarketBuyOrderRequiresPrice': False})
-        try: o["_quote"] = quote
-        except Exception as _e: _swallow(_e)
-        _record_successful_buy()
-        return o
-    except Exception as e:
-        if _unified_only_error(e):
-            mark_untradable(sym)
-            raise UntradableError(f"{base} can't be bought through the bot's API: Bitget says your Classic account can't use the Unified Account API this coin needs (code 40084). Buy it in the Bitget app. The bot will skip it for {UNTRADABLE_DAYS} days.") from e
-        raise
+    with EXEC_LOCK:
+        total_allocation = requested_allocation
+        if not PAPER["on"]:
+            if not LIVE_TRADING_ENABLED: raise RuntimeError("live execution is disabled by the deployment flag")
+            if STATE.get("live_stop_gate"): raise RuntimeError("live buy blocked: at least one tracked position has no verified exchange stop")
+            bal = exchange.fetch_balance()
+            free = float((bal.get("free") or {}).get("USDT", 0) or 0)
+            exposure = portfolio_exposure_usdt()
+            if exposure is None: raise RuntimeError("live buy blocked: current tracked-position exposure could not be verified")
+            available_capital = free + exposure
+            room = max(0.0, min(free, available_capital * LIVE_BUY_CAP_PCT / 100.0 - exposure))
+            total_allocation = min(total_allocation, math.floor(room * 100) / 100)
+            if total_allocation < MIN_ORDER_USDT:
+                raise ValueError(f"10% aggregate live allocation limit reached or insufficient free USDT (free ${free:.2f}, open tracked exposure ${exposure:.2f}, remaining live room ${room:.2f})")
+        quote = math.floor(total_allocation / (1 + _fee_rate(sym)) * 100) / 100
+        if quote < MIN_ORDER_USDT:
+            raise ValueError(f"Total allocation ${total_allocation:.2f} is too small to cover the Bitget minimum order ${MIN_ORDER_USDT:.2f} plus fees")
+        try:
+            o = exchange.create_market_buy_order(sym, quote, {'createMarketBuyOrderRequiresPrice': False})
+            try: o["_quote"] = quote
+            except Exception as _e: _swallow(_e)
+            _record_successful_buy()
+            if total_allocation + 1e-9 < requested_allocation:
+                send_alert(f"⚠️ LIVE BUY SIZE CAPPED: requested ${requested_allocation:.2f}; submitted within remaining 10% aggregate room (${total_allocation:.2f}).", layer="alert")
+            return o
+        except Exception as e:
+            if _unified_only_error(e):
+                mark_untradable(sym)
+                raise UntradableError(f"{base} can't be bought through the bot's API: Bitget says your Classic account can't use the Unified Account API this coin needs (code 40084). Buy it in the Bitget app. The bot will skip it for {UNTRADABLE_DAYS} days.") from e
+            raise
 
 def open_trade(sym, chg, rsi, reason, rebuy=False):
     try: _pre_candles = exchange.fetch_ohlcv(sym, "1h", limit=55) or []      # public data: read before the order lock so buttons never wait for it
@@ -2628,11 +2684,18 @@ def _verify_stops_locked():
     STATE["last_stop_check"] = time.time()
     try: totals = exchange.fetch_balance().get('total', {})
     except Exception: totals = None
+    failed = []
     for p in get_positions():
         try:
-            if totals is not None and float(totals.get(p['symbol'].split('/')[0], 0) or 0) * float(p['entry_price']) < 1.0: continue   # coins already gone: reconciliation handles it
+            if totals is not None and float(totals.get(p['symbol'].split('/')[0], 0) or 0) * float(p['entry_price']) < 1.0: continue
         except Exception as _e: _swallow(_e)
-        ensure_stop(p)
+        try:
+            if not ensure_stop(p): failed.append(p["symbol"])
+        except Exception as e:
+            failed.append(p["symbol"]); log(f"stop verification {p['symbol']}: {str(e)[:100]}")
+    if not PAPER["on"]:
+        STATE["live_stop_gate"] = bool(failed)
+        if failed: _alert_throttled("live-stop-gate", "🚨 LIVE BUY LOCK: exchange stop not verified for " + ", ".join(failed[:8]) + ". New live buys remain blocked.", every=300)
 
 # ---------------- MANAGE OPEN POSITIONS ----------------
 def exit_position(p, price, why, qty=None):
@@ -7539,11 +7602,15 @@ def paper_screen(mid=None, note=""):
         txt = (f"📝 PAPER MODE · ON\n━━━━━━━━━━\nVirtual account: ${eq:,.2f} (started ${start:,.0f}) · {((eq / start - 1) * 100 if start else 0):+.2f}%\n"
                f"Open {len(get_positions())}/{MAX_OPEN_POSITIONS} · closed trades {n}\nFees {_fee_rate('BTC/USDT') * 100:.2f}% per side + {PAPER_SLIPPAGE_PCT:g}% slippage per fill. Real orders are blocked.\n"
                "Same gates, AI, sizing, stops and take-profits as live.")
-        rows = [[("📊 Paper report", "a:pnl"), ("💼 Holdings", "pf:r")], [("♻️ Reset account", "pp:reset")], [("🔙 Setting", "m:setting")]]
+        rows = [[("📊 Paper report", "a:pnl"), ("💼 Holdings", "pf:r")], [("♻️ Reset account", "pp:reset")]]
+        if LIVE_TRADING_ENABLED: rows.append([("⚠️ Enable LIVE mode (10% cap)", "pp:off")])
+        else: txt += "\n\nLive mode is locked until LIVE_TRADING_ENABLED=1 is configured in Render."
+        rows.append([("🔙 Setting", "m:setting")])
     else:
-        PAPER["on"] = True
-        txt = ("📝 PAPER MODE · ON (LOCKED)\n━━━━━━━━━━\nVirtual account: $%.0f · real prices · simulated orders only.\nLive trading is disabled by the deployment safety lock." % PAPER_START_USDT)
-        rows = [[("📊 Paper report", "a:pnl")], [("🔙 Setting", "m:setting")]]
+        txt = ("⚠️ LIVE MODE · ON\n━━━━━━━━━━\nReal Bitget orders are enabled. All open bot-tracked live positions share a 10% aggregate allocation cap based on available USDT capital.\n"
+               f"Tracked live positions: {len(get_positions())}/{MAX_OPEN_POSITIONS}. Existing wallet coins are not auto-adopted or sold.\n"
+               + ("🚨 New buys are locked until every tracked live position has a verified exchange stop." if STATE.get("live_stop_gate") else "🛡 Live stop verification gate: clear."))
+        rows = [[("📝 Switch to Paper", "pp:on")], [("🔙 Setting", "m:setting")]]
     show((note + "\n\n" if note else "") + txt, inline(rows), None, mid)
 
 def scancfg_text():
@@ -7616,8 +7683,12 @@ def menu_callback(data, use):
     elif data.startswith("pp:"):
         a = data[3:]
         if a == "on": ok, msg = set_paper(True); paper_screen(use, msg)
-        elif a in ("off", "offy"):
-            ok, msg = set_paper(False); paper_screen(use, msg)
+        elif a == "off":
+            if not LIVE_TRADING_ENABLED:
+                paper_screen(use, "⛔ Live mode is locked. Set LIVE_TRADING_ENABLED=1 in Render first.")
+            else:
+                show("⚠️ ENABLE REAL LIVE TRADING?\n\nThe bot will send real Bitget orders. All open bot-tracked positions share a strict 10% aggregate allocation cap. Existing wallet coins will not be auto-adopted or sold. Live positions must have verified exchange stops; new buys lock if stop verification fails.", inline([[("⚠️ Confirm LIVE mode", "pp:offy"), ("✖ Cancel", "m:paper")]]), None, use)
+        elif a == "offy": ok, msg = set_paper(False); paper_screen(use, msg)
         elif a == "reset": show("♻️ RESET PAPER ACCOUNT?\nVirtual positions, trades and balance are erased. Your real account is not touched.", inline([[("✅ Yes, reset", "pp:resety"), ("✖ Cancel", "m:paper")]]), None, use)
         elif a == "resety": ok, msg = paper_reset(); paper_screen(use, msg)
     elif data.startswith("sq:"): STATE.pop("await_search", None); search_coin(data[3:], use)
@@ -8258,18 +8329,26 @@ def newtok_screen(mid=None):
 
 # ---------------- MAIN ENGINE ----------------
 def run_bot():
+    try: saved_mode = kv_get("paper_mode", None)
+    except Exception as e:
+        log(f"account mode read failed; forcing Paper Mode: {str(e)[:100]}")
+        saved_mode = "1"
+    PAPER["on"] = (not LIVE_TRADING_ENABLED) or str(saved_mode if saved_mode is not None else "1") != "0"
     init_db(); restore_proposals(); apply_settings()
-    PAPER["on"] = True
-    kv_set("paper_mode", "1")
+    kv_set("paper_mode", "1" if PAPER["on"] else "0")
     init_db()
-    log("PAPER MODE LOCKED ON: virtual account only; live orders are disabled")
+    STATE["live_stop_gate"] = not PAPER["on"]
+    log("PAPER MODE ON: virtual account only; real orders blocked" if PAPER["on"] else "LIVE MODE ON: real execution enabled with 10% aggregate live-buy cap")
     exchange.load_markets()
     health_scores()
-    daily_row()  # capture the UTC-day baseline before adoption or automated trading
+    daily_row()
     if not DB_PERSISTENT and not gh_on():
         send_alert("⚠️ DATABASE STORAGE WARNING: configure a Render persistent disk and set RENDER_DISK_PATH=/var/data (or DB_PATH=/var/data/sniper.db); otherwise deploy/restart can erase positions, PnL and safety state.", layer="alert")
-    if SELL_LEFTOVERS: sell_existing_coins()
-    elif ADOPT_UNTRACKED: adopt_untracked()
+    if PAPER["on"]:
+        if SELL_LEFTOVERS: sell_existing_coins()
+        elif ADOPT_UNTRACKED: adopt_untracked()
+    else:
+        log("LIVE startup: existing untracked wallet coins are left untouched; only bot-tracked live positions are managed.")
     if STARTUP_CLEAN:
         try: sweep_chat()
         except Exception as e: log(f"startup sweep err {e}")
@@ -8300,7 +8379,7 @@ def run_bot():
         STATE["live_inventory_thread"] = threading.Thread(target=_live_inventory_loop, daemon=True); STATE["live_inventory_thread"].start()
     if STATE.get("boot_recent", 0) >= 3 or STATE.get("boot_why", "").startswith("it was killed"):
         send_alert(f"♻️ RESTART NOTICE: started {STATE.get('boot_recent', 1)} time(s) in the last hour" + (f"; the last stop: {STATE['boot_why']}" if STATE.get("boot_why") else "") + f". Memory now {_mem_mb()} MB. Your settings and positions are restored from the latest backup.", layer="alert")
-    ensure_keyboard(); send_alert(f"🚀 Bot started (v{BOT_VERSION})" + (" in 📝 PAPER MODE (virtual money)" if PAPER["on"] else "") + ". Continuous scanner enabled; top 15 market-cap coins excluded.", layer="alert"); last_scan = 0
+    ensure_keyboard(); send_alert(f"🚀 Bot started (v{BOT_VERSION})" + (" in 📝 PAPER MODE (virtual money)" if PAPER["on"] else " in ⚠️ LIVE MODE (10% aggregate buy cap)") + ". Continuous scanner enabled; top 15 market-cap coins excluded.", layer="alert"); last_scan = 0
     STATE["scan_continuous"] = True
     last_audit = time.time() - AUDIT_SECONDS + min(60, AUDIT_SECONDS); last_doc = time.time() - DOCTOR_SECONDS + min(120, DOCTOR_SECONDS)
     last_health_check = time.time() - HEALTH_CHECK_SECONDS + min(30, HEALTH_CHECK_SECONDS)
@@ -8387,6 +8466,14 @@ if __name__ == "__main__":
     log("=== STARTING APP ===")
     try: db_boot()
     except Exception as e: log(f"db_boot error: {e}")
+    try:
+        _saved_mode = kv_get("paper_mode", None)
+        PAPER["on"] = (not LIVE_TRADING_ENABLED) or str(_saved_mode if _saved_mode is not None else "1") != "0"
+    except Exception as e:
+        PAPER["on"] = True
+        _fallback_mode = "PAPER"
+        log(f"account mode restore failed closed to {_fallback_mode}: {str(e)[:100]}")
+    STATE["live_stop_gate"] = not PAPER["on"]
     try: STATE["boot_recent"], STATE["boot_why"] = boot_check()
     except Exception as e: log(f"boot_check: {e}")
     try:
