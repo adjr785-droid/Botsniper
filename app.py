@@ -641,15 +641,15 @@ def _sweep_strays(older_than=120):
     return _del_many(stray) if stray else 0
 
 def _clear_expired_output():
-    """Clear the persistent command-output screen after 24 hours without deleting the permanent Menu keyboard."""
+    """Clear the persistent command-output screen after 2 minutes without deleting the permanent Menu keyboard."""
     try: sent_at = float(kv_get("disp_last_at", "0") or 0)
     except (TypeError, ValueError): sent_at = 0
-    if not sent_at or time.time() - sent_at < 86400: return False
+    if not sent_at or time.time() - sent_at < 120: return False
     with _LAYER_LOCK:
         # Re-check after taking the lock: a fresh command may have replaced the output.
         try: sent_at = float(kv_get("disp_last_at", "0") or 0)
         except (TypeError, ValueError): sent_at = 0
-        if not sent_at or time.time() - sent_at < 86400: return False
+        if not sent_at or time.time() - sent_at < 120: return False
         mid = kv_get("disp_mid")
         cleared = "⌛ This output was automatically cleared after 24 hours.\nUse Menu to request a fresh output."
         kb = with_exit(nav_kb())
