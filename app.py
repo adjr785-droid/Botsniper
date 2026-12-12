@@ -2990,7 +2990,7 @@ def _manage_positions_locked():
                     f"🧹 DUST HELD {sym}: {wallet_qty:.8g} remains in the wallet (about {wallet_qty * price:.4f} USDT); position stays tracked and no market sell is attempted below the order minimum.", every=3600)
                 continue
 
-            if wallet_qty is not None and wallet_qty <= 0 or (wallet_qty is not None and wallet_qty * price < 1.0):
+            if wallet_qty is not None and wallet_qty <= 0:
                 fill_px, fill_qty, exit_fee, exact, fee_estimated = closed_stop_fill(p)
                 if not exact and not PAPER["on"]:
                     first = STATE.setdefault("gone_first", {}).setdefault(sym, time.time())
