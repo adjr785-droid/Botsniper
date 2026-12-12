@@ -6781,17 +6781,23 @@ def _menu_items(name):
         items = [(label, cb) for label, cb in items if cb != "m:paper"]
     return items
 
-def menu_text():
-    # Keep the capital monitor visible on the landing screen, not buried in a submenu.
+def normal_menu_text():
+    # Keep the capital monitor visible on the Normal landing screen.
     try: cap = "\n".join(dashboard_text().splitlines()[2:5])
     except Exception: cap = "Capital monitor unavailable"
-    return ("📋 MAIN MENU\n"
+    return ("⚡ NORMAL MODE\n"
             f"Trading {'PAUSED' if BOT_PAUSED else 'ACTIVE'} · {len(get_positions())} open position(s)\n"
-            + cap + "\nChoose a section. Frequently used actions are grouped first; maintenance tools are under Settings → Advanced.")
-def menu_kb():
+            + cap + "\nExisting short-term trading controls and workflows are unchanged.")
+def normal_menu_kb():
     return inline([[ ("📋 Dashboard", "m:menu"), ("🛠 Trade", "m:tool")],
                    [("🌐 Market", "m:market"), ("🖥 System", "m:system")],
                    [("⚙️ Settings", "m:setting")]])
+def menu_text():
+    return ("🤖 BOTSNIPER — SELECT MODE\n"
+            "━━━━━━━━━━━━━━━━\n"
+            "Choose the trading environment. Normal and Long Term keep separate strategies, capital and positions.")
+def menu_kb():
+    return inline([[("⚡ Normal", "mode:normal"), ("🌱 Long Term", "mode:longterm")]])
 
 def show_menu(name, mid=None):
     if name == "main": show(menu_text(), menu_kb(), None, mid); return
@@ -7980,6 +7986,14 @@ def menu_callback(data, use):
 def handle_command(txt):
     global BOT_PAUSED
     raw = txt.strip(); low = raw.lower(); low = BUTTONS.get(low, low); cmd, _, arg = low.partition(" ")
+    if STATE.get("await_long_term_mark") and not low.startswith("/"):
+        STATE.pop("await_long_term_mark", None)
+        try:
+            symbol = long_term_mark_coin(raw)
+            show(f"✅ {symbol} added to the Long Term research list. No order was placed and no funds were allocated.\n\n" + long_term_dashboard_text(), long_term_menu_kb())
+        except Exception as e:
+            show(f"❌ Could not mark coin: {str(e)[:160]}", long_term_menu_kb())
+        return
 
     if cmd == "/start": ensure_keyboard(True); show_portfolio()
     elif cmd in ("/portfolio", "/holdings", "/status", "/reserve", "/positions"): show_portfolio()
@@ -8136,7 +8150,7 @@ def _claim_display(mid):
     return None
 
 def go_main_menu(use=None):
-    """Leave AI chat / any active command and show the main menu."""
+    """Leave AI chat / any active command and show the two-mode selector."""
     if STATE.get("chat_mode"): chat_exit()
     STATE["view"] = "out"; STATE.pop("await_search", None)
     show(menu_text(), menu_kb(), None, use)
@@ -8191,6 +8205,17 @@ def handle_callback(data, mid=None):
     finally: work_end(w)
 
 def _handle_callback(data, mid, use):
+    if data == "mode:normal":
+        STATE["ui_mode"] = "normal"
+        show(normal_menu_text(), normal_menu_kb(), None, use); return
+    if data == "mode:longterm":
+        STATE["ui_mode"] = "longterm"
+        show(long_term_dashboard_text(), long_term_menu_kb(), None, use); return
+    if data == "lt:refresh":
+        show(long_term_dashboard_text(), long_term_menu_kb(), None, use); return
+    if data == "lt:mark":
+        STATE["await_long_term_mark"] = time.time()
+        show("🌱 MARK LONG TERM COIN\nSend the Bitget spot symbol (for example: SOL or SOL/USDT). This only adds it to the research list; it does not buy or allocate funds.", inline([[("Cancel", "mode:longterm")]]), None, use); return
     if data.startswith("q:"):
         action=data[2:]
         if action=="menu": query_menu(use)
@@ -8728,13 +8753,22 @@ def long_term_dashboard_text():
     try: coins = [dict(r) for r in c.execute("SELECT * FROM long_term_coins ORDER BY marked_at DESC")]
     finally: c.close()
     lines = ["🌱 LONG TERM", "━━━━━━━━━━━━━━━━", f"Dedicated reserve: {long_term_reserve_balance():,.2f} USDT",
-             "No funds are transferred from Normal mode automatically.", ""]
+             f"Marked coins: {len(coins)}", "Execution: LOCKED — research foundation only",
+             "Normal capital and positions are separate.", ""]
     if not coins: lines.append("No coins marked yet.")
     for row in coins:
         a = long_term_assessment(row["symbol"])
         score = f'{a["score"]:.1f}/100 · {a["status"]}' if a["complete"] else "INCOMPLETE DATA · NO BUY"
         lines.append(f'{row["base"]}: {score}')
+        if a["complete"]:
+            for key in LONG_TERM_CRITERIA:
+                item=a["criteria"][key]
+                lines.append(f'  {item["label"]}: {item["score"]:.0f}/20 · {item["source"]}')
     return "\n".join(lines)
+
+def long_term_menu_kb():
+    return inline([[("➕ Mark coin", "lt:mark"), ("🔄 Refresh", "lt:refresh")],
+                   [("⚡ Normal mode", "mode:normal"), ("🏠 Mode selector", "m:main")]])
 
 # ---------------- MAIN ENGINE ----------------
 def run_bot():
