@@ -911,7 +911,7 @@ def show(text, kb=None, mode=None, mid=None, page=None):
     text = str(text)
     try:
         lb = live_bal(True)
-        if lb and "Total:" not in text[:400] and not text.startswith(("💰", "🌱 LONG TERM")): text = lb + "\n" + text
+        if lb and "Total:" not in text[:400] and STATE.get("ui_mode") != "longterm" and not text.startswith(("💰", "🌱 LONG TERM")): text = lb + "\n" + text
     except Exception as _e: _swallow(_e)
     w = STATE.get("work")
     if w: w["done"] = True                         # a real result replaces the "working" text
@@ -8012,7 +8012,7 @@ def handle_command(txt):
             parts += [""] * (6 - len(parts))
             symbol = long_term_mark_coin(parts[0], chain=parts[1], contract_address=parts[2],
                                          coingecko_id=parts[3], defillama_slug=parts[4], github_repo=parts[5])
-            show(f"✅ {symbol} added to the Long Term research list. No order was placed and no funds were allocated.\n\n" + long_term_dashboard_text(), long_term_menu_kb())
+            show("🌱 LONG TERM\n" + f"✅ {symbol} added to the research list. No order was placed and no funds were allocated.\n\n" + long_term_dashboard_text(), long_term_menu_kb())
         except Exception as e:
             show(f"❌ Could not mark coin: {str(e)[:160]}", long_term_menu_kb())
         return
