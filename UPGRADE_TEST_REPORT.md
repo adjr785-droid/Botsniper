@@ -146,3 +146,16 @@ This is a logical module layout inside one file, not a move to multiple Python f
 - No trading or wallet-management logic was intentionally changed; live balance remains read-only and verdicts continue to come from the existing `position_advice()` function.
 - Staging commit: `67b9fc3c7a9de08c1ee6546b395395594edcb393`.
 - Validation and Telegram rendering checks remain pending; no deployment or Bitget order test was performed.
+
+
+## 2026-12-12 — Phase 1 implementation: safety and Long Term foundation
+- Added separate Long Term persistence tables for marked coins, five-criterion evidence observations, reserve ledger, positions, orders, trade cycles, data-source health and scanner runs. These tables do not reuse the Normal `positions` table.
+- Added Long Term research helpers to mark a candidate, store sourced criterion evidence, calculate a five-criterion score (0–20 per criterion), and render a basic Long Term status summary. Evidence must be verified, sourced, timestamped and have an explicit unexpired `expires_at`; otherwise the assessment remains INCOMPLETE. No Long Term order placement, reserve funding or transfer is enabled in this phase.
+- Changed the configured verdict safety check to return `DATA UNAVAILABLE` on missing inputs or exceptions instead of treating an exception as permission to proceed.
+- Added final six-stage qualification revalidation to pullback entries and pullback re-entries, and to breakout/bounce/verdict/generated-strategy entries. Added a second qualification check immediately before order submission for those routes.
+- Decoupled Normal candidate discovery from trading pause, market-regime permission, daily execution caps and the daily-loss execution lock for pullback, momentum and the newer strategy discovery path; these conditions still block execution.
+- Split the background scan cycle into individually guarded stages, added persisted scanner-run records and per-stage heartbeat updates, and added a supervisor watchdog that alerts on a stalled/missing scanner and restarts the process after the configured grace period if a thread remains wedged.
+- Added `tests/test_architecture_safety.py` and a staging-only GitHub Actions workflow to compile the app and run static architecture safety checks.
+- App commit: `637f51747507c6863311f3451559fbac30dcbbd1`; test commit: `077fb255baba0af47877a7df6de13b05eefa16fb`; workflow commit: `5b80c5e36e7720c7472c6abbdf0ad12674f826ff`.
+- Validation status: the GitHub workflow run lookup returned no run for the workflow commit; therefore syntax/tests are NOT yet verified. No Render deploy, live Bitget order, reserve movement or real-money test was performed.
+- Remaining implementation: Long Term user interface/mode selector, free-source collectors and multi-source verification, separate reserve funding/reconciliation and execution gates, Long Term entry/exit/re-entry lifecycle, automatic eight-hour rotation, complete all-route execution-gate audit, minimum automatic gross order-size enforcement including fees, full integrated Paper Mode tests, memory/load tests and deployment review.
