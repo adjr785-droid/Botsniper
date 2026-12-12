@@ -105,3 +105,26 @@ This is a logical module layout inside one file, not a move to multiple Python f
 | Date | Change / observation | Test result |
 |---|---|---|
 | 2026-12-12 | Opened integrated-upgrade audit against deployed baseline | Baseline recorded; implementation and Bitget retesting pending |
+
+
+## 7. Additional source and Bitget evidence (2026-12-12)
+
+- Render application logs show the Bitget ticker universe refreshed with **12,798 symbols** and the live wallet monitor snapshotted **80 non-stable holdings**. This confirms live market/wallet read-only activity, not order execution or trade profitability.
+- Holdings currently calculates total live spot balance, but the value is placed in the summary after the USDT line. The requested layout is still pending: total live spot balance must be the first item immediately above the Holdings heading, with no duplicate.
+- The shared `default_trade_budget()` can return any amount at or above `MIN_ORDER_USDT=1.02`; it does not enforce the agreed 5 USDT gross minimum on every automatic buy. The first default request is 5 USDT, but risk sizing can reduce it below 5. This requires a route-by-route correction and tests that include fees.
+- `gate_check()` and `_new_gate()` use `verdict_block()`; that helper returns `None` on exception, and callers treat `None` as no block. Missing/error verdict data can therefore be interpreted as no verdict restriction. The central gate must fail closed on missing required data.
+- The current `open_trade()` applies six-stage qualification to pullback entries but explicitly bypasses it when `rebuy=True`. Momentum entries separately call the six-stage gate. `_open_new_kind()` does not call it, so breakout/bounce/verdict/generated-strategy paths are not consistently gated.
+- The current `review_manual_positions()` sends a “ROTATE REVIEW” advisory only; it explicitly places no rotation order. No 8-hour automatic rotation executor or Long-Term code path was found.
+- `_verdict_raw()` returns a simplified HOLD/SELL result from 1H data and defaults to HOLD on errors. It is not the same calculation as the six-stage qualification result and must not be used as a substitute for the authoritative entry gate.
+
+## 8. Immediate implementation order
+
+1. Build a safe, independent scanner supervisor and heartbeat; separate discovery from trade permission, AI status, regime blocks and position limits. Isolate each scan stage so one strategy exception does not suppress the remaining discovery stages.
+2. Add in-file module boundaries and an index in `app.py`; keep all executable application code in that single file.
+3. Add built-in deterministic regression checks and Bitget read-only diagnostics, with test outcomes appended here. Keep order-changing tests disabled.
+4. Make one fail-closed qualification/verdict authority serve every automatic entry route, including re-entry; add tests for missing/stale/conflicting data.
+5. Correct auto-buy gross minimum/fee handling and verify all order paths against the approved risk/reserve limits.
+6. Implement the separate Normal/Long-Term capital ledgers and Long-Term strategy, then the 8-hour rotation executor with BGB and BUY-to-BUY exclusions.
+7. Move the live spot balance to the top of Holdings and verify Telegram output/keyboard preservation.
+8. Complete staged Bitget read-only and Paper Mode testing. Request separate approval before any real-money order test.
+
