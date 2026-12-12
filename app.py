@@ -2868,6 +2868,7 @@ def _verify_stops_locked():
         if failed: _alert_throttled("live-stop-gate", "🚨 LIVE BUY LOCK: exchange stop not verified for " + ", ".join(failed[:8]) + ". New live buys remain blocked.", every=300)
 
 # ---------------- MANAGE OPEN POSITIONS ----------------
+# Aggregate spot balances cannot identify ownership; mismatches therefore pause automated exits.
 def position_balance_consistent(p, totals):
     """Fail closed when the fungible wallet balance cannot be reconciled to this tracked position."""
     try:
