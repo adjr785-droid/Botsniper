@@ -319,3 +319,9 @@ Still outstanding before production readiness: free-source adapters and source i
 - Scenarios cover successful sell-then-buy sequencing, partial sell blocking the replacement, failed STRONG BUY revalidation preserving the old position, interrupted in-flight order quarantine, uncertain replacement buy not being resubmitted, and BGB/manual-position exclusions.
 - CI run `48994375383` (run #72) passed Python 3.11 compilation and **45 tests** (39 architecture tests plus 6 isolated rotation execution simulations).
 - These simulations validate the state-machine decisions and database transitions only. They do not yet test actual Bitget order payloads, partial-fill reconciliation, fee/precision behavior, stop placement, or long-running recovery. No Render deployment and no live orders were made.
+
+
+## 2026-12-12 — Phase 15: replacement-buy execution simulations
+- Added five isolated simulations for the real replacement-buy helper: risk-budget sizing and shared rotation gate, fee-inclusive minimum enforcement, failed six-stage qualification, invalid stop-distance rejection, and the emergency lock/alert when a filled replacement cannot obtain a verified exchange stop.
+- CI run `48994489610` (run #74) passed Python 3.11 compilation and **50 tests** (39 architecture checks plus 11 isolated rotation sell/buy simulations).
+- These are mocked adapter tests; Bitget order payload/precision, real fill reconciliation, live protective-stop verification and extended runtime recovery still require a dedicated sandbox/testnet validation before production. No Render deployment or live order was made.
