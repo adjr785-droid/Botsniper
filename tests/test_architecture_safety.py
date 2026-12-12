@@ -255,5 +255,14 @@ class ArchitectureSafetyTests(unittest.TestCase):
         self.assertIn("Paper Sell", menu)
         self.assertIn("Paper Wallet", menu)
 
+
+    def test_long_term_paper_wallet_screen_and_cancel_are_safe(self):
+        wallet_text = source_of("long_term_paper_wallet_text")
+        self.assertIn('return "\\n".join(lines)', wallet_text)
+        callback = source_of("_handle_callback")
+        self.assertIn('STATE.pop(pending, None)', callback)
+        self.assertIn('"await_long_term_paper_buy"', callback)
+        self.assertIn('"await_long_term_paper_sell"', callback)
+
 if __name__ == "__main__":
     unittest.main()
