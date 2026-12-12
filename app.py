@@ -144,33 +144,40 @@ MOMENTUM_ATR_STOP_MULT_BTC_DOWN   = 1.5
 
 def _mk_ex():
     return ccxt.bitget({'apiKey': API_KEY, 'secret': API_SECRET, 'password': API_PASSPHRASE,
-                        'enableRateLimit': True, 'options': {'createMarketBuyOrderRequiresPrice': False, 'createOrder': {'createMarketBuyOrderRequiresPrice': False}}})   # newer ccxt reads it from options['createOrder']
-_ENGINE_EX = _mk_ex()   # trading loop + scans (has its own rate-limit queue)
-_UI_EX = _mk_ex()       # Telegram taps/commands/chat (own queue -> instant)
+                        'enableRateLimit': True, 'options': {'adjustForTimeDifference': True, 'createMarketBuyOrderRequiresPrice': False, 'createOrder': {'createMarketBuyOrderRequiresPrice': False}}})   # newer ccxt reads it from options['createOrder']
 
-_SCAN_EX = _mk_ex(); _SCAN_EX.enableRateLimit = False   # scan workers: shared global limiter below instead
-_SC = {"lock": threading.Lock(), "next": 0.0, "iv": 1.0 / SCAN_RPS}
-def _scan_wait():
-    with _SC["lock"]:
-        now = time.time(); t = max(now, _SC["next"]); _SC["next"] = t + _SC["iv"]
-        _SC["iv"] = max(1.0 / SCAN_RPS, _SC["iv"] * 0.98)       # slowly return to full speed after a back-off
-    if t > now: time.sleep(t - now)
-def _scan_backoff():
-    with _SC["lock"]: _SC["iv"] = min(1.0, _SC["iv"] * 2)
+# One process-wide request gate: separate CCXT clients must not multiply Bitget's
+# request rate. CCXT's per-client limiter remains enabled as an additional guard.
+_API_GATE = {"lock": threading.Lock(), "next": 0.0, "iv": 1.0 / max(1, SCAN_RPS)}
+def _api_wait():
+    with _API_GATE["lock"]:
+        now = time.monotonic()
+        due = max(now, _API_GATE["next"])
+        _API_GATE["next"] = due + _API_GATE["iv"]
+    if due > now: time.sleep(due - now)
+
+def _api_backoff():
+    with _API_GATE["lock"]:
+        _API_GATE["iv"] = min(1.0, max(1.0 / max(1, SCAN_RPS), _API_GATE["iv"] * 2))
 
 class _Gated:
+    _REMOTE_PREFIXES = ("fetch", "load_markets", "public", "private", "create", "cancel", "edit", "withdraw", "transfer")
     def __init__(self, ex): self.ex = ex
     def __getattr__(self, name):
         a = getattr(self.ex, name)
-        if not callable(a): return a
+        if not callable(a) or not name.startswith(self._REMOTE_PREFIXES): return a
         def call(*x, **k):
-            _scan_wait()
+            _api_wait()
             try: return a(*x, **k)
             except Exception as e:
-                if any(w in str(e).lower() for w in ("429", "rate limit", "too many")): _scan_backoff()
+                if any(w in str(e).lower() for w in ("429", "rate limit", "too many")): _api_backoff()
                 raise
         return call
-_SCAN_GATED = _Gated(_SCAN_EX)
+
+_ENGINE_EX = _mk_ex()
+_UI_EX = _mk_ex()
+_SCAN_EX = _mk_ex(); _SCAN_EX.enableRateLimit = False
+_ENGINE_GATED, _UI_GATED, _SCAN_GATED = _Gated(_ENGINE_EX), _Gated(_UI_EX), _Gated(_SCAN_EX)
 _MARKET_SYNC_LOCK = threading.Lock()
 
 def _sync_markets(ex):
@@ -186,8 +193,8 @@ class _RealRouter:
     def __getattr__(self, name):
         ctx = getattr(_L, "ctx", None)
         if ctx == "scan": _sync_markets(_SCAN_EX); return getattr(_SCAN_GATED, name)
-        if ctx not in ("out", "chat"): return getattr(_ENGINE_EX, name)
-        _sync_markets(_UI_EX); return getattr(_UI_EX, name)
+        if ctx not in ("out", "chat"): return getattr(_ENGINE_GATED, name)
+        _sync_markets(_UI_EX); return getattr(_UI_GATED, name)
 REAL = _RealRouter()
 LIVE_TRADING_ENABLED = os.getenv("LIVE_TRADING_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
 LIVE_BUY_CAP_PCT = 10.0  # aggregate cap across all open bot-tracked live positions, not per coin
@@ -2042,6 +2049,21 @@ def market_sell(sym, qty, with_fee=False, with_meta=False):
         q = float(exchange.amount_to_precision(sym, min(qty, free)))
         if q <= 0:
             return (None, 0.0, 0.0, True) if (with_fee and with_meta) else ((None, 0.0, 0.0) if with_fee else (None, 0.0))
+        # Never round a sell upward to satisfy exchange minimums: retain the position
+        # and its existing stop when the rounded available quantity is not executable.
+        market = exchange.market(sym) or {}
+        limits = market.get("limits") or {}
+        amount_min = ((limits.get("amount") or {}).get("min"))
+        cost_min = ((limits.get("cost") or {}).get("min"))
+        if amount_min is not None and q + 1e-12 < float(amount_min):
+            raise RuntimeError(f"{sym} sell quantity {q:.12g} is below Bitget minimum {float(amount_min):.12g}; no sell submitted")
+        if cost_min is not None:
+            try:
+                mark = float((exchange.fetch_ticker(sym) or {}).get("bid") or (exchange.fetch_ticker(sym) or {}).get("last") or 0)
+            except Exception as e:
+                raise RuntimeError(f"{sym} minimum-notional check unavailable; no sell submitted: {e}")
+            if mark <= 0 or q * mark + 1e-12 < float(cost_min):
+                raise RuntimeError(f"{sym} sell value {q * max(mark, 0):.8g} is below exchange minimum {float(cost_min):.8g}; no sell submitted")
         # If order placement/fill lookup fails, the original exchange-side protection is untouched.
         o = exchange.create_market_sell_order(sym, q)
         # Never infer a sell fill from the remaining wallet balance; that fallback is buy-only.
@@ -2804,7 +2826,7 @@ def _stop_cmp_price(sym, price):
 def closed_stop_fill(p):
     """Retrieve actual Bitget trigger-sell fill and fees; use a disclosed stop-price estimate only if history is unavailable."""
     sym = p['symbol']; candidates = []
-    for method in ("fetch_closed_orders", "fetch_orders"):
+    for method in ("fetch_closed_orders",):
         fn = getattr(exchange, method, None)
         if not fn: continue
         try:
@@ -3980,12 +4002,30 @@ def _bgb_refresh_wallet():
         return False
 
 
+BGB_CONVERT_COOLDOWN_SECONDS = 6 * 60 * 60
+def _bgb_conversion_cooldown_left():
+    try: return max(0.0, float(kv_get("bgb_convert_cooldown_until", 0) or 0) - time.time())
+    except Exception: return 0.0
+
+def _bgb_mark_conversion_cooldown(error):
+    message = str(error or "").lower()
+    if "13011" in message or ("convert" in message and "6 hour" in message):
+        until = time.time() + BGB_CONVERT_COOLDOWN_SECONDS
+        kv_set("bgb_convert_cooldown_until", until)
+        log("Bitget BGB conversion cooldown activated for six hours after its account conversion limit.")
+        return True
+    return False
+
 def bgb_convert_sold_dust(coins):
     """In Live Mode, convert only Bitget-eligible dust belonging to coins just sold."""
     if PAPER.get("on") or not coins:
         return
     requested = {str(c).upper().split("/")[0] for c in coins if c}
     if not requested:
+        return
+    left = _bgb_conversion_cooldown_left()
+    if left > 0:
+        log(f"automatic BGB dust conversion skipped: Bitget account cooldown has {int(left)}s remaining")
         return
     try:
         eligible, _ = bgb_convert_eligible()
@@ -3999,7 +4039,10 @@ def bgb_convert_sold_dust(coins):
                     {"coinList": [coin]}
                 ) or {}
                 if str(response.get("code", "00000")) != "00000":
-                    log(f"automatic BGB dust conversion rejected for {coin}: {response.get('msg') or response.get('code')}")
+                    reason = response.get("msg") or response.get("code")
+                    _bgb_mark_conversion_cooldown(f"{response.get('code')} {reason}")
+                    log(f"automatic BGB dust conversion rejected for {coin}: {reason}")
+                    if _bgb_conversion_cooldown_left() > 0: break
                     continue
                 data = response.get("data") or {}
                 orders = data.get("orderList", []) if isinstance(data, dict) else []
@@ -4019,7 +4062,9 @@ def bgb_convert_sold_dust(coins):
                 else:
                     log(f"automatic BGB dust conversion for {coin} order {order_id} not yet confirmed: {status or 'pending'}")
             except Exception as coin_error:
+                _bgb_mark_conversion_cooldown(coin_error)
                 log(f"automatic BGB dust conversion failed for {coin}: {coin_error}")
+                if _bgb_conversion_cooldown_left() > 0: break
             time.sleep(0.12)
         if did_confirm:
             _bgb_refresh_wallet()
@@ -4045,6 +4090,10 @@ def bgb_dust_convert(mid=None):
                 show("No previewed assets remain eligible. Refresh the list.", inline([[ ("🔄 Refresh", "a:dust") ]]), None, mid); return
             # Submit one coin per request: Bitget rejected the previous multi-coin
             # coinList with 400172 (coinList list size invalid).
+            cooldown_left = _bgb_conversion_cooldown_left()
+            if cooldown_left > 0:
+                failed.append(f"Bitget account conversion cooldown: {int(cooldown_left)}s remaining")
+                selected = []
             for coin in selected:
                 try:
                     response = _bitget_private_call(
@@ -4052,7 +4101,10 @@ def bgb_dust_convert(mid=None):
                         {"coinList": [coin]}
                     ) or {}
                     if str(response.get("code", "00000")) != "00000":
-                        failed.append(f"{coin}: {response.get('msg') or response.get('code')}")
+                        reason = response.get("msg") or response.get("code")
+                        _bgb_mark_conversion_cooldown(f"{response.get('code')} {reason}")
+                        failed.append(f"{coin}: {reason}")
+                        if _bgb_conversion_cooldown_left() > 0: break
                         continue
                     data = response.get("data") or {}
                     orders = data.get("orderList", []) if isinstance(data, dict) else []
@@ -4073,7 +4125,9 @@ def bgb_dust_convert(mid=None):
                     else:
                         pending_orders.append(f"{coin}: order {order_id} accepted; completion not yet confirmed")
                 except Exception as coin_error:
+                    _bgb_mark_conversion_cooldown(coin_error)
                     failed.append(f"{coin}: {str(coin_error)[:140]}")
+                    if _bgb_conversion_cooldown_left() > 0: break
                 time.sleep(0.12)
         STATE.pop("bgb_dust_pending", None)
         wallet_refreshed = _bgb_refresh_wallet() if confirmed else None
