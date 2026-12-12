@@ -138,3 +138,11 @@ This is a logical module layout inside one file, not a move to multiple Python f
 - No trading, sizing, risk, order, reserve or position-management logic was intentionally changed. `main` and the live Render service were not changed or deployed.
 - Commit: `94e9436a3b98796df85bb82c998f43bd208c5fb5`.
 - Validation status: source update committed; Python compile/runtime and Telegram rendering checks remain pending. No Bitget order test was run.
+
+
+## 2026-12-12 — Holdings format narrowed to requested three-line layout
+- Replaced the compact summary with only the requested per-coin fields: coin and quantity on line one; holding value in USDT on line two; verdict on line three.
+- Removed all other Holdings display details, including total wallet balance, USDT/free balance, market sentiment, PnL, quality, 24-hour change, monitoring timestamps, technical indicators, and explanatory notes.
+- No trading or wallet-management logic was intentionally changed; live balance remains read-only and verdicts continue to come from the existing `position_advice()` function.
+- Staging commit: `67b9fc3c7a9de08c1ee6546b395395594edcb393`.
+- Validation and Telegram rendering checks remain pending; no deployment or Bitget order test was performed.
