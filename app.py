@@ -205,7 +205,7 @@ app = Flask(__name__)
 BOT_PAUSED = False
 PENDING = {"action": None, "t": 0}
 STATE = {"gates": [], "audit_open": {}, "hb_engine": time.time(), "hb_tg": time.time(),
-         "chat": [], "btc_blocked": None, "errors": [], "rl": [], "breaker": False, "daily_equity_alert": False, "scan_running": False, "scan_started": 0, "scan_finished": 0, "scan_heartbeat": 0, "scan_stage": "idle", "scan_stale": False, "scan_next_at": 0, "scan_thread": None, "scan_cycle_errors": [],
+         "chat": [], "btc_blocked": None, "errors": [], "rl": [], "breaker": False, "daily_equity_alert": False, "scan_running": False, "scan_started": 0, "scan_finished": 0, "scan_heartbeat": 0, "scan_stage": "idle", "scan_stale": False, "scan_regime_error": False, "scan_next_at": 0, "scan_thread": None, "scan_cycle_errors": [],
          "best": None, "last_stop_check": 0, "chat_mode": False,
          "momentum": [], "momentum_last_scan": 0, "market_regime": None}
 LOCK = threading.RLock()
@@ -3013,6 +3013,9 @@ def update_market_regime():
 def regime_allows(kind):
     """Single permission check for automatic entries; it never manages or closes open positions."""
     if not REGIME_ROUTER_ENABLED: return True
+    if STATE.get("scan_regime_error"):
+        _scan_note("regime", f"{kind} paused — current market regime refresh failed")
+        return False
     info = STATE.get("market_regime") or update_market_regime()
     ok = kind in (info.get("allowed") or set())
     if not ok: _scan_note("regime", f"{info.get('name', 'UNCERTAIN')}: {kind} paused — {info.get('reason', 'no suitable regime')}")
@@ -8345,8 +8348,11 @@ def _scan_stage(name, fn):
     STATE["scan_stage"] = name
     STATE["scan_heartbeat"] = time.time()
     try:
-        return fn()
+        result = fn()
+        if name == "market_regime": STATE["scan_regime_error"] = False
+        return result
     except Exception as e:
+        if name == "market_regime": STATE["scan_regime_error"] = True
         msg = f"{name}: {str(e)[:160]}"
         STATE.setdefault("scan_cycle_errors", []).append(msg)
         STATE["scan_last_error"] = msg
@@ -8362,6 +8368,7 @@ def _scan_cycle_bg():
     _L.ctx = "scan"
     STATE["scan_heartbeat"] = time.time()
     STATE["scan_stage"] = "market_refresh"
+    STATE["scan_regime_error"] = False
     try:
         _scan_stage("btc_refresh", btc_ok)
         _scan_stage("market_regime", update_market_regime)
