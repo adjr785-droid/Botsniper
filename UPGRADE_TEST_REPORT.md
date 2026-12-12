@@ -260,3 +260,14 @@ Still outstanding before production readiness: free-source adapters and source i
 ## 2026-12-12 — Phase 7 validation result
 - Corrected validation run `48990650096` completed successfully: Python compilation passed and **21 architecture safety tests passed**.
 - The earlier failed run `48990609785` was caused by stale test expectations after the reserve calculation was corrected; the updated tests now pass.
+
+
+## 2026-12-12 — Phase 8: Isolated Long-Term paper wallet and manual simulation cycle
+- Added a dedicated persistent `long_term_paper_wallet` table and virtual starting balance (default 100 USDT, configurable with `LONG_TERM_PAPER_START_USDT`). It is independent of Normal Mode's PaperEx wallet, the exchange wallet, and the protected 30% reserve; no real funds are transferred or credited.
+- Added explicit Telegram actions for Paper Buy, Paper Sell and Paper Wallet. Paper buy requires a marked coin, no existing open Long-Term position, all five criteria with fresh verified sourced evidence, a fresh public ticker, and sufficient virtual cash. It uses ask-side pricing plus configured slippage and simulated fees.
+- Paper sell closes the full simulated position using a fresh public bid, records fees and net realised PnL, closes the cycle, and returns proceeds to the virtual wallet. Buys/sells are atomic database transactions and have concurrency protection.
+- Paper orders are stored as `PAPER_FILLED` in the Long-Term-only order/cycle tables. The paper functions use public ticker reads only; they do not call exchange order endpoints. BGB and stablecoins are excluded from Long-Term paper buys.
+- Dashboard now distinguishes the 30% protected reserve from virtual paper cash and explicitly states: paper simulation only; live execution remains locked.
+- This is a **manual simulation plumbing stage**, not yet the automated Long-Term entry/exit/re-entry strategy. It does not yet implement market timing, scale-in, target/trailing exits, automatic re-entry, or live reserve funding.
+- Validation: run `48991670835` completed successfully; Python compilation passed and **27 architecture safety tests passed**. An earlier run `48991535191` failed because it ran against the test file before its updated dashboard assertion was committed; the subsequent full run passed.
+- No Render deployment, live order, real-fund transfer or reserve funding was performed.
