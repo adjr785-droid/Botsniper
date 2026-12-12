@@ -2586,11 +2586,13 @@ def capital_reserve_snapshot(balance=None):
         free = max(0.0, float(((bal.get("free") or {}).get("USDT", 0)) or 0))
         exposure = portfolio_exposure_usdt()
         if exposure is None: return None
-        capital = free + max(0.0, float(exposure))
-        target = round(capital * LONG_TERM_RESERVE_PCT / 100.0, 8)
         funded = long_term_reserve_balance()
+        capital = free + max(0.0, float(exposure)) + funded
+        target = round(capital * LONG_TERM_RESERVE_PCT / 100.0, 8)
+        shortfall = max(0.0, target - funded)
         return {"free_usdt": free, "capital_usdt": capital, "long_term_target": target,
-                "long_term_funded": funded, "normal_available": max(0.0, free - target),
+                "long_term_funded": funded, "long_term_shortfall": shortfall,
+                "normal_available": max(0.0, free - shortfall),
                 "reserve_pct": LONG_TERM_RESERVE_PCT}
     except Exception as e:
         log(f"capital reserve snapshot unavailable: {str(e)[:120]}")
@@ -9205,10 +9207,10 @@ def long_term_dashboard_text():
     target = reserve["long_term_target"] if reserve else None
     funded = long_term_reserve_balance()
     lines = ["🌱 LONG TERM", "━━━━━━━━━━━━━━━━",
-             f"Target reserve ({LONG_TERM_RESERVE_PCT:.0f}% of free USDT): {target:,.2f} USDT" if target is not None else "Target reserve: unavailable",
+             f"Target reserve ({LONG_TERM_RESERVE_PCT:.0f}% of total tracked capital): {target:,.2f} USDT" if target is not None else "Target reserve: unavailable",
              f"Ledger-funded reserve: {funded:,.2f} USDT",
              f"Marked coins: {len(coins)}", "Execution: LOCKED — research foundation only",
-             "Reserve is protected from Normal-mode buys; no funds have been transferred.", ""]
+             f"Unfunded reserve shortfall: {reserve['long_term_shortfall']:,.2f} USDT" if reserve else "Reserve status unavailable — Normal live buys fail closed.", ""]
     if not coins: lines.append("No coins marked yet.")
     for row in coins:
         a = long_term_assessment(row["symbol"])
