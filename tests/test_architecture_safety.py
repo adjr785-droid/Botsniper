@@ -603,3 +603,70 @@ class RotationReplacementBuySimulationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "outside the approved"):
             self.ns["_rotation_buy_replacement"]("NEW/USDT")
         self.assertEqual(self.orders, [])
+
+
+class ExchangeFillContractTests(unittest.TestCase):
+    """Exercise the real fill resolver with mocked CCXT responses; no API calls."""
+    def setUp(self):
+        import math
+        import time
+        self.calls = []
+        self.ns = {
+            "time": time, "math": math,
+            "log": lambda *a, **k: None,
+            "send_alert": lambda *a, **k: None,
+        }
+        node = FUNCTIONS["fill_info"]
+        module = ast.Module(body=[node], type_ignores=[])
+        exec(compile(module, "<fill-contract-test>", "exec"), self.ns)
+
+    def test_uses_exchange_reported_average_and_filled_quantity(self):
+        class Exchange:
+            def fetch_order(inner, oid, sym):
+                return {"id": oid, "average": 101.25, "filled": 0.4,
+                        "fee": {"currency": "ABC", "cost": 0.002}}
+        self.ns["exchange"] = Exchange()
+        self.ns["time"].sleep = lambda *_: None
+        result = self.ns["fill_info"]({"id": "O1"}, "ABC/USDT", 1.0)
+        self.assertEqual(result, (101.25, 0.4, 0.002))
+
+    def test_aggregates_only_trades_matching_order_id(self):
+        class Exchange:
+            def fetch_order(inner, oid, sym):
+                return {"id": oid, "status": "closed", "average": None, "filled": None}
+            def fetch_my_trades(inner, sym, since=None, limit=None):
+                return [
+                    {"order": "O2", "amount": 0.2, "price": 100, "cost": 20},
+                    {"order": "OTHER", "amount": 9, "price": 999, "cost": 8991},
+                    {"order": "O2", "amount": 0.3, "price": 102, "cost": 30.6},
+                ]
+        self.ns["exchange"] = Exchange()
+        self.ns["time"].sleep = lambda *_: None
+        px, qty, fee = self.ns["fill_info"]({"id": "O2"}, "ABC/USDT", 1.0)
+        self.assertAlmostEqual(px, 101.2)
+        self.assertAlmostEqual(qty, 0.5)
+
+    def test_unconfirmed_fill_is_rejected_even_when_fallback_quantity_is_supplied(self):
+        class Exchange:
+            def fetch_order(inner, oid, sym):
+                return {"id": oid, "status": "open", "average": None, "filled": 0}
+            def fetch_my_trades(inner, sym, since=None, limit=None):
+                return []
+            def fetch_ticker(inner, sym):
+                raise AssertionError("ticker must never be used as a fill estimate")
+            def fetch_balance(inner):
+                raise AssertionError("wallet balance must never be used as a fill estimate")
+        self.ns["exchange"] = Exchange()
+        self.ns["time"].sleep = lambda *_: None
+        with self.assertRaisesRegex(RuntimeError, "Actual fill price/quantity unavailable"):
+            self.ns["fill_info"]({"id": "O3"}, "ABC/USDT", 1.0)
+
+    def test_missing_order_id_cannot_be_reconstructed_from_ticker_or_wallet(self):
+        class Exchange:
+            def fetch_ticker(inner, sym):
+                raise AssertionError("ticker must never be used as a fill estimate")
+            def fetch_balance(inner):
+                raise AssertionError("wallet balance must never be used as a fill estimate")
+        self.ns["exchange"] = Exchange()
+        with self.assertRaisesRegex(RuntimeError, "Actual fill price/quantity unavailable"):
+            self.ns["fill_info"]({}, "ABC/USDT", 1.0)
