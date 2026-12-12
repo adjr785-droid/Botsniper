@@ -177,3 +177,24 @@ This is a logical module layout inside one file, not a move to multiple Python f
 Implemented so far: independent Long Term research storage and evidence scoring interface; first-screen mode navigation and research-only dashboard; explicit stale/unverified-data rejection for Long Term scoring; fail-closed configured verdict gate; six-stage final revalidation on core automatic entry/re-entry routes; discovery/execution separation for the covered scanners; scanner stage isolation, run ledger, watchdog and stale-data alert; fee-inclusive $5 minimum for automatic buys; eight-hour rotation eligibility review without order execution.
 
 Still outstanding before production readiness: free-source adapters and source identity mapping (CoinGecko/DefiLlama/GitHub/explorers/official disclosures), automated cross-source verification and evidence scoring, dedicated Long Term reserve funding and wallet reconciliation, Long Term entry/exit/re-entry execution lifecycle, fully integrated Normal/Long Term capital gates, exhaustive audit of every automatic order route including new listings, rotation sell/buy execution and partial-fill recovery, Telegram/command regression tests, Paper Mode end-to-end tests, Render memory/load tests, and verified CI results. Capital split remains unset; no percentage or amount has been assumed.
+
+
+## 2026-12-12 — Phase 3 implementation: free Long Term data collection
+- Extended Long Term coin mapping to accept an explicit CoinGecko ID, DefiLlama protocol slug and GitHub owner/repository, alongside chain and contract address. The Telegram mark flow accepts these as pipe-separated fields; unmapped identifiers are not guessed from ticker symbols.
+- Added a raw public-data store with source URL, observation time, expiry and verification marker, plus per-coin/per-source health tracking.
+- Added low-frequency and on-demand collectors for Bitget spot price/volume/order book, CoinGecko free public coin data, DefiLlama public protocol TVL/activity metadata, GitHub public repository/latest-commit metadata, and public Blockscout token contract data on supported networks (Ethereum, Optimism, Arbitrum, Base and Polygon).
+- Added identity checks: CoinGecko ID symbol must match the marked ticker; when a contract is supplied, its chain/platform address must match; CoinGecko price is cross-checked against Bitget within a broad sanity bound; DefiLlama and Blockscout token symbols/contracts are checked; GitHub repository must be explicitly mapped by the user.
+- Raw collection does not create fundamental scores or BUY decisions. Five-criterion scores still require verified, sourced, unexpired evidence with an explicit expiry; the displayed score bands are labelled provisional and are not trading thresholds.
+- Added on-demand Long Term source refresh and per-coin source health in the dashboard. Long Term screens do not prepend or expose the Normal wallet balance.
+- App commits: `2dcbb1b98ae82be4204c626025be8c263f494e88`, `091838426eecf800bdcb8fd62bea00f436ad25b4`, `24580d65645b34b2077a03fcec1aa6a6f51fe39d`, `17fa738b5a94b979c0da3f9bb7b4d633530f1035`, `23933d41a2c7ac6c78aa57e32aa4fcc6b9407921`.
+- Test commit: `2d31531f20ab34339684b77d062f4ba35f5e79f9`.
+- Validation remains blocked: GitHub Actions run lookup continues to return no workflow runs or status checks. The new tests and Python compilation have therefore not been executed/verified; no Render deployment or live order has been made.
+
+## Updated remaining work
+- Add official-disclosure evidence intake and independent verification/AI analysis for buyback/burn, unlock completion, utility/adoption and sustainability; avoid scoring any criterion from unsupported assumptions.
+- Implement the protected Long Term reserve funding, allocation configuration (requires the user's Normal/Long Term split), live balance reconciliation and mode-specific capital gates.
+- Implement Long Term entry timing, position sizing, profit exits, thesis-deterioration exits, proceeds return and re-entry lifecycle, initially in Paper Mode.
+- Complete rotation execution only after the fail-closed gate and rotation review pass integrated regression tests; include partial-fill/failed-leg recovery and idempotency.
+- Audit every remaining automatic order route (including new listings) against the central entry and $5 fee-inclusive gross minimum requirements.
+- Run syntax, static regression, unit, Telegram rendering, database migration, Paper Mode end-to-end, source-rate-limit, scanner stall/recovery and Render memory/load tests.
+- Resolve CI execution/visibility before any production deployment. Draft PR #7 remains review-only and must not be merged.
