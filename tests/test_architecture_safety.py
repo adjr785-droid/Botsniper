@@ -304,5 +304,18 @@ class ArchitectureSafetyTests(unittest.TestCase):
         startup = source_of("run_bot")
         self.assertIn("long_term_paper_auto_thread", startup)
 
+
+    def test_long_term_open_paper_position_exit_does_not_depend_on_fundamental_data(self):
+        position = source_of("_long_term_paper_auto_position")
+        self.assertLess(position.index("snapshot=_long_term_paper_market_snapshot"), position.index("assessment=long_term_assessment"))
+        self.assertIn("if pos:", position)
+        self.assertIn("long_term_paper_sell(symbol,reason)", position)
+
+    def test_long_term_auto_signal_uses_fresh_live_ticker_not_only_daily_close(self):
+        market = source_of("_long_term_paper_market_snapshot")
+        self.assertIn("REAL.fetch_ticker(symbol)", market)
+        self.assertIn("now-float(stamp)/1000>120", market)
+        self.assertIn('"price":live_price', market)
+
 if __name__ == "__main__":
     unittest.main()
