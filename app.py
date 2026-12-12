@@ -8900,7 +8900,86 @@ def long_term_collect_public_data(symbol):
             _lt_source_health(sym, "GitHub", False, e); log(f"Long Term GitHub {sym}: {str(e)[:100]}")
     else:
         _lt_source_health(sym, "GitHub", False, "Official GitHub repository not mapped")
+    if collected:
+        try: long_term_ai_assess(sym)
+        except Exception as e: log(f"Long Term AI assessment {sym}: {str(e)[:100]}")
     return collected
+
+def long_term_ai_assess(symbol, force=False):
+    """AI may score only source-backed fields; missing buyback/unlock evidence stays incomplete."""
+    sym = str(symbol or "").upper().replace("-", "/").strip()
+    if "/" not in sym: sym += "/USDT"
+    now = int(time.time())
+    if not (GROQ_KEY or GEMINI_KEY): return {"complete": False, "reason": "AI unavailable"}
+    last = int(float(kv_get("lt_ai_at:" + sym, 0) or 0))
+    if not force and now - last < 86400: return {"complete": False, "reason": "AI refresh interval not reached"}
+    c = conn(True)
+    try:
+        rows = [dict(r) for r in c.execute(
+            """SELECT * FROM long_term_raw_data WHERE symbol=? AND verified=1
+               AND expires_at>? ORDER BY observed_at DESC""", (sym, now))]
+    finally: c.close()
+    if not rows: return {"complete": False, "reason": "No fresh verified source data"}
+    catalog = {}
+    for row in rows:
+        ref = f'{row["source"]}:{row["field"]}'
+        if ref not in catalog:
+            try: value = json.loads(row.get("value_json") or "null")
+            except Exception: value = None
+            catalog[ref] = (row, value)
+    evidence = [{"ref": ref, "source": row["source"], "field": row["field"],
+                 "value": value, "source_url": row["source_url"]}
+                for ref, (row, value) in catalog.items() if value is not None]
+    if not evidence: return {"complete": False, "reason": "Verified sources contain no usable values"}
+    prompt = (
+        "You are a cautious fundamental-data analyst for a long-only spot crypto research system. "
+        "Score five criteria independently from 0 to 20, but use null when the supplied data does not directly support a score. "
+        "Never infer buyback/burn activity from a falling supply number; never infer completed unlocks without explicit unlock evidence. "
+        "Never infer utility/adoption from social followers alone. Use only the supplied evidence catalogue. "
+        "For every non-null score, cite one exact evidence_ref from the catalogue; do not invent sources, values, URLs or project facts. "
+        "RSI and short-term price indicators are NOT fundamental potential criteria. "
+        "Return ONLY JSON in this shape: {\"criteria\":{"
+        "\"buyback_burn\":{\"score\":null,\"evidence_ref\":null,\"rationale\":\"\"},"
+        "\"volume\":{\"score\":null,\"evidence_ref\":null,\"rationale\":\"\"},"
+        "\"completed_unlock_cycle\":{\"score\":null,\"evidence_ref\":null,\"rationale\":\"\"},"
+        "\"utility_adoption\":{\"score\":null,\"evidence_ref\":null,\"rationale\":\"\"},"
+        "\"development_sustainability\":{\"score\":null,\"evidence_ref\":null,\"rationale\":\"\"}}}. "
+        "Each evidence_ref must be exactly one catalogue ref; otherwise use null.\n"
+        f"ASSET: {sym}\nEVIDENCE CATALOGUE: {json.dumps(evidence, ensure_ascii=False, default=str)[:12000]}"
+    )
+    answer = buy_ai(prompt, 30)
+    result = _json_obj(answer)
+    if not isinstance(result, dict) or not isinstance(result.get("criteria"), dict):
+        _lt_source_health(sym, "AI", False, "AI response was not valid criterion JSON")
+        raise ValueError("Long Term AI returned invalid structured evidence")
+    allowed = {
+        "buyback_burn": {"OfficialDisclosure"},
+        "volume": {"Bitget", "CoinGecko"},
+        "completed_unlock_cycle": {"OfficialDisclosure"},
+        "utility_adoption": {"DefiLlama", "CoinGecko"},
+        "development_sustainability": {"GitHub", "CoinGecko"}
+    }
+    stored = []
+    for criterion in LONG_TERM_CRITERIA:
+        item = result["criteria"].get(criterion) or {}
+        score = item.get("score")
+        ref = item.get("evidence_ref")
+        if score is None or ref not in catalog: continue
+        row, value = catalog[ref]
+        if row["source"] not in allowed[criterion] or value is None: continue
+        try: score = float(score)
+        except Exception: continue
+        if not 0 <= score <= 20: continue
+        rationale = str(item.get("rationale") or "").strip()[:500]
+        evidence_text = f'{row["field"]}={value}' + (f'; AI rationale: {rationale}' if rationale else "")
+        long_term_record_observation(sym, criterion, score, evidence_text, row["source"],
+            observed_at=int(row["observed_at"]), verified=True,
+            expires_at=int(row["expires_at"]), source_url=row["source_url"])
+        stored.append(criterion)
+    kv_set("lt_ai_at:" + sym, now)
+    _lt_source_health(sym, "AI", True)
+    return {"complete": len(stored) == len(LONG_TERM_CRITERIA), "stored": stored,
+            "missing": [x for x in LONG_TERM_CRITERIA if x not in stored]}
 
 def long_term_refresh_all():
     c = conn(True)
