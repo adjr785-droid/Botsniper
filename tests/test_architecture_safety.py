@@ -305,11 +305,19 @@ class ArchitectureSafetyTests(unittest.TestCase):
         self.assertIn("long_term_paper_auto_thread", startup)
 
 
-    def test_long_term_open_paper_position_exit_does_not_depend_on_fundamental_data(self):
+    def test_long_term_open_paper_position_exit_does_not_depend_on_fundamental_or_daily_history(self):
         position = source_of("_long_term_paper_auto_position")
-        self.assertLess(position.index("snapshot=_long_term_paper_market_snapshot"), position.index("assessment=long_term_assessment"))
         self.assertIn("if pos:", position)
+        self.assertLess(position.index("if pos:"), position.index("assessment=long_term_assessment"))
+        self.assertLess(position.index("if pos:"), position.index("snapshot=_long_term_paper_market_snapshot"))
+        self.assertIn("_long_term_paper_live_price(symbol)", position)
         self.assertIn("long_term_paper_sell(symbol,reason)", position)
+
+    def test_long_term_live_price_exit_requires_fresh_quote_not_daily_candles(self):
+        live = source_of("_long_term_paper_live_price")
+        self.assertIn("REAL.fetch_ticker(symbol)", live)
+        self.assertIn("now-float(stamp)/1000>120", live)
+        self.assertNotIn("fetch_ohlcv", live)
 
     def test_long_term_auto_signal_uses_fresh_live_ticker_not_only_daily_close(self):
         market = source_of("_long_term_paper_market_snapshot")
