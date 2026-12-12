@@ -1369,11 +1369,15 @@ def set_paper(on):
             STATE["last_stop_check"] = 0
             STATE["live_stop_gate"] = bool(get_positions())
             daily_row()
-            if get_positions():
-                verify_stops()
-                if STATE.get("live_stop_gate"):
-                    send_alert("🚨 LIVE BUY LOCK: one or more tracked live positions do not yet have a verified exchange stop. Existing positions remain monitored; new buys are blocked until protection is verified.", layer="alert")
-            return True, "⚠️ LIVE MODE ON · real orders enabled. Aggregate live buys are capped at 10% of available USDT capital across all open bot-tracked positions. Existing wallet coins are not auto-adopted or sold."
+            adopted_before = {p["symbol"] for p in get_positions()}
+            if ADOPT_UNTRACKED and not SELL_LEFTOVERS:
+                adopt_untracked()
+            verify_stops()
+            if STATE.get("live_stop_gate"):
+                send_alert("🚨 LIVE BUY LOCK: one or more tracked live positions do not yet have a verified exchange stop. Existing positions remain monitored; new buys are blocked until protection is verified.", layer="alert")
+            adopted_now = [p["symbol"] for p in get_positions() if p["symbol"] not in adopted_before]
+            note = (" Existing wallet coins were adopted for stop/trailing management: " + ", ".join(adopted_now) + ".") if adopted_now else ""
+            return True, "⚠️ LIVE MODE ON · real orders enabled. Aggregate live buys are capped at 10% of available USDT capital across all open bot-tracked positions." + note
         if not PAPER["on"]:
             if get_positions():
                 return False, "⛔ Cannot switch to Paper while tracked live positions remain open. Close them and verify the live stop orders first."
@@ -4408,14 +4412,41 @@ def lock_protected_reserve():
 
 
 def holdings_text():
-    """Minimal live Holdings display: coin, quantity, USDT value and verdict only."""
-    try: bal = REAL.fetch_balance()
-    except Exception as e: return f"❌ Could not read the live Bitget account: {str(e)[:120]}"
-    coins = held_coins(bal, min_value=1.0)
-    if not coins: return "No eligible coin holdings above 1 USDT."
-    with CtxPool(max_workers=min(8, len(coins))) as pool:
-        verdicts = list(pool.map(lambda c: position_advice(c[0]), coins))
-    lines = []
+    """Live spot holdings summary followed by one three-line record per eligible coin."""
+    try:
+        bal = REAL.fetch_balance() or {}
+        totals, free = bal.get("total") or {}, bal.get("free") or {}
+        coins = held_coins(bal, min_value=0.0)
+        free_usdt = max(0.0, float(free.get("USDT", 0) or 0))
+        total_usdt = max(0.0, float(totals.get("USDT", free_usdt) or 0))
+        coin_value = sum(float(amount) * float(price) for _, _, amount, price in coins)
+        total_live = total_usdt + coin_value
+        open_pnl = 0.0
+        tracked = {p["symbol"]: p for p in get_positions()}
+        for sym, _, amount, price in coins:
+            p = tracked.get(sym)
+            if p:
+                open_pnl += (float(price) - float(p.get("entry_price") or price)) * min(float(amount), float(p.get("quantity") or 0))
+        rate = _NGN.get("r")
+        sentiment = str((STATE.get("market_regime") or {}).get("label") or "Neutral")
+    except Exception as e:
+        return f"❌ Could not read the live Bitget account: {str(e)[:120]}"
+    try:
+        verdicts = list(CtxPool(max_workers=min(8, len(coins))).map(lambda c: position_advice(c[0]), coins)) if coins else []
+    except Exception as e:
+        log(f"holdings verdicts: {str(e)[:100]}")
+        verdicts = [("MONITOR", None)] * len(coins)
+    stamp = time.strftime("%d/%m/%Y %H:%M", time.localtime())
+    lines = [
+        f"HOLDINGS | {sentiment} | {stamp}",
+        "────────────────────────────",
+        f"Total Live Balance: {total_live:,.2f} USDT",
+        "",
+        f"Coin: {coin_value:,.2f} USDT       Free: {free_usdt:,.2f} USDT",
+        f"PnL: {open_pnl:+,.2f} USDT",
+        f"Exchange rate: ₦{float(rate):,.2f} / USDT" if rate else "Exchange rate: unavailable",
+        "────────────────────────────"
+    ]
     for (sym, coin, amount, price), (verdict, _advice_rsi) in zip(coins, verdicts):
         lines.extend([
             f"{coin:<12} {amount:.8g}",
@@ -4423,6 +4454,7 @@ def holdings_text():
             f"             {verdict}",
             ""
         ])
+    if not coins: lines.append("No eligible coin holdings above 1 USDT.")
     return "\n".join(lines).rstrip()
 _ENTRY_TIMING_CACHE = {}
 
@@ -8219,7 +8251,7 @@ def _run_cmd_bg(text, mid=None, request_gen=None):
             _bg(restore_layers)
 
 def _run_cb_bg(data, mid, cbid=None, request_gen=None):
-    if cbid: _bg(tg_api, "answerCallbackQuery", {"callback_query_id": cbid}, True)   # stops the spinner at once, in parallel with the work
+    if cbid: _bg(tg_api, "answerCallbackQuery", {"callback_query_id": cbid}, True)
     request_gen = STATE.get("cancel_gen", 0) if request_gen is None else request_gen
     if request_gen != STATE.get("cancel_gen", 0): return  # stale button press cannot overwrite a newer screen
     _L.ctx = "out"; _L.gen = request_gen
@@ -8261,8 +8293,11 @@ def listen_telegram():
                     chat_id = str(cb_message.get("chat", {}).get("id", ""))
                     sender_id = str((cb.get("from") or {}).get("id", ""))
                     if chat_id == TG_CHAT_ID and _telegram_sender_allowed(sender_id):
+                        # Acknowledge the tap before starting exchange/AI work so Telegram does not leave the button spinning.
+                        _bg(tg_api, "answerCallbackQuery", {"callback_query_id": cb["id"]}, True)
                         request_gen = _new_ui_generation()
-                        threading.Thread(target=_run_cb_bg, args=(cb.get("data", ""), cb_message.get("message_id"), cb["id"], request_gen), daemon=True).start()
+                        log(f"Telegram button received: {str(cb.get('data', ''))[:48]}")
+                        threading.Thread(target=_run_cb_bg, args=(cb.get("data", ""), cb_message.get("message_id"), None, request_gen), daemon=True).start()
                     continue
                 m = upd.get("message") or {}
                 if str(m.get("chat", {}).get("id", "")) != TG_CHAT_ID: continue
@@ -8509,11 +8544,13 @@ def run_bot():
     daily_row()
     if not DB_PERSISTENT and not gh_on():
         send_alert("⚠️ DATABASE STORAGE WARNING: configure a Render persistent disk and set RENDER_DISK_PATH=/var/data (or DB_PATH=/var/data/sniper.db); otherwise deploy/restart can erase positions, PnL and safety state.", layer="alert")
-    if PAPER["on"]:
-        if SELL_LEFTOVERS: sell_existing_coins()
-        elif ADOPT_UNTRACKED: adopt_untracked()
-    else:
-        log("LIVE startup: existing untracked wallet coins are left untouched; only bot-tracked live positions are managed.")
+    if SELL_LEFTOVERS:
+        if PAPER["on"]: sell_existing_coins()
+        else: log("LIVE startup: SELL_LEFTOVERS is enabled; existing untracked wallet assets are not sold or adopted.")
+    elif ADOPT_UNTRACKED:
+        adopt_untracked()
+    if not PAPER["on"]:
+        verify_stops()
     if STARTUP_CLEAN:
         try: sweep_chat()
         except Exception as e: log(f"startup sweep err {e}")
