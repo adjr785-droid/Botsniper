@@ -1,5 +1,6 @@
 import ast
 import math
+import queue
 import threading
 import time
 import types
@@ -77,6 +78,28 @@ class EntrySafetyTests(unittest.TestCase):
         fn = load_function("open_new_token", ns)
         with self.assertRaisesRegex(ValueError, "six-stage qualification"):
             fn("ABC/USDT", 5.0, auto=True)
+
+class TelegramQueueTests(unittest.TestCase):
+    def test_newest_pending_action_replaces_older_queued_action(self):
+        pending = queue.Queue(maxsize=1)
+        pending.put((lambda: None, ()))
+        class AliveWorker:
+            def is_alive(self):
+                return True
+        ns = {
+            "queue": queue,
+            "threading": threading,
+            "_TG_TASK_QUEUE": pending,
+            "_TG_TASK_LOCK": threading.Lock(),
+            "_TG_TASK_THREAD": AliveWorker(),
+            "log": lambda *_: None,
+        }
+        latest = lambda value: value
+        self.assertTrue(load_function("_queue_tg_task", ns)(latest, "latest"))
+        fn, args = pending.get_nowait()
+        self.assertIs(fn, latest)
+        self.assertEqual(args, ("latest",))
+        pending.task_done()
 
 class ScannerIsolationTests(unittest.TestCase):
     def test_one_failed_stage_does_not_skip_later_stages(self):
