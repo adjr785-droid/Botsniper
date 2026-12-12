@@ -7202,7 +7202,7 @@ def qualification_stages(sym, force=False):
         volx=(vols[-1]/(sum(vols[-13:-1])/12)) if len(vols)>=13 and sum(vols[-13:-1])>0 else 0
         s3=bool(volume24>=QUAL_MIN_VOLUME_USDT and volx>=1.0)
         stages.append((3,s3,f"24H volume ${volume24:,.0f}; 1H volume x{volx:.2f}"))
-        # 4. Entry structure: stop 0.6-8%, with at least 1.5:1 reward/risk after estimated costs.
+        # 4. Entry structure: risk/reward plus completed 15m entry confirmation.
         atr=_atr(o1,14) if len(o1)>=25 else None
         support=min(float(z[3]) for z in o1[-20:]) if len(o1)>=20 else 0
         stop=min(price-1.5*atr, support-0.25*atr) if atr and atr>0 and support>0 else 0
@@ -7231,7 +7231,7 @@ def qualification_stages(sym, force=False):
         strong=bool(all(x[1] for x in stages) and change24>=0.2 and ch1>=0.2 and ch4>=0.2 and chd>=0.2
                     and volume24>=QUAL_MIN_VOLUME_USDT*1.2 and volx>=1.2 and rr>=QUAL_MIN_RR*1.2
                     and rsi is not None and 55<=rsi<=65)
-        data_ready=bool(price>0 and len(c1)>=25 and len(c4)>=10 and len(cd)>=2 and t.get("percentage") is not None and t.get("quoteVolume") is not None)
+        data_ready=bool(price>0 and len(c1)>=25 and len(c4)>=10 and len(cd)>=2 and len(c15)>=4 and t.get("percentage") is not None and t.get("quoteVolume") is not None)
         out.update(passed=all(x[1] for x in stages), data_ready=data_ready, stages=stages, price=price, ma5=m5, ma10=m10, stop=stop,
                    stop_pct=stop_pct, target=resistance if resistance>price else 0, rr=rr, strong=strong,
                    rsi=rsi, volume=volume24, volx=volx, change24=change24,
