@@ -8278,6 +8278,8 @@ def _handle_callback(data, mid, use):
         STATE["ui_mode"] = "normal"
         show(normal_menu_text(), normal_menu_kb(), None, use); return
     if data == "mode:longterm":
+        for pending in ("await_long_term_mark", "await_long_term_paper_buy", "await_long_term_paper_sell"):
+            STATE.pop(pending, None)
         STATE["ui_mode"] = "longterm"
         show(long_term_dashboard_text(), long_term_menu_kb(), None, use); return
     if data == "lt:refresh":
@@ -9364,7 +9366,7 @@ def long_term_paper_wallet_text():
              "No real funds are held, transferred or traded."]
     for pos in wallet["open_positions"]:
         lines.append(f"{pos['symbol']}: {float(pos['quantity']):.8g} · cost {float(pos['invested_usdt']):.2f} USDT")
-    return "\\n".join(lines)
+    return "\n".join(lines)
 
 def long_term_dashboard_text():
     c = conn(True)
