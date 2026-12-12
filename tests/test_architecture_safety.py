@@ -511,3 +511,95 @@ class RotationExecutionSimulationTests(unittest.TestCase):
         self.ns["auto_rotation_execute_pass"]()
         self.assertEqual(self._status(rid2), "SKIPPED_NOT_BOT_MANAGED")
         self.assertFalse(any(e[0] in ("sell", "buy") for e in self.events))
+
+
+class RotationReplacementBuySimulationTests(unittest.TestCase):
+    """Exercise the replacement-buy risk/fill/stop path with a fully mocked exchange adapter."""
+
+    def setUp(self):
+        import threading
+        import math
+        self.positions = []
+        self.orders = []
+        self.alerts = []
+        self.stop_ok = True
+        self.qualification_ok = True
+        self.strong = True
+        self.budget = 10.0
+        self.gate_routes = []
+        class Exchange:
+            def fetch_balance(inner):
+                return {"free": {"USDT": 100.0}}
+        self.ns = {
+            "math": math, "EXEC_LOCK": threading.RLock(), "DCA_MIN_STOP_PCT": 2.0,
+            "qualification_gate": self._qualification_gate,
+            "qualification_stages": lambda *a, **k: {
+                "passed": True, "strong": self.strong, "price": 100.0, "stop": 95.0},
+            "automatic_buy_guard": lambda sym, route: self.gate_routes.append((sym, route)) or True,
+            "exchange": Exchange(), "risk_position_budget": lambda *a: self.budget,
+            "equity": lambda: 100.0, "INITIAL_ENTRY_RISK_PCT": 1.0,
+            "default_trade_budget": lambda free, budget, reserve: min(free, budget),
+            "bot_reserve_room": lambda free: free, "MIN_TRADE_USDT": 5.0,
+            "place_market_buy": self._place_buy,
+            "fill_info": lambda order, sym, fallback: (100.2, 0.05, 0.001),
+            "order_fee_usdt": lambda *a, **k: (0.01, False),
+            "add_position": self._add_position,
+            "get_positions": lambda: [dict(p) for p in self.positions],
+            "ensure_stop": lambda pos: self.stop_ok,
+            "PAPER": {"on": False}, "STATE": {},
+            "send_alert": lambda msg, **kw: self.alerts.append(msg),
+            "_spent": lambda order, spend: spend,
+            "TRAIL_PCT": 8.0,
+        }
+        node = next(n for n in FUNCTIONS.values()
+                    if isinstance(n, ast.FunctionDef) and n.name == "_rotation_buy_replacement")
+        module = ast.Module(body=[node], type_ignores=[])
+        exec(compile(module, "<rotation-buy-simulation>", "exec"), self.ns)
+
+    def _qualification_gate(self, symbol, stage):
+        return (self.qualification_ok, "simulated qualification result")
+
+    def _place_buy(self, symbol, spend, **kwargs):
+        self.orders.append((symbol, spend, kwargs))
+        return {"id": "SIM-BUY-1", "status": "closed"}
+
+    def _add_position(self, symbol, price, qty, stop, **kwargs):
+        self.positions.append({"symbol": symbol, "entry_price": price,
+                               "quantity": qty, "stop_loss": stop, "kind": kwargs.get("kind")})
+
+    def test_replacement_buy_uses_risk_budget_shared_guard_and_verified_stop(self):
+        result = self.ns["_rotation_buy_replacement"]("NEW/USDT")
+        self.assertTrue(result)
+        self.assertEqual(len(self.orders), 1)
+        self.assertEqual(self.orders[0][2]["automatic_route"], "rotation")
+        self.assertEqual(self.gate_routes, [("NEW/USDT", "rotation")])
+        self.assertEqual(self.positions[0]["kind"], "rotation")
+        self.assertAlmostEqual(self.positions[0]["stop_loss"], 95.19, places=2)
+
+    def test_replacement_buy_below_fee_inclusive_minimum_is_blocked(self):
+        self.budget = 4.99
+        with self.assertRaisesRegex(RuntimeError, "fee-inclusive"):
+            self.ns["_rotation_buy_replacement"]("NEW/USDT")
+        self.assertEqual(self.orders, [])
+        self.assertEqual(self.positions, [])
+
+    def test_unverified_exchange_stop_locks_further_live_automatic_buys(self):
+        self.stop_ok = False
+        with self.assertRaisesRegex(RuntimeError, "protective exchange stop"):
+            self.ns["_rotation_buy_replacement"]("NEW/USDT")
+        self.assertTrue(self.ns["STATE"]["live_stop_gate"])
+        self.assertEqual(len(self.orders), 1)
+        self.assertTrue(any("NOT verified" in msg for msg in self.alerts))
+
+    def test_replacement_qualification_failure_prevents_order_submission(self):
+        self.qualification_ok = False
+        with self.assertRaisesRegex(RuntimeError, "BUY verdict"):
+            self.ns["_rotation_buy_replacement"]("NEW/USDT")
+        self.assertEqual(self.orders, [])
+
+    def test_invalid_wide_stop_is_rejected_before_buy(self):
+        self.ns["qualification_stages"] = lambda *a, **k: {
+            "passed": True, "strong": True, "price": 100.0, "stop": 90.0}
+        with self.assertRaisesRegex(RuntimeError, "outside the approved"):
+            self.ns["_rotation_buy_replacement"]("NEW/USDT")
+        self.assertEqual(self.orders, [])
