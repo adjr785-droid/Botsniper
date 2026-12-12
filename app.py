@@ -8956,8 +8956,9 @@ def auto_rotation_execute_pass():
                 return
             try:
                 timing = entry_timing(held_sym, None, force=True)
-                if any(timing.get(k) is None for k in ("price", "rsi", "ma5", "ma10", "change24")):
-                    raise RuntimeError("held coin data is incomplete")
+                if not isinstance(timing, dict) or any(timing.get(k) is None for k in ("price", "rsi", "ma5", "ma10", "change24")):
+                    _rotation_set_status(review_id, "SKIPPED_INCOMPLETE_DATA", "Held coin market data is missing or incomplete; no order was submitted")
+                    return
                 verdict = str(coin_verdict(timing, timing.get("change24"))[0] or "").upper()
                 if verdict not in ("WATCH", "SELL", "STRONG SELL"):
                     _rotation_set_status(review_id, "SKIPPED_HELD_RECOVERED", f"Held coin no longer below BUY; current verdict {verdict or 'UNKNOWN'}")
@@ -8970,7 +8971,11 @@ def auto_rotation_execute_pass():
                 if not trading_allowed() or STATE.get("live_stop_gate"):
                     _rotation_set_status(review_id, "SKIPPED_SAFETY_LOCK", "Trading permission or verified-stop safety lock changed")
                     return
-                _rotation_set_status(review_id, "SELLING", "Final checks passed; sell leg is being submitted")
+            except Exception as e:
+                _rotation_set_status(review_id, "SKIPPED_INCOMPLETE_DATA", "Pre-sell validation failed; no order was submitted: " + str(e)[:250])
+                return
+            _rotation_set_status(review_id, "SELLING", "Final checks passed; sell leg is being submitted")
+            try:
                 exit_position(held, float(timing["price"]), "AUTO ROTATION")
                 still_held = next((p for p in get_positions() if p.get("symbol") == held_sym), None)
                 if still_held:
