@@ -7669,9 +7669,12 @@ def query_verdict(mid=None):
         blocks = []
         for verdict,b,price,pct,why,vol in classified:
             rv = rsi_map.get(b)
+            price_text = _px(float(price)) if price is not None and float(price) > 0 else "N/A"
+            rsi_text = f"{float(rv):.1f}" if rv is not None else "N/A"
             blocks.append(
-                f"🪙 {b} · {float(pct or 0):+.2f}%\n"
-                f"Price: {('
+                f"🪙 {b} · 24H {float(pct or 0):+.2f}% · Price {price_text} · RSI {rsi_text} · {verdict}\\n"
+                f"{str(why or '')[:160]}"
+            )
         txt=(f"🧭 VERDICT · {len(classified)} coins\n"
              f"Six-stage scan: {len(scanned)} of {len(liquid)} liquidity-qualified coins checked; lower-volume coins fail Stage 3.\n"
              "Sorted: STRONG BUY → BUY → WATCH → SELL → STRONG SELL → KNIFE\n\n"
