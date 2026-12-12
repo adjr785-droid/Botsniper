@@ -8236,7 +8236,17 @@ def _handle_callback(data, mid, use):
         STATE["ui_mode"] = "longterm"
         show(long_term_dashboard_text(), long_term_menu_kb(), None, use); return
     if data == "lt:refresh":
-        show(long_term_dashboard_text(), long_term_menu_kb(), None, use); return
+        show("🌱 LONG TERM\nRefreshing mapped public data sources. This does not authorise any trade…",
+             long_term_menu_kb(), None, use)
+        def _lt_refresh_bg():
+            try:
+                long_term_refresh_all()
+                show(long_term_dashboard_text(), long_term_menu_kb())
+            except Exception as e:
+                log(f"Long Term refresh: {str(e)[:120]}")
+                send_alert(f"⚠️ Long Term data refresh incomplete: {str(e)[:120]}", layer="alert")
+        threading.Thread(target=_lt_refresh_bg, daemon=True).start()
+        return
     if data == "lt:mark":
         STATE["await_long_term_mark"] = time.time()
         show("🌱 MARK LONG TERM COIN\nSend: SYMBOL | chain | contract address | CoinGecko ID | DefiLlama slug | GitHub owner/repo. Unknown fields may be left blank. Example: SOL | solana | | solana | solana | solana-labs/solana. This only adds it to research; it does not buy or allocate funds.", inline([[("Cancel", "mode:longterm")]]), None, use); return
@@ -8892,18 +8902,24 @@ def long_term_collect_public_data(symbol):
         _lt_source_health(sym, "GitHub", False, "Official GitHub repository not mapped")
     return collected
 
+def long_term_refresh_all():
+    c = conn(True)
+    try: rows = [r["symbol"] for r in c.execute("SELECT symbol FROM long_term_coins ORDER BY marked_at")]
+    finally: c.close()
+    results = {}
+    for sym in rows:
+        try: results[sym] = long_term_collect_public_data(sym)
+        except Exception as e:
+            results[sym] = []
+            log(f"Long Term collector {sym}: {str(e)[:100]}")
+        time.sleep(3)
+    return results
+
 def long_term_collect_loop():
     """Low-frequency public-data refresh; no source data directly creates a BUY score."""
     time.sleep(45)
     while True:
-        try:
-            c = conn(True)
-            rows = [r["symbol"] for r in c.execute("SELECT symbol FROM long_term_coins ORDER BY marked_at")]
-            c.close()
-            for sym in rows:
-                try: long_term_collect_public_data(sym)
-                except Exception as e: log(f"Long Term collector {sym}: {str(e)[:100]}")
-                time.sleep(3)
+        try: long_term_refresh_all()
         except Exception as e: log(f"Long Term collector loop: {str(e)[:120]}")
         threading.Event().wait(LONG_TERM_DATA_REFRESH_SECONDS)
 
@@ -8919,6 +8935,7 @@ LONG_TERM_CRITERION_LABELS = {
     "utility_adoption": "Utility and adoption",
     "development_sustainability": "Development and sustainability"
 }
+# Provisional display bands only; they are not entry/exit thresholds until explicitly approved.
 LONG_TERM_SCORE_BANDS = (
     (80, "EXCELLENT"), (65, "STRONG"), (50, "CAUTION"),
     (35, "WEAK"), (20, "CRITICAL"), (0, "POTENTIAL LOST")
@@ -8959,6 +8976,13 @@ def long_term_record_observation(symbol, criterion, score, evidence, source, obs
     if score is not None and not 0 <= float(score) <= 20: raise ValueError("Criterion score must be between 0 and 20")
     evidence, source = str(evidence or "").strip(), str(source or "").strip()
     if not evidence or not source: raise ValueError("Evidence and source are mandatory")
+    if verified and not str(source_url or "").strip():
+        raise ValueError("Verified evidence must include its source URL")
+    c0 = conn(True)
+    try:
+        marked = c0.execute("SELECT 1 FROM long_term_coins WHERE symbol=?", (sym,)).fetchone()
+    finally: c0.close()
+    if not marked: raise ValueError("Mark the coin in Long Term before recording its evidence")
     observed = int(observed_at or time.time())
     expiry = int(expires_at) if expires_at is not None else None
     c = conn(True)
@@ -9005,7 +9029,7 @@ def long_term_assessment(symbol, now=None):
         return {"symbol": sym, "complete": False, "score": None, "status": "INCOMPLETE", "criteria": criteria}
     total = sum(scores)
     status = next(label for floor, label in LONG_TERM_SCORE_BANDS if total >= floor)
-    return {"symbol": sym, "complete": True, "score": round(total, 1), "status": status, "criteria": criteria}
+    return {"symbol": sym, "complete": True, "score": round(total, 1), "status": "PROVISIONAL " + status, "criteria": criteria}
 
 def long_term_reserve_balance():
     """Ledger balance only; no funds are assigned until an explicit reserve-funding action is implemented."""
