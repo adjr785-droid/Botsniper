@@ -4408,54 +4408,22 @@ def lock_protected_reserve():
 
 
 def holdings_text():
-    """Compact live-wallet overview; detailed indicators remain available through individual coin search."""
+    """Minimal live Holdings display: coin, quantity, USDT value and verdict only."""
     try: bal = REAL.fetch_balance()
     except Exception as e: return f"❌ Could not read the live Bitget account: {str(e)[:120]}"
-    free = float((bal.get('free') or {}).get('USDT', 0) or 0)
-    total_usdt = float((bal.get('total') or {}).get('USDT', free) or 0)
     coins = held_coins(bal, min_value=1.0)
-    dust_value = sum(amount * price for _, _, amount, price in held_coins(bal, min_value=0.0) if amount * price < 1.0)
-    coins_val = sum(amount * price for _, _, amount, price in coins) + dust_value
-    total_spot = total_usdt + coins_val
-    d = daily_row(); rate = ngn_rate()
-    lines = [
-        f"💰 TOTAL LIVE SPOT BALANCE: ${total_spot:,.2f}{_ngn(total_spot, rate)}",
-        f"💼 HOLDINGS · {_market_sentiment_label()}",
-        "COIN       24H      VALUE      QUALITY / VERDICT",
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    ]
-    if coins:
-        with CtxPool(max_workers=min(8, len(coins))) as pool:
-            verdicts = list(pool.map(lambda c: position_advice(c[0]), coins))
-        try: ticker_map = tickers_cached()
-        except Exception as e:
-            log(f"holdings ticker summary: {str(e)[:70]}"); ticker_map = {}
-        for (sym, coin, amount, price), (verdict, _advice_rsi) in zip(coins, verdicts):
-            value = amount * price
-            ticker = ticker_map.get(sym) or {}
-            change = ticker.get("percentage")
-            change_text = f"{float(change):+.1f}%" if change is not None else "N/A"
-            quality = "Strong" if str(verdict).upper().startswith("BUY") else "Weak" if str(verdict).upper().startswith("SELL") else "Good"
-            icon = "🟢" if str(verdict).upper().startswith("BUY") else "🔴" if str(verdict).upper().startswith("SELL") else "⚪"
-            lines.append(f"{coin:<10} {change_text:>7}  ${value:>8,.2f}  {quality} · {icon} {verdict}")
-    else:
-        lines.append("No eligible coin holdings above $1.")
-    lines += [
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
-        f"USDT: ${total_usdt:,.2f} total · ${free:,.2f} free",
-        f"Other coins: ${coins_val:,.2f}",
-        f"Today's PnL: {d['pnl']:+,.2f} USDT" if not PAPER["on"] else f"Paper PnL (separate): {d['pnl']:+,.2f} USDT",
-        "Detailed RSI, MA5/MA10, ATH/ATL and entry/stop data: use individual coin search."
-    ]
-    if PAPER["on"]: lines.append("📝 Paper trading is separate · live wallet view is read-only")
-    monitor_at = STATE.get("live_inventory_at")
-    if monitor_at: lines.append(f"Wallet monitor updated {int(time.time() - monitor_at)}s ago")
-    if rate: lines.append(f"Rate: $1 = ₦{rate:,.0f}")
-    try:
-        stocks = [f"{c} {float(a):.6g}" for c, a in (bal.get('total') or {}).items() if a and float(a) > 0 and is_stock_token(c)]
-        if stocks: lines.append("⚠️ Stock tokens ignored by bot: " + ", ".join(stocks[:6]))
-    except Exception as e: log(f"holdings stock-token summary: {str(e)[:70]}")
-    return "\n".join(lines)
+    if not coins: return "No eligible coin holdings above 1 USDT."
+    with CtxPool(max_workers=min(8, len(coins))) as pool:
+        verdicts = list(pool.map(lambda c: position_advice(c[0]), coins))
+    lines = []
+    for (sym, coin, amount, price), (verdict, _advice_rsi) in zip(coins, verdicts):
+        lines.extend([
+            f"{coin:<12} {amount:.8g}",
+            f"             {amount * price:,.2f} USDT",
+            f"             {verdict}",
+            ""
+        ])
+    return "\n".join(lines).rstrip()
 _ENTRY_TIMING_CACHE = {}
 
 def entry_timing(sym, ticker=None, force=False):
