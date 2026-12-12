@@ -399,7 +399,7 @@ class RotationExecutionSimulationTests(unittest.TestCase):
             "conn": self._connect,
             "EXEC_LOCK": threading.RLock(), "STATE": {}, "STABLES": {"USDT", "USDC", "DAI"},
             "trading_allowed": lambda: self.trading,
-            "get_positions": lambda: self.positions,
+            "get_positions": lambda: [dict(p) for p in self.positions],
             "entry_timing": lambda *a, **k: {"price": 8.0, "rsi": 30.0, "ma5": 9.0,
                                                "ma10": 9.5, "change24": -5.0},
             "coin_verdict": lambda *a, **k: ("SELL", "simulated deterioration"),
@@ -456,7 +456,8 @@ class RotationExecutionSimulationTests(unittest.TestCase):
         if self.sell_mode == "full":
             self.positions[:] = [p for p in self.positions if p["symbol"] != position["symbol"]]
         elif self.sell_mode == "partial":
-            position["quantity"] = 1.0
+            tracked = next(p for p in self.positions if p["symbol"] == position["symbol"])
+            tracked["quantity"] = 1.0
 
     def _buy(self, symbol):
         self.events.append(("buy", symbol))
