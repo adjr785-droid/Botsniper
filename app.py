@@ -5317,8 +5317,8 @@ def health_scores():
         else: details.append("database integrity check failed")
     except Exception: details.append("database health unknown")
     scan_limit = max(900, SCAN_SECONDS * 3)
-    if STATE.get("scan_running") or (STATE.get("scan_finished") and now - STATE.get("scan_finished", 0) <= scan_limit): bot += 15
-    else: details.append("scanner overdue")
+    if not STATE.get("scan_stale") and (STATE.get("scan_running") or (STATE.get("scan_finished") and now - STATE.get("scan_finished", 0) <= scan_limit)): bot += 15
+    else: details.append("scanner stalled or overdue" if STATE.get("scan_stale") else "scanner overdue")
     if not STATE.get("breaker") and len([t for t in STATE.get("errors", []) if now - t < 600]) < max(3, BREAKER_ERRORS // 2): bot += 15
     else: details.append("error rate or circuit breaker elevated")
     au = STATE.get("audit") or {}
