@@ -2803,7 +2803,25 @@ def replace_stop_safely(sym, qty, price):
         return _replace_stop_safely_locked(sym, qty, price)
 
 def _replace_stop_safely_locked(sym, qty, price):
-    """Install and verify the replacement stop before cancelling any existing protection."""
+    """Install and verify a replacement only when wallet quantity matches the bot-managed amount."""
+    try:
+        coin = str(sym).split("/")[0].split(":")[0].upper()
+        requested_qty = float(qty)
+        totals = exchange.fetch_balance().get("total")
+        wallet_qty = float((totals or {}).get(coin, 0) or 0)
+        if (not math.isfinite(requested_qty) or requested_qty <= 0 or
+                not math.isfinite(wallet_qty) or wallet_qty < 0):
+            raise ValueError("invalid wallet or requested quantity")
+        tolerance = max(1e-12, requested_qty * QTY_DRIFT_PCT / 100.0)
+        if abs(wallet_qty - requested_qty) > tolerance:
+            _alert_throttled("stop-ownership:" + sym,
+                f"🚨 STOP REPLACEMENT BLOCKED {sym}: wallet quantity {wallet_qty:.8g} does not match tracked bot quantity {requested_qty:.8g}; existing exchange orders will not be cancelled or resized. Resolve manual/adopted holdings first.", every=300)
+            return False
+    except Exception as e:
+        log(f"stop replacement ownership check failed for {sym}: {str(e)[:120]}")
+        _alert_throttled("stop-ownership-unreadable:" + sym,
+            f"🚨 STOP REPLACEMENT BLOCKED {sym}: wallet quantity could not be verified; existing exchange orders remain untouched.", every=300)
+        return False
     new_id = place_stop(sym, qty, price)
     if not new_id:
         return False
