@@ -4428,7 +4428,7 @@ def holdings_text():
             if p:
                 open_pnl += (float(price) - float(p.get("entry_price") or price)) * min(float(amount), float(p.get("quantity") or 0))
         rate = _NGN.get("r")
-        sentiment = str((STATE.get("market_regime") or {}).get("label") or "Neutral")
+        sentiment = str((STATE.get("market_regime") or {}).get("name") or "Neutral").replace("_", " ").title()
     except Exception as e:
         return f"❌ Could not read the live Bitget account: {str(e)[:120]}"
     try:
