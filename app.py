@@ -6832,7 +6832,7 @@ def _find_base(q):
     return None, near
 
 # ---------------- TYPE-A-QUESTION MARKET QUERIES ----------------
-# Type "gainers", "losers", "looking good", "early entry", "late entry", "overbought", "oversold", "neutral", "volume" (add a number for more rows, e.g. "gainers 12").
+# Type "looking good", "early entry", "late entry", "overbought", "oversold", "neutral", "volume".
 QUERY_HELP = ("🧭 QUERY\n"
               "1. Coin All — all catalogued Bitget spot USDT coins, sorted by 24H change.\n"
               "2. Verdict — six-stage verdicts, strongest BUY first.\n"
@@ -6840,7 +6840,7 @@ QUERY_HELP = ("🧭 QUERY\n"
               "4. Individual Coin Analysis — Price, RSI, MA5 and MA10.\n"
               "Market cap is fetched separately from CoinGecko and displayed in compact USD units when a verified match is available; unavailable values are shown as N/A.")
 _Q_LABEL = {"coin_all": "Coin All", "verdict": "Verdict", "verdict_buy": "Verdict Buy", "individual": "Individual Coin Analysis",
-            "help": "Query help", "gainers": "Gainers", "losers": "Losers", "good": "Tokens looking good", "early": "Early entries",
+            "help": "Query help", "good": "Tokens looking good", "early": "Early entries",
             "late": "Late entries", "neutral": "Neutral tokens", "overbought": "Overbought tokens", "oversold": "Oversold tokens",
             "volume": "Most traded", "filter": "RSI and volume filter"}
 
@@ -7039,10 +7039,7 @@ def coins_text():
     else: L.append("No confirmed dormant-token revival yet; stored hourly and Bitget daily history are checked.")
     raw = [r for r in _CAT["raw"] if r[1] is not None and r[2] >= TOKEN_MIN_VOL]
     in_bot = {r[0] for r in _CAT["rows"]}
-    top_b = sorted(raw, key=lambda r: -r[1])[:5]; top_m = sorted([r for r in _CAT["rows"] if r[1] is not None], key=lambda r: -r[1])[:5]
-    L.append("\nBitget top gainers: " + ", ".join(f"{b} {p:+.0f}%" + (f" ✗{_WHY_SHORT.get(w, w)}" if w else ("" if b in in_bot else " ⚠missing")) for b, p, v, w in top_b))
-    L.append("Bot top gainers:     " + ", ".join(f"{r[0]} {r[1]:+.0f}%" for r in top_m))
-    L.append("✗ = the bot excludes it, with the reason. ⚠missing = should be in the bot list but is not")
+    stk = sorted(r[0] for r in _CAT["raw"] if r[3] == "tokenized stock / ETF" and r[2] >= TOKEN_MIN_VOL)
     stk = sorted(r[0] for r in _CAT["raw"] if r[3] == "tokenized stock / ETF" and r[2] >= TOKEN_MIN_VOL)
     if stk: L.append(f"\nStock tokens skipped ({len(stk)}): " + ", ".join(stk[:40]) + (" …" if len(stk) > 40 else "") + "\nWrongly skipped a real coin? Send /allow COIN")
     return "\n".join(L)
@@ -7733,10 +7730,7 @@ def market_query(kind, n=8, mid=None):
         base_rows = token_universe(True)
         held = {p["symbol"].split("/")[0] for p in get_positions()}
         title = _Q_LABEL[kind]; note = ""
-        if kind in ("gainers", "losers"):
-            rr = sorted([r for r in base_rows if (r[1] > 0 if kind == "gainers" else r[1] < 0)], key=lambda r: r[1], reverse=(kind == "gainers"))[:n]
-            out = _timed(rr, n)
-        elif kind == "volume":
+        if kind == "volume":
             out = _timed(sorted(base_rows, key=lambda r: r[2], reverse=True)[:n], n)
         else:
             if kind in ("early", "good"): pool = sorted([r for r in base_rows if -3 <= r[1] < 15], key=lambda r: r[2], reverse=True)
@@ -7837,7 +7831,7 @@ def menu_callback(data, use):
         elif a == "ask": handle_command("/chat")
         elif a == "search":
             STATE["await_search"] = time.time()
-            show("🔍 SEARCH COIN\nType any coin from the Bitget spot market in the message box below (e.g. SOL, PEPE, FUEL). You can also type: gainers, losers, looking good, early entry, late entry, overbought, oversold.\nYou get price, RSI, 24H % and the verdict: EARLY ENTRY, LATE ENTRY, NEUTRAL or OVERBOUGHT.", inline([[("🌐 Market", "m:market")]]), None, use)
+            show("🔍 SEARCH COIN\nType any coin from the Bitget spot market in the message box below (e.g. SOL, PEPE, FUEL). You can also type: looking good, early entry, late entry, overbought, oversold.\nYou get price, RSI, 24H % and the verdict: EARLY ENTRY, LATE ENTRY, NEUTRAL or OVERBOUGHT.", inline([[("🌐 Market", "m:market")]]), None, use)
         elif a == "cancel": cancel_orders_screen(use)
         elif a == "coin": coin_picker(use)
         else: return False
