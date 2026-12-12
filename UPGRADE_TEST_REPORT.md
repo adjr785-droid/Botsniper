@@ -291,3 +291,10 @@ Still outstanding before production readiness: free-source adapters and source i
 - New entries still require complete five-criterion evidence and the full daily-history/technical entry conditions; this change does not relax entry approval.
 - CI run `48992737988` (run #54) passed Python compilation and **35 architecture safety tests**. The run was triggered by the test commit after the source update, so it includes the revised exit tests and source.
 - No Render deployment, live exchange order, real-fund transfer or reserve funding was performed.
+
+
+## 2026-12-12 — Phase 11: Holdings live-balance calculation
+- Corrected the Holdings summary calculation so **Total Live Balance = free USDT + the aggregate USDT value of all non-USDT spot holdings**. Locked USDT is not counted as free/deployable balance; the separate `Free` line continues to show free USDT, and the aggregate `Coin` line is shown once rather than repeating every coin in the summary.
+- Holdings now calls the existing `ngn_rate()` helper for the exchange-rate display rather than reading a potentially stale cache value directly. The existing per-coin quantity, USDT value and verdict rows are preserved.
+- An initial test run exposed an outdated assertion expecting total USDT (including locked funds); the assertion was corrected to match the user's specified free-USDT definition. Final CI run `48992971718` (run #59) passed Python compilation and **36 architecture safety tests**.
+- This does not change trading decisions, balances, orders or exchange funds. No Render deployment or live order was performed.
