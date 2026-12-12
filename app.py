@@ -75,6 +75,8 @@ RSI_MIN, RSI_MAX = 42.0, 68.0
 MAX_EXTENSION_PCT = 3.5
 LOOP_SECONDS = 20
 SCAN_SECONDS = max(30, _eint("SCAN_SECONDS", "60"))
+SCAN_WATCHDOG_SECONDS = max(10, _eint("SCAN_WATCHDOG_SECONDS", "30"))
+SCAN_STALE_SECONDS = max(180, _eint("SCAN_STALE_SECONDS", "600"))
 HOURLY_BALANCE = os.getenv("HOURLY_BALANCE", "1") == "1"
 BTC_RSI_MIN = 45.0
 BTC_DROP_1H_PCT = 1.5
@@ -142,33 +144,40 @@ MOMENTUM_ATR_STOP_MULT_BTC_DOWN   = 1.5
 
 def _mk_ex():
     return ccxt.bitget({'apiKey': API_KEY, 'secret': API_SECRET, 'password': API_PASSPHRASE,
-                        'enableRateLimit': True, 'options': {'createMarketBuyOrderRequiresPrice': False, 'createOrder': {'createMarketBuyOrderRequiresPrice': False}}})   # newer ccxt reads it from options['createOrder']
-_ENGINE_EX = _mk_ex()   # trading loop + scans (has its own rate-limit queue)
-_UI_EX = _mk_ex()       # Telegram taps/commands/chat (own queue -> instant)
+                        'enableRateLimit': True, 'options': {'adjustForTimeDifference': True, 'createMarketBuyOrderRequiresPrice': False, 'createOrder': {'createMarketBuyOrderRequiresPrice': False}}})   # newer ccxt reads it from options['createOrder']
 
-_SCAN_EX = _mk_ex(); _SCAN_EX.enableRateLimit = False   # scan workers: shared global limiter below instead
-_SC = {"lock": threading.Lock(), "next": 0.0, "iv": 1.0 / SCAN_RPS}
-def _scan_wait():
-    with _SC["lock"]:
-        now = time.time(); t = max(now, _SC["next"]); _SC["next"] = t + _SC["iv"]
-        _SC["iv"] = max(1.0 / SCAN_RPS, _SC["iv"] * 0.98)       # slowly return to full speed after a back-off
-    if t > now: time.sleep(t - now)
-def _scan_backoff():
-    with _SC["lock"]: _SC["iv"] = min(1.0, _SC["iv"] * 2)
+# One process-wide request gate: separate CCXT clients must not multiply Bitget's
+# request rate. CCXT's per-client limiter remains enabled as an additional guard.
+_API_GATE = {"lock": threading.Lock(), "next": 0.0, "iv": 1.0 / max(1, SCAN_RPS)}
+def _api_wait():
+    with _API_GATE["lock"]:
+        now = time.monotonic()
+        due = max(now, _API_GATE["next"])
+        _API_GATE["next"] = due + _API_GATE["iv"]
+    if due > now: time.sleep(due - now)
+
+def _api_backoff():
+    with _API_GATE["lock"]:
+        _API_GATE["iv"] = min(1.0, max(1.0 / max(1, SCAN_RPS), _API_GATE["iv"] * 2))
 
 class _Gated:
+    _REMOTE_PREFIXES = ("fetch", "load_markets", "public", "private", "create", "cancel", "edit", "withdraw", "transfer")
     def __init__(self, ex): self.ex = ex
     def __getattr__(self, name):
         a = getattr(self.ex, name)
-        if not callable(a): return a
+        if not callable(a) or not name.startswith(self._REMOTE_PREFIXES): return a
         def call(*x, **k):
-            _scan_wait()
+            _api_wait()
             try: return a(*x, **k)
             except Exception as e:
-                if any(w in str(e).lower() for w in ("429", "rate limit", "too many")): _scan_backoff()
+                if any(w in str(e).lower() for w in ("429", "rate limit", "too many")): _api_backoff()
                 raise
         return call
-_SCAN_GATED = _Gated(_SCAN_EX)
+
+_ENGINE_EX = _mk_ex()
+_UI_EX = _mk_ex()
+_SCAN_EX = _mk_ex(); _SCAN_EX.enableRateLimit = False
+_ENGINE_GATED, _UI_GATED, _SCAN_GATED = _Gated(_ENGINE_EX), _Gated(_UI_EX), _Gated(_SCAN_EX)
 _MARKET_SYNC_LOCK = threading.Lock()
 
 def _sync_markets(ex):
@@ -176,16 +185,22 @@ def _sync_markets(ex):
         with _MARKET_SYNC_LOCK:
             if ex.markets: return
             try:
-                if _ENGINE_EX.markets: ex.set_markets(list(_ENGINE_EX.markets.values()))
-                else: ex.load_markets()
+                if _ENGINE_EX.markets:
+                    ex.set_markets(list(_ENGINE_EX.markets.values()))
+                else:
+                    # Load the shared engine market catalogue through the same
+                    # process-wide gate used by scanner, UI and engine requests.
+                    _ENGINE_GATED.load_markets()
+                    if _ENGINE_EX.markets: ex.set_markets(list(_ENGINE_EX.markets.values()))
+                    elif not ex.markets: _Gated(ex).load_markets()
             except Exception as e: log(f"markets sync err {e}")
 
 class _RealRouter:
     def __getattr__(self, name):
         ctx = getattr(_L, "ctx", None)
         if ctx == "scan": _sync_markets(_SCAN_EX); return getattr(_SCAN_GATED, name)
-        if ctx not in ("out", "chat"): return getattr(_ENGINE_EX, name)
-        _sync_markets(_UI_EX); return getattr(_UI_EX, name)
+        if ctx not in ("out", "chat"): return getattr(_ENGINE_GATED, name)
+        _sync_markets(_UI_EX); return getattr(_UI_GATED, name)
 REAL = _RealRouter()
 LIVE_TRADING_ENABLED = os.getenv("LIVE_TRADING_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
 LIVE_BUY_CAP_PCT = 10.0  # aggregate cap across all open bot-tracked live positions, not per coin
@@ -203,7 +218,7 @@ app = Flask(__name__)
 BOT_PAUSED = False
 PENDING = {"action": None, "t": 0}
 STATE = {"gates": [], "audit_open": {}, "hb_engine": time.time(), "hb_tg": time.time(),
-         "chat": [], "btc_blocked": None, "errors": [], "rl": [], "breaker": False, "daily_equity_alert": False, "scan_running": False, "scan_started": 0, "scan_finished": 0,
+         "chat": [], "btc_blocked": None, "errors": [], "rl": [], "breaker": False, "daily_equity_alert": False, "scan_running": False, "scan_started": 0, "scan_finished": 0, "scan_heartbeat": 0, "scan_stage": "idle", "scan_stale": False, "scan_regime_error": False, "scan_next_at": 0, "scan_thread": None, "scan_cycle_errors": [],
          "best": None, "last_stop_check": 0, "chat_mode": False,
          "momentum": [], "momentum_last_scan": 0, "market_regime": None}
 LOCK = threading.RLock()
@@ -690,7 +705,11 @@ def tg_api(method, body, quiet=False, _retry=True):
     if not TG_TOKEN: return {}
     try:
         body = _phone_safe_telegram(body)
-        try: r = _tg_http().post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=10)
+        if method == "sendMessage" and not str((body or {}).get("text") or "").strip():
+            log("TG sendMessage suppressed: empty message body")
+            return {"ok": False, "description": "empty message suppressed"}
+        timeout = 5 if method == "answerCallbackQuery" else 10
+        try: r = _tg_http().post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=timeout)
         except Exception:
             if _retry and method in ("editMessageText", "deleteMessage", "answerCallbackQuery"):
                 time.sleep(0.4); return tg_api(method, body, quiet, False)       # V84: one quick retry so a network blip does not lose the screen update
@@ -852,6 +871,7 @@ def _raw_display(text, kb, mode, mid=None):
     """Low-level write of the Output layer; inline keyboards never exceed 20 buttons."""
     kb = _cap_keyboard(kb, 20)
     if not mid: mid = kv_get("disp_mid")
+    text = str(text or "").strip() or "📋 Ready. Use the Menu button below."
     body = {"chat_id": TG_CHAT_ID, "text": text[:4000]}
     if kb: body["reply_markup"] = kb
     if mode: body["parse_mode"] = mode
@@ -2035,6 +2055,22 @@ def market_sell(sym, qty, with_fee=False, with_meta=False):
         q = float(exchange.amount_to_precision(sym, min(qty, free)))
         if q <= 0:
             return (None, 0.0, 0.0, True) if (with_fee and with_meta) else ((None, 0.0, 0.0) if with_fee else (None, 0.0))
+        # Never round a sell upward to satisfy exchange minimums: retain the position
+        # and its existing stop when the rounded available quantity is not executable.
+        market = exchange.market(sym) or {}
+        limits = market.get("limits") or {}
+        amount_min = ((limits.get("amount") or {}).get("min"))
+        cost_min = ((limits.get("cost") or {}).get("min"))
+        if amount_min is not None and q + 1e-12 < float(amount_min):
+            raise RuntimeError(f"{sym} sell quantity {q:.12g} is below Bitget minimum {float(amount_min):.12g}; no sell submitted")
+        if cost_min is not None:
+            try:
+                ticker = exchange.fetch_ticker(sym) or {}
+                mark = float(ticker.get("bid") or ticker.get("last") or 0)
+            except Exception as e:
+                raise RuntimeError(f"{sym} minimum-notional check unavailable; no sell submitted: {e}")
+            if mark <= 0 or q * mark + 1e-12 < float(cost_min):
+                raise RuntimeError(f"{sym} sell value {q * max(mark, 0):.8g} is below exchange minimum {float(cost_min):.8g}; no sell submitted")
         # If order placement/fill lookup fails, the original exchange-side protection is untouched.
         o = exchange.create_market_sell_order(sym, q)
         # Never infer a sell fill from the remaining wallet balance; that fallback is buy-only.
@@ -2520,9 +2556,9 @@ def _trade_allocation_key():
     """Persistent count of successful buys for the current bot day."""
     return "successful_buys:" + today()
 
-def default_trade_budget(free_usdt, risk_cap, allocation_cap):
-    """First default buy is 5 USDT; later default buys may use the remaining wallet.
-    Existing risk, reserve, exposure, fee and exchange-minimum limits remain binding.
+def default_trade_budget(free_usdt, risk_cap, allocation_cap, minimum=MIN_ORDER_USDT):
+    """Return a risk-capped allocation; callers choose the minimum for auto or manual buys.
+    The allocation includes the fee allowance deducted by place_market_buy().
     """
     try:
         free = max(0.0, float(free_usdt))
@@ -2530,7 +2566,8 @@ def default_trade_budget(free_usdt, risk_cap, allocation_cap):
         count = int(kv_get(_trade_allocation_key(), 0) or 0)
         requested = DEFAULT_TRADE_USDT if count <= 0 else free
         amount = math.floor(min(requested, cap) * 100) / 100
-        return amount if amount >= MIN_ORDER_USDT else 0.0
+        floor = max(0.0, float(minimum))
+        return amount if amount >= floor else 0.0
     except Exception as e:
         log(f"default trade allocation failed closed: {str(e)[:100]}")
         return 0.0
@@ -2587,15 +2624,17 @@ def place_market_buy(sym, spend):
 def open_trade(sym, chg, rsi, reason, rebuy=False):
     try: _pre_candles = exchange.fetch_ohlcv(sym, "1h", limit=55) or []      # public data: read before the order lock so buttons never wait for it
     except Exception: _pre_candles = None
-    if not rebuy:
+    try:
         qready,qreason=qualification_gate(sym,"pullback")
-        if not qready:
-            _scan_note("pb_entry", f"{sym} awaiting six-stage qualification: {qreason[:120]}")
-            return False
+    except Exception as e:
+        qready,qreason=False,f"qualification check failed: {str(e)[:100]}"
+    if not qready:
+        _scan_note("pb_entry", f"{sym} awaiting six-stage qualification: {qreason[:120]}")
+        return False
     with EXEC_LOCK:
-        # Final execution-time check: a stale scanner result must never bypass the regime router.
-        if not rebuy and not regime_allows("pullback"):
-            _scan_note("pb_entry", f"blocked {sym}: market regime no longer permits pullback")
+        # Final execution-time checks apply equally to first entries and re-entries.
+        if STATE.get("scan_stale") or not regime_allows("pullback"):
+            _scan_note("pb_entry", f"blocked {sym}: scanner stale or market regime no longer permits pullback")
             return False
         if any(p["symbol"] == sym for p in get_positions()):
             log(f"duplicate buy blocked for already tracked position {sym}"); return False
@@ -2622,11 +2661,11 @@ def open_trade(sym, chg, rsi, reason, rebuy=False):
         try: free = float(exchange.fetch_balance().get("free", {}).get("USDT", 0) or 0)
         except Exception as e: log(f"pullback sizing balance unavailable: {e}"); return False
         risk_budget = risk_position_budget(equity(), free, sl_pct, INITIAL_ENTRY_RISK_PCT)
-        spend = default_trade_budget(free, risk_budget, bot_reserve_room(free))
+        spend = default_trade_budget(free, risk_budget, bot_reserve_room(free), MIN_TRADE_USDT)
         if rebuy:
             _cap = _rebuy_pending_for(sym)
             if _cap is not None: spend = math.floor(min(spend, _cap) * 100) / 100      # never more than the money that came out of the stop-loss
-        if spend < MIN_ORDER_USDT: log("Not enough USDT after risk sizing and protected-reserve allocation"); return False
+        if spend < MIN_TRADE_USDT: log("Automatic buy held: risk sizing leaves less than the $5.00 gross minimum including fees"); return False
         try: o = place_market_buy(sym, spend)
         except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
         px, filled, fee = fill_info(o, sym, spend / exchange.fetch_ticker(sym)['last'])
@@ -2794,7 +2833,7 @@ def _stop_cmp_price(sym, price):
 def closed_stop_fill(p):
     """Retrieve actual Bitget trigger-sell fill and fees; use a disclosed stop-price estimate only if history is unavailable."""
     sym = p['symbol']; candidates = []
-    for method in ("fetch_closed_orders", "fetch_orders"):
+    for method in ("fetch_canceled_and_closed_orders", "fetch_closed_orders"):
         fn = getattr(exchange, method, None)
         if not fn: continue
         try:
@@ -3011,6 +3050,9 @@ def update_market_regime():
 def regime_allows(kind):
     """Single permission check for automatic entries; it never manages or closes open positions."""
     if not REGIME_ROUTER_ENABLED: return True
+    if STATE.get("scan_regime_error"):
+        _scan_note("regime", f"{kind} paused — current market regime refresh failed")
+        return False
     info = STATE.get("market_regime") or update_market_regime()
     ok = kind in (info.get("allowed") or set())
     if not ok: _scan_note("regime", f"{info.get('name', 'UNCERTAIN')}: {kind} paused — {info.get('reason', 'no suitable regime')}")
@@ -3018,10 +3060,11 @@ def regime_allows(kind):
 
 def scan_and_buy():
     if not STRATEGY_PULLBACK: _scan_note("pb", "OFF"); return False
-    if not regime_allows("pullback"): _scan_note("pb", "paused by market-regime selector"); return False
-    if not plan_allows("pullback"): _scan_note("pb", "OFF today - AI vote"); return False
     npos = len(get_positions())
-    auto_allowed = trading_allowed() and npos < MAX_OPEN_POSITIONS
+    # Discovery continues during regime, AI-plan, pause and position-limit blocks; only order execution is held.
+    regime_ok = regime_allows("pullback")
+    plan_ok = plan_allows("pullback")
+    auto_allowed = trading_allowed() and npos < MAX_OPEN_POSITIONS and regime_ok and plan_ok
     btc_clear = btc_ok()   # BTC down only blocks BUYING: the scan below keeps running so Gates and the scanner monitor stay fresh
     tickers = exchange.fetch_tickers(); cands = []
     held = {p['symbol'] for p in get_positions()}; top15 = top15_marketcap_symbols(); topset = top_token_set()
@@ -3227,7 +3270,6 @@ def momentum_scan():
     if not STRATEGY_MOMENTUM: return
     if time.time() - STATE.get("momentum_last_scan", 0) < MOMENTUM_SCAN_SECONDS: return
     STATE["momentum_last_scan"] = time.time()
-    if not trading_allowed(): _scan_note("mo", "screen skipped - paused / daily loss limit"); return
     try:
         STATE["momentum"] = momentum_screener()
         _scan_note("mo", f"screened {(STATE.get('monitor') or {}).get('scored', 0)} of {STATE['scanstat']['mo']['universe']} coins in {STATE['scanstat']['mo']['secs']:.1f}s ({STATE['scanstat']['mo']['workers']} workers) · {sum(1 for r in STATE['momentum'] if _is_buy_advice(r))} buy-advice")
@@ -3294,8 +3336,8 @@ def scan_and_buy_momentum():
                 bot_health, _, _ = health_scores()
                 if bot_health < ENTRY_HEALTH_FLOOR: continue
                 free_now = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
-                spend = default_trade_budget(free_now, position_size_momentum(sl_pct, btc_down=btc_down), bot_reserve_room(free_now))
-                if spend < MIN_ORDER_USDT: return False
+                spend = default_trade_budget(free_now, position_size_momentum(sl_pct, btc_down=btc_down), bot_reserve_room(free_now), MIN_TRADE_USDT)
+                if spend < MIN_TRADE_USDT: return False
                 try: o = place_market_buy(sym, spend)
                 except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
                 px, filled, fee = fill_info(o, sym, spend / price)
@@ -3445,7 +3487,10 @@ def trend_check(sym, x):
     return "UNCLEAR", f"AI consensus not achieved; {passes}/{len(valid)} passed 7/10; scores {scores}", len(valid)
 
 def gate_auto(kind, sym, info=""):
-    """Automatic strategies are bot-owned; only critically low bot health below 15% holds entries."""
+    """Automatic strategies are bot-owned; critical health or a stale scanner holds entries."""
+    if STATE.get("scan_stale"):
+        _scan_note("scanner", f"automatic entry held: scanner heartbeat stale during {STATE.get('scan_stage', 'unknown')}")
+        return False
     try:
         bot_score, _, _ = health_scores()
     except Exception as e:
@@ -3510,8 +3555,13 @@ def verdict_flag(x, c24):
 def verdict_block(sym, t=None):
     if not VERDICT_BLOCK: return None
     try:
-        x = entry_timing(sym, t); return verdict_flag(x, x.get("change24"))
-    except Exception: return None
+        x = entry_timing(sym, t)
+        if not isinstance(x, dict) or not x:
+            return "VERDICT DATA UNAVAILABLE"
+        return verdict_flag(x, x.get("change24"))
+    except Exception as e:
+        log(f"verdict gate failed closed for {sym}: {str(e)[:100]}")
+        return "VERDICT DATA UNAVAILABLE"
 
 def verdict_exit_pass():
     """Sell automatic positions whose verdict turned SELL / FALLING KNIFE / OVERBOUGHT. Manual positions are yours: never sold by this."""
@@ -3563,6 +3613,14 @@ def _bounce_signal(o1h, sym):
     return {"rsi": rsi, "low": min(float(x[3]) for x in o1h[-7:-1]), "ma10": sum(closes[-10:]) / 10}
 
 def _open_new_kind(sym, price, sl, tp1, trail, kind, count_key, count, head, detail):
+    # Every automatic strategy uses the same six-stage qualification and 30-minute Paper Mode.
+    try:
+        qready, qreason = qualification_gate(sym, kind)
+    except Exception as e:
+        qready, qreason = False, f"qualification check failed: {str(e)[:100]}"
+    if not qready:
+        _scan_note("qualification", f"{sym} {kind} entry held: {qreason[:120]}")
+        return False
     # Keep the DCA trigger (-4%) safely ahead of the exchange stop (at least -6%).
     sl = min(float(sl), float(price) * (1 - DCA_MIN_STOP_PCT / 100.0))
     sl_pct = (price - sl) / price * 100; tp_pct = (tp1 - price) / price * 100
@@ -3572,12 +3630,12 @@ def _open_new_kind(sym, price, sl, tp1, trail, kind, count_key, count, head, det
         if not regime_allows(kind):
             _scan_note("ns_entry", f"blocked {sym}: {kind} not permitted by current market regime")
             return False
-        if not trading_allowed() or any(p["symbol"] == sym for p in get_positions()) or len(get_positions()) >= MAX_OPEN_POSITIONS: return False
+        if STATE.get("scan_stale") or not trading_allowed() or any(p["symbol"] == sym for p in get_positions()) or len(get_positions()) >= MAX_OPEN_POSITIONS: return False
         bot_health, _, _ = health_scores()
         if bot_health < ENTRY_HEALTH_FLOOR: return False
         free_now = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
-        spend = default_trade_budget(free_now, position_size_momentum(sl_pct, btc_down=btc_down), bot_reserve_room(free_now))
-        if spend < MIN_ORDER_USDT: return False
+        spend = default_trade_budget(free_now, position_size_momentum(sl_pct, btc_down=btc_down), bot_reserve_room(free_now), MIN_TRADE_USDT)
+        if spend < MIN_TRADE_USDT: return False
         try: o = place_market_buy(sym, spend)
         except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
         px, filled, fee = fill_info(o, sym, spend / price)
@@ -3602,21 +3660,19 @@ def scan_new_strategies():
     if not (STRATEGY_BREAKOUT or STRATEGY_BOUNCE or STRATEGY_VERDICT or STRATEGY_COUNCIL): return
     if time.time() - STATE.get("newstrat_last", 0) < NEWSTRAT_SCAN_SECONDS: return
     STATE["newstrat_last"] = time.time()
-    if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: _scan_note("ns", "skipped - paused / limit / max positions"); return
-    if not btc_ok(): _scan_note("ns", "skipped - BTC filter blocking"); return
     kb, kn = f"brk_count:{today()}", f"bnc_count:{today()}"
     try: cb = int(kv_get(kb, 0) or 0); cn = int(kv_get(kn, 0) or 0)
     except Exception: cb = cn = 0
     kv_, cv = f"vb_count:{today()}", 0
     try: cv = int(kv_get(kv_, 0) or 0)
     except Exception: cv = 0
-    do_b = STRATEGY_BREAKOUT and plan_allows("breakout") and regime_allows("breakout") and (not _daycap(cb)); do_n = STRATEGY_BOUNCE and plan_allows("bounce") and regime_allows("bounce") and (not _daycap(cn))
-    do_v = STRATEGY_VERDICT and plan_allows("verdict") and regime_allows("verdict") and (not _daycap(cv))
+    do_b = STRATEGY_BREAKOUT; do_n = STRATEGY_BOUNCE
+    do_v = STRATEGY_VERDICT
     cg = {}
     for q in plan_gens():
         try: cg[q["id"]] = int(kv_get(f"g_count:{today()}:{q['id']}", 0) or 0)
         except Exception: cg[q["id"]] = 0
-    gspecs = [q for q in plan_gens() if regime_allows("ai") and not _daycap(cg.get(q["id"], 0))]
+    gspecs = list(plan_gens())
     if not (do_b or do_n or do_v or gspecs): _scan_note("ns", "daily limit used"); return
     held = {p["symbol"] for p in get_positions()}
     uni = sorted([r for r in token_universe() if r[2] >= MIN_VOLUME_USDT and f"{r[0]}/USDT" not in held], key=lambda r: -r[2])[:NEWSTRAT_CANDIDATES]
@@ -3638,6 +3694,10 @@ def scan_new_strategies():
         except Exception: return None
     hits = [x for x in scan_map(look, uni) if x]
     _scan_note("ns", f"checked {len(uni)} coins · {len(hits)} signal(s)")
+    can_execute = trading_allowed() and len(get_positions()) < MAX_OPEN_POSITIONS
+    btc_clear = btc_ok() if can_execute and hits else False
+    needed_kinds = set("breakout" if b else "ai" if g else "verdict" if v else "bounce" for _, _, b, n, v, g in hits)
+    kind_allowed = {k: plan_allows(k) and regime_allows(k) for k in needed_kinds}
     for sym, o1h, b, n, v, g in hits:
         if (b and _daycap(cb)) or (n and _daycap(cn)) or (v and _daycap(cv)) or (g and _daycap(cg.get(g["id"], 0))): continue
         try:
@@ -3663,6 +3723,9 @@ def scan_new_strategies():
                 sl = min(n["low"] - 0.3 * atr, price - 1.0 * atr); tp1 = max(n["ma10"], price + 1.5 * (price - sl)); trail = 1.5
                 kind, ck, cnt, head = "bounce", kn, cn, "↩️ BOUNCE BUY"
                 detail = f"Oversold dip (1h RSI {n['rsi']:.0f}) inside a daily uptrend, first green candle"
+            # Re-apply every execution permission only after a signal has been discovered.
+            if not can_execute or len(get_positions()) >= MAX_OPEN_POSITIONS: continue
+            if not btc_clear or not kind_allowed.get(kind, False): continue
             sl_pct = (price - sl) / price * 100
             if sl_pct < 0.6 or sl_pct > MOMENTUM_MAX_STOP_PCT: continue
             if (tp1 - price) / price * 100 / sl_pct < 1.2: continue
@@ -3946,12 +4009,30 @@ def _bgb_refresh_wallet():
         return False
 
 
+BGB_CONVERT_COOLDOWN_SECONDS = 6 * 60 * 60
+def _bgb_conversion_cooldown_left():
+    try: return max(0.0, float(kv_get("bgb_convert_cooldown_until", 0) or 0) - time.time())
+    except Exception: return 0.0
+
+def _bgb_mark_conversion_cooldown(error):
+    message = str(error or "").lower()
+    if "13011" in message or ("convert" in message and "6 hour" in message):
+        until = time.time() + BGB_CONVERT_COOLDOWN_SECONDS
+        kv_set("bgb_convert_cooldown_until", until)
+        log("Bitget BGB conversion cooldown activated for six hours after its account conversion limit.")
+        return True
+    return False
+
 def bgb_convert_sold_dust(coins):
     """In Live Mode, convert only Bitget-eligible dust belonging to coins just sold."""
     if PAPER.get("on") or not coins:
         return
     requested = {str(c).upper().split("/")[0] for c in coins if c}
     if not requested:
+        return
+    left = _bgb_conversion_cooldown_left()
+    if left > 0:
+        log(f"automatic BGB dust conversion skipped: Bitget account cooldown has {int(left)}s remaining")
         return
     try:
         eligible, _ = bgb_convert_eligible()
@@ -3965,7 +4046,10 @@ def bgb_convert_sold_dust(coins):
                     {"coinList": [coin]}
                 ) or {}
                 if str(response.get("code", "00000")) != "00000":
-                    log(f"automatic BGB dust conversion rejected for {coin}: {response.get('msg') or response.get('code')}")
+                    reason = response.get("msg") or response.get("code")
+                    _bgb_mark_conversion_cooldown(f"{response.get('code')} {reason}")
+                    log(f"automatic BGB dust conversion rejected for {coin}: {reason}")
+                    if _bgb_conversion_cooldown_left() > 0: break
                     continue
                 data = response.get("data") or {}
                 orders = data.get("orderList", []) if isinstance(data, dict) else []
@@ -3985,7 +4069,9 @@ def bgb_convert_sold_dust(coins):
                 else:
                     log(f"automatic BGB dust conversion for {coin} order {order_id} not yet confirmed: {status or 'pending'}")
             except Exception as coin_error:
+                _bgb_mark_conversion_cooldown(coin_error)
                 log(f"automatic BGB dust conversion failed for {coin}: {coin_error}")
+                if _bgb_conversion_cooldown_left() > 0: break
             time.sleep(0.12)
         if did_confirm:
             _bgb_refresh_wallet()
@@ -4011,6 +4097,10 @@ def bgb_dust_convert(mid=None):
                 show("No previewed assets remain eligible. Refresh the list.", inline([[ ("🔄 Refresh", "a:dust") ]]), None, mid); return
             # Submit one coin per request: Bitget rejected the previous multi-coin
             # coinList with 400172 (coinList list size invalid).
+            cooldown_left = _bgb_conversion_cooldown_left()
+            if cooldown_left > 0:
+                failed.append(f"Bitget account conversion cooldown: {int(cooldown_left)}s remaining")
+                selected = []
             for coin in selected:
                 try:
                     response = _bitget_private_call(
@@ -4018,7 +4108,10 @@ def bgb_dust_convert(mid=None):
                         {"coinList": [coin]}
                     ) or {}
                     if str(response.get("code", "00000")) != "00000":
-                        failed.append(f"{coin}: {response.get('msg') or response.get('code')}")
+                        reason = response.get("msg") or response.get("code")
+                        _bgb_mark_conversion_cooldown(f"{response.get('code')} {reason}")
+                        failed.append(f"{coin}: {reason}")
+                        if _bgb_conversion_cooldown_left() > 0: break
                         continue
                     data = response.get("data") or {}
                     orders = data.get("orderList", []) if isinstance(data, dict) else []
@@ -4039,7 +4132,9 @@ def bgb_dust_convert(mid=None):
                     else:
                         pending_orders.append(f"{coin}: order {order_id} accepted; completion not yet confirmed")
                 except Exception as coin_error:
+                    _bgb_mark_conversion_cooldown(coin_error)
                     failed.append(f"{coin}: {str(coin_error)[:140]}")
+                    if _bgb_conversion_cooldown_left() > 0: break
                 time.sleep(0.12)
         STATE.pop("bgb_dust_pending", None)
         wallet_refreshed = _bgb_refresh_wallet() if confirmed else None
@@ -5307,8 +5402,8 @@ def health_scores():
         else: details.append("database integrity check failed")
     except Exception: details.append("database health unknown")
     scan_limit = max(900, SCAN_SECONDS * 3)
-    if STATE.get("scan_running") or (STATE.get("scan_finished") and now - STATE.get("scan_finished", 0) <= scan_limit): bot += 15
-    else: details.append("scanner overdue")
+    if not STATE.get("scan_stale") and (STATE.get("scan_running") or (STATE.get("scan_finished") and now - STATE.get("scan_finished", 0) <= scan_limit)): bot += 15
+    else: details.append("scanner stalled or overdue" if STATE.get("scan_stale") else "scanner overdue")
     if not STATE.get("breaker") and len([t for t in STATE.get("errors", []) if now - t < 600]) < max(3, BREAKER_ERRORS // 2): bot += 15
     else: details.append("error rate or circuit breaker elevated")
     au = STATE.get("audit") or {}
@@ -5372,7 +5467,9 @@ def health_text():
     except Exception as e: L.append(f"Database 🔴 {str(e)[:50]}")
     L.append(f"Trading {'PAUSED' if BOT_PAUSED else 'active'} · breaker {'🛑 TRIPPED' if STATE['breaker'] else 'ok'} · errors {len(STATE['errors'])}/{BREAKER_ERRORS} · rate-limit {len(STATE['rl'])}/h")
     scan_age = int(now - STATE.get("scan_started", now)) if STATE.get("scan_running") else None
-    L.append("Scanner " + (f"🟡 running {scan_age}s" if scan_age is not None else (f"🟢 last finished {int(now - STATE['scan_finished'])}s ago" if STATE.get("scan_finished") else "⚪ waiting for first cycle")))
+    scan_stage = STATE.get("scan_stage", "idle")
+    scan_state = "🔴 STALLED" if STATE.get("scan_stale") else ("🟡 running" if scan_age is not None else ("🟢 last finished" if STATE.get("scan_finished") else "⚪ waiting"))
+    L.append(f"Scanner {scan_state} · {scan_stage}" + (f" · {scan_age}s" if scan_age is not None else (f" · {int(now - STATE['scan_finished'])}s ago" if STATE.get("scan_finished") else "")))
     L.append("")
     L.append("AI HEALTH (any one working AI can serve buy advice)")
     bs = STATE.get("buy_served")
@@ -8211,6 +8308,43 @@ def _handle_callback(data, mid, use):
 def _bg(fn, *a):
     t = threading.Thread(target=fn, args=a, daemon=True); t.start(); return t
 
+# Serialize Telegram actions through one bounded worker. A newer pending action
+# replaces an older queued action; the action already running is allowed to finish.
+_TG_TASK_QUEUE = queue.Queue(maxsize=1)
+_TG_TASK_LOCK = threading.Lock()
+_TG_TASK_THREAD = None
+
+def _tg_task_worker():
+    while True:
+        fn, args = _TG_TASK_QUEUE.get()
+        try:
+            fn(*args)
+        except Exception as e:
+            log(f"Telegram task dispatcher error: {e}")
+        finally:
+            _TG_TASK_QUEUE.task_done()
+
+def _queue_tg_task(fn, *args):
+    global _TG_TASK_THREAD
+    with _TG_TASK_LOCK:
+        if _TG_TASK_THREAD is None or not _TG_TASK_THREAD.is_alive():
+            _TG_TASK_THREAD = threading.Thread(target=_tg_task_worker, daemon=True, name="telegram-action-worker")
+            _TG_TASK_THREAD.start()
+    try:
+        _TG_TASK_QUEUE.put_nowait((fn, args))
+    except queue.Full:
+        try:
+            _TG_TASK_QUEUE.get_nowait()
+            _TG_TASK_QUEUE.task_done()
+        except queue.Empty:
+            pass
+        try:
+            _TG_TASK_QUEUE.put_nowait((fn, args))
+        except queue.Full:
+            log("Telegram action queue busy; newest action could not be queued")
+            return False
+    return True
+
 def _slow_note(what, t0):
     d = time.time() - t0
     if d >= 4.0: log(f"SLOW {what}: {d:.1f}s")
@@ -8293,18 +8427,18 @@ def listen_telegram():
                     chat_id = str(cb_message.get("chat", {}).get("id", ""))
                     sender_id = str((cb.get("from") or {}).get("id", ""))
                     if chat_id == TG_CHAT_ID and _telegram_sender_allowed(sender_id):
-                        # Acknowledge the tap before starting exchange/AI work so Telegram does not leave the button spinning.
-                        _bg(tg_api, "answerCallbackQuery", {"callback_query_id": cb["id"]}, True)
+                        # Acknowledge immediately, then serialize the action on the single UI worker.
+                        tg_api("answerCallbackQuery", {"callback_query_id": cb["id"]}, quiet=True)
                         request_gen = _new_ui_generation()
                         log(f"Telegram button received: {str(cb.get('data', ''))[:48]}")
-                        threading.Thread(target=_run_cb_bg, args=(cb.get("data", ""), cb_message.get("message_id"), None, request_gen), daemon=True).start()
+                        _queue_tg_task(_run_cb_bg, cb.get("data", ""), cb_message.get("message_id"), None, request_gen)
                     continue
                 m = upd.get("message") or {}
                 if str(m.get("chat", {}).get("id", "")) != TG_CHAT_ID: continue
                 if not _telegram_sender_allowed((m.get("from") or {}).get("id")): continue
                 if m.get("text"):
                     request_gen = _new_ui_generation()
-                    threading.Thread(target=_run_cmd_bg, args=(m["text"], m.get("message_id"), request_gen), daemon=True).start()
+                    _queue_tg_task(_run_cmd_bg, m["text"], m.get("message_id"), request_gen)
         except Exception as e:
             log(f"TG Listener ERR: {_redact_secrets(e)}"); time.sleep(5)
 
@@ -8328,31 +8462,98 @@ def analyze_coin(sym):
             f"Price ${t.get('last', 0):.6g} | 24h {t.get('percentage', 0):+.1f}% | RSI {rsi if rsi is not None else 'N/A'}")
 
 # ---------------- BACKGROUND SCAN CYCLE ----------------
-def _scan_cycle_bg():
-    """Keep slow market-universe scans off the position-management heartbeat."""
-    _L.ctx = "scan"  # route every scanner request through the shared rate-limited scan client
+def _scan_stage(name, fn):
+    """Run one discovery/execution stage in isolation so one failure cannot suppress later stages."""
+    STATE["scan_stage"] = name
+    STATE["scan_heartbeat"] = time.time()
     try:
-        # Refresh BTC state and the broad-market regime before any automatic strategy can enter.
-        try: btc_ok()
-        except Exception as e: log(f"regime BTC refresh: {str(e)[:80]}")
-        update_market_regime()
-        scan_and_buy()
-        momentum_scan()
-        scan_and_buy_momentum()
-        scan_new_strategies()
+        result = fn()
+        if name == "market_regime": STATE["scan_regime_error"] = False
+        return result
     except Exception as e:
-        log(f"scan cycle error: {e}"); note_error("scan_cycle", e)
+        if name == "market_regime": STATE["scan_regime_error"] = True
+        msg = f"{name}: {str(e)[:160]}"
+        STATE.setdefault("scan_cycle_errors", []).append(msg)
+        STATE["scan_last_error"] = msg
+        log(f"scan stage {msg}")
+        try: note_error("scan_" + name, e)
+        except Exception as _e: _swallow(_e)
+        return None
     finally:
+        STATE["scan_heartbeat"] = time.time()
+
+def _scan_cycle_bg():
+    """One isolated scan cycle; scheduling and stall supervision live in scan_supervisor()."""
+    _L.ctx = "scan"
+    STATE["scan_heartbeat"] = time.time()
+    STATE["scan_stage"] = "market_refresh"
+    STATE["scan_regime_error"] = False
+    try:
+        _scan_stage("btc_refresh", btc_ok)
+        _scan_stage("market_regime", update_market_regime)
+        _scan_stage("pullback", scan_and_buy)
+        _scan_stage("momentum_discovery", momentum_scan)
+        _scan_stage("momentum_entry", scan_and_buy_momentum)
+        _scan_stage("new_strategies", scan_new_strategies)
+    except Exception as e:
+        msg = f"cycle: {str(e)[:160]}"
+        STATE.setdefault("scan_cycle_errors", []).append(msg)
+        STATE["scan_last_error"] = msg
+        log(f"scan cycle error: {e}")
+        try: note_error("scan_cycle", e)
+        except Exception as _e: _swallow(_e)
+    finally:
+        STATE["scan_stage"] = "idle"
+        STATE["scan_heartbeat"] = time.time()
         STATE["scan_running"] = False
         STATE["scan_finished"] = time.time()
+        STATE["scan_next_at"] = STATE["scan_finished"] + SCAN_SECONDS
+        STATE["scan_stale"] = False
         _L.ctx = None
-        # Continuous discovery uses its own configurable interval; the engine's
-        # position/stop heartbeat remains independent and overlap is prevented.
-        if STATE.get("scan_continuous", True):
-            time.sleep(SCAN_SECONDS)
-            if not STATE.get("scan_running"):
-                STATE["scan_running"] = True; STATE["scan_started"] = time.time()
-                threading.Thread(target=_scan_cycle_bg, daemon=True).start()
+
+def scan_supervisor():
+    """Schedule one scanner at a time, detect dead/stalled workers, and fail closed on stale scans."""
+    while True:
+        try:
+            now = time.time()
+            if not STATE.get("scan_continuous", False):
+                time.sleep(SCAN_WATCHDOG_SECONDS)
+                continue
+            worker = STATE.get("scan_thread")
+            if STATE.get("scan_running"):
+                if worker is not None and not worker.is_alive():
+                    STATE["scan_running"] = False
+                    STATE["scan_finished"] = now
+                    STATE["scan_next_at"] = now + SCAN_WATCHDOG_SECONDS
+                    STATE["scan_stage"] = "worker_died"
+                    STATE["scan_heartbeat"] = now
+                    msg = "scanner worker exited without completing its cycle"
+                    STATE["scan_last_error"] = msg
+                    log(msg)
+                    try: note_error("scan_worker", msg)
+                    except Exception as _e: _swallow(_e)
+                elif now - float(STATE.get("scan_heartbeat") or STATE.get("scan_started") or now) > SCAN_STALE_SECONDS:
+                    STATE["scan_stale"] = True
+                    last_alert = float(STATE.get("scan_stale_alert_at", 0) or 0)
+                    if now - last_alert >= 3600:
+                        STATE["scan_stale_alert_at"] = now
+                        age = int(now - float(STATE.get("scan_heartbeat") or STATE.get("scan_started") or now))
+                        msg = f"Scanner stalled in {STATE.get('scan_stage', 'unknown')} for {age}s; automatic entries are held. No overlapping scanner was started."
+                        log(msg)
+                        send_alert("🛑 " + msg, layer="alert")
+            elif now >= float(STATE.get("scan_next_at", 0) or 0):
+                STATE["scan_running"] = True
+                STATE["scan_started"] = now
+                STATE["scan_heartbeat"] = now
+                STATE["scan_stage"] = "starting"
+                STATE["scan_stale"] = False
+                STATE["scan_cycle_errors"] = []
+                worker = threading.Thread(target=_scan_cycle_bg, name="scanner-cycle", daemon=True)
+                STATE["scan_thread"] = worker
+                worker.start()
+        except Exception as e:
+            log(f"scanner supervisor error: {str(e)[:120]}")
+        time.sleep(SCAN_WATCHDOG_SECONDS)
 
 # ---------------- NEW TOKENS (their own rules) ----------------
 # Every minute the bot compares Bitget's spot USDT list with the list it already knew. New tokens get informational alerts; if you
@@ -8415,6 +8616,13 @@ def newtok_gate(base, x, d):
 def open_new_token(sym, spend, auto=False):
     """Buy a new token under the new-token rules: own stop and trailing stop. Returns True when bought."""
     base = sym.split("/")[0]
+    if auto:
+        try:
+            qready, qreason = qualification_gate(sym, "new-token")
+        except Exception as e:
+            qready, qreason = False, f"qualification check failed: {str(e)[:100]}"
+        if not qready:
+            raise ValueError(f"New-token automatic entry held by six-stage qualification: {qreason[:120]}")
     with EXEC_LOCK:
         if not trading_allowed(): raise ValueError("New-token BUY blocked: bot paused, circuit breaker tripped, daily loss limit reached, or risk valuation unavailable")
         bot_health, ai_health, _ = health_scores()
@@ -8430,11 +8638,12 @@ def open_new_token(sym, spend, auto=False):
         eq = equity()
         risk_cap = risk_position_budget(eq, free, NEW_STOP_PCT, INITIAL_ENTRY_RISK_PCT)
         if auto:
-            spend = default_trade_budget(free, risk_cap, bot_reserve_room(free))
+            spend = default_trade_budget(free, risk_cap, bot_reserve_room(free), MIN_TRADE_USDT)
         else:
             # A manually entered new-token amount is a ceiling; risk limits and the protected 20% reserve apply.
             spend = math.floor(min(float(spend), free, risk_cap, manual_reserve_room(free)) * 100) / 100
-        if spend < MIN_ORDER_USDT: raise ValueError(f"not enough USDT after risk sizing and reserve allocation cap (free ${free:.2f}, manual room ${manual_reserve_room(free):.2f}, need at least ${MIN_ORDER_USDT:.2f})")
+        required_minimum = MIN_TRADE_USDT if auto else MIN_ORDER_USDT
+        if spend < required_minimum: raise ValueError(f"not enough USDT after risk sizing and reserve allocation cap (free ${free:.2f}, manual room ${manual_reserve_room(free):.2f}, need at least ${required_minimum:.2f})")
         order = place_market_buy(sym, spend)
         px, filled, base_fee = fill_info(order, sym, spend / price)
         qty = max(0.0, float(filled) - float(base_fee or 0))
@@ -8607,18 +8816,14 @@ def run_bot():
                     last_health_check = time.time(); threading.Thread(target=health_watchdog, daemon=True).start()
                 if AUDIT_SECONDS and time.time() - last_audit >= AUDIT_SECONDS:
                     last_audit = time.time(); audit_and_heal()
-            # Never let a slow scanner delay the next 20-second position/stop-management cycle.
-            if not STATE.get("scan_chain_started"):
-                STATE["scan_chain_started"] = True
-                STATE["scan_running"] = True; STATE["scan_started"] = time.time()
-                threading.Thread(target=_scan_cycle_bg, daemon=True).start()
+            # The independent scan_supervisor schedules scans; this loop remains dedicated to positions and stops.
         except Exception as e: log(f"Loop Error: {e}")
         time.sleep(LOOP_SECONDS)
 
 def supervisor():
-    th = {"engine": threading.Thread(target=run_bot, daemon=True), "telegram": threading.Thread(target=listen_telegram, daemon=True)}
+    th = {"engine": threading.Thread(target=run_bot, daemon=True), "telegram": threading.Thread(target=listen_telegram, daemon=True), "scanner": threading.Thread(target=scan_supervisor, daemon=True)}
     for t in th.values(): t.start()
-    fn = {"engine": run_bot, "telegram": listen_telegram}
+    fn = {"engine": run_bot, "telegram": listen_telegram, "scanner": scan_supervisor}
     while True:
         time.sleep(30)
         for name in list(th):

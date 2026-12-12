@@ -146,3 +146,56 @@ This is a logical module layout inside one file, not a move to multiple Python f
 - No trading or wallet-management logic was intentionally changed; live balance remains read-only and verdicts continue to come from the existing `position_advice()` function.
 - Staging commit: `67b9fc3c7a9de08c1ee6546b395395594edcb393`.
 - Validation and Telegram rendering checks remain pending; no deployment or Bitget order test was performed.
+
+
+## 2026-12-12 — Scanner resilience upgrade (staging)
+- Added a dedicated scanner supervisor, independent of the position/stop-management loop, to schedule scan cycles and monitor worker liveness.
+- Added stage-level exception isolation and heartbeat/stage reporting so a failed market refresh or strategy stage does not prevent later scan stages from running.
+- Added stale-scanner detection; when a scan is stalled, automatic entries fail closed and the supervisor does not start an overlapping worker that could duplicate orders.
+- Pullback, momentum, breakout, bounce, verdict and generated-strategy discovery now continues through trading pauses, position limits, market-regime blocks and AI-plan blocks; those permissions remain enforced at the execution stage.
+- Health output now identifies the active scanner stage and reports a stalled scanner.
+- Existing position-management loop remains independent; no order sizing, stops, exits, wallet accounting, buttons or manual trade controls were intentionally changed.
+- Staging branch: `scanner-resilience-2026-12-12`.
+- Source compile, regression, scanner-stall/recovery, Paper Mode and Bitget read-only tests: **pending**. No real-money order test or live deployment of this scanner upgrade was performed.
+
+
+## 2026-12-12 — Integrated resilience and entry-safety phase (staging)
+- Integration branch: `integrated-resilience-gate-2026-12-12`, based on scanner-resilience staging commit `8486c19342121d02e9ef97a447a15f3900508612`.
+- Integrated the bounded single-worker Telegram action queue, immediate callback acknowledgement, empty-message suppression and safe display fallback from the Telegram resilience work.
+- Made verdict evaluation fail closed when required verdict data is missing or the calculation raises an error; the newer-strategy safety gate now rejects the unavailable-verdict result.
+- Applied the six-stage qualification plus 30-minute Paper Mode requirement to breakout, bounce, verdict and generated-strategy entries, pullback re-entries, and automatic new-token entries. Momentum already used the qualification gate.
+- Enforced the approved $5.00 gross allocation minimum (including the fee allowance) across automatic-buy sizing paths; manual buy sizing retains the existing Bitget exchange minimum.
+- Added deterministic regression tests for fail-closed verdicts, the newer-strategy gate, automatic minimum sizing, qualification checks on new-strategy/re-entry/new-token paths, scanner stage isolation and Telegram latest-pending-action replacement.
+- GitHub Actions run `48971808288`: **passed** on Python 3.11; `py_compile app.py` and all 8 regression tests passed.
+- These are deterministic mocked/unit checks only. Scanner stall/recovery under real worker conditions, Telegram end-to-end rendering, database/restart tests, Render memory profiling and Bitget authenticated read-only checks remain pending.
+- No deployment was triggered; no live order was submitted or modified. The existing $1.75 live position was not accessed or changed.
+- Still outstanding: automatic 8-hour rotation, separate Long-Term mode/reserve/ledger, full Paper Mode execution and reconciliation tests, and root-cause profiling of Render memory growth/OOM.
+
+
+## 2026-12-12 — Bitget reliability hardening (staging)
+- Applied a single process-wide request gate across the trading, Telegram and scanner CCXT clients; 429/rate-limit responses increase the shared delay rather than allowing three independent client queues to multiply request pressure.
+- Enabled CCXT `adjustForTimeDifference` for Bitget signed-request timestamp handling. This is configuration-level mitigation; authenticated read-only validation and actual clock-drift measurement remain pending.
+- Removed the unsupported `fetch_orders()` call from closed stop-history reconciliation. When `fetch_closed_orders()` cannot supply a confirmed trigger fill, the existing disclosed stop-price estimate remains; the dedicated Bitget spot plan-history endpoint still requires a verified response-field mapping before it is used for realized-fill accounting.
+- Added a persisted six-hour cooldown after Bitget conversion-limit error 13011, shared by automatic sold-dust conversion and the manual conversion confirmation path.
+- Added fail-closed sell validation against market minimum quantity and minimum notional after precision rounding. The bot never rounds a sell quantity upward; if the amount is below exchange limits, no sell order is submitted and the tracked position/stop remain unchanged.
+- Added mocked regression coverage for minimum-quantity rejection, persisted six-hour cooldown, and timestamp-adjustment configuration.
+- GitHub Actions run `48974391871` on final staged commit `26d528947bf4146aa9dac54003be85f18ea64050`: **passed**. Python 3.11 compilation and all **11** regression tests passed. An earlier intermediate run failed because the cooldown test fixture omitted a constant; the fixture was corrected and the final run passed.
+- Shared throttling is process-local and does not coordinate multiple Render instances; deployment remains single-instance until separately verified. Rate-limit recovery timing and endpoint-weight calibration still need observation.
+- Bitget trigger-history response mapping, signed-request read-only validation, 429 recovery under load, minimum-notional tests, database/restart persistence and live Render memory profiling remain pending.
+- No live exchange API calls, order submissions, cancellations, conversions, deployment or merge were performed. The existing approximately $1.75 live position was not accessed or changed.
+
+
+### Stop-history follow-up
+- Verified the installed CCXT Bitget API surface exposes `fetch_canceled_and_closed_orders()` and documents `params.trigger=True` for spot trigger/plan order history. Updated `closed_stop_fill()` to try this supported unified method first, then retain the existing `fetch_closed_orders()` fallback; the unsupported `fetch_orders()` call remains removed.
+- Added a mocked test that verifies the trigger-history method is called with `trigger=True` and that a matching closed sell fill is reconciled.
+- GitHub Actions run `48974481988` on test commit `4b521b2601a0f317a54b04279c7f803cb304612e`: **passed**. Python 3.11 compilation and all **12** regression tests passed.
+- The test uses a mocked normalized order. A real authenticated Bitget read-only history response and field normalization remain unverified; no live endpoint was called.
+
+## 2026-12-12 — Shared request-gate and sell-minimum follow-up
+- Closed the market-initialization bypass: _sync_markets() now loads the shared engine market catalogue through _ENGINE_GATED.load_markets(); the fallback client load also uses the shared _Gated wrapper. Initial market loading therefore participates in the same process-wide request gate as normal exchange calls.
+- Added mocked regression tests proving market catalogue initialization uses the shared gate and a sell below Bitget's minimum notional is rejected before any order submission.
+- Latest branch commit: ac343ab824b40062d541b5c9c1ae8d058b93d3fa.
+- GitHub Actions on that exact commit: integrated regression run 48975560166, scanner validation 48975560231, and live-mode syntax check 48975560141 — all passed. Python 3.11 compilation and all 14 integrated regression tests passed.
+- Read-only Render metrics returned samples through 2026-12-12 10:35 UTC; the highest returned memory sample was 536,702,980 bytes at 10:25 UTC (approximately 511.8 MiB), close to the service's 512 MiB limit. The metrics response did not provide newer samples for the requested interval, so this is not a current live-memory measurement or a completed memory profile.
+- Render still points to main and the deployed commit remains ab73085190e4d7d1e14a50fc3f44713faba9e34e. PR #6 remains open and draft; no merge, deployment, authenticated Bitget request, order, cancellation or conversion was performed. The existing approximately $1.75 position remains untouched.
+- Remaining blockers: profile and reduce memory use under the deployed runtime; verify Bitget authenticated read-only clock adjustment and trigger-history field mapping; test 429 recovery and shared-gate timing under load; verify database/cooldown persistence across restart; and perform end-to-end Telegram/scanner recovery checks.
