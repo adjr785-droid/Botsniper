@@ -1028,6 +1028,14 @@ def _create_long_term_schema(c):
     c.execute("""CREATE TABLE IF NOT EXISTS long_term_paper_wallet (
         id INTEGER PRIMARY KEY CHECK(id=1), initial_usdt REAL NOT NULL,
         free_usdt REAL NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS long_term_paper_prices (
+        symbol TEXT NOT NULL, candle_at INTEGER NOT NULL, open REAL NOT NULL,
+        high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, volume REAL NOT NULL,
+        observed_at INTEGER NOT NULL, PRIMARY KEY(symbol,candle_at))""")
+    c.execute("""CREATE TABLE IF NOT EXISTS long_term_paper_state (
+        symbol TEXT PRIMARY KEY, peak_price REAL NOT NULL DEFAULT 0,
+        last_exit_at INTEGER NOT NULL DEFAULT 0, last_action TEXT DEFAULT '',
+        last_action_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)""")
     c.execute("""CREATE TABLE IF NOT EXISTS long_term_orders (
         order_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, side TEXT NOT NULL,
         amount REAL NOT NULL, price REAL, fee_usdt REAL DEFAULT 0, status TEXT NOT NULL,
@@ -9101,6 +9109,148 @@ def long_term_refresh_all():
         time.sleep(3)
     return results
 
+
+# Experimental automatic paper strategy. These thresholds govern virtual simulation only.
+LONG_TERM_PAPER_AUTO_ENABLED = str(os.getenv("LONG_TERM_PAPER_AUTO_ENABLED", "true")).lower() in ("1","true","yes","on")
+LONG_TERM_PAPER_AUTO_INTERVAL = max(900, _eint("LONG_TERM_PAPER_AUTO_INTERVAL", "1800"))
+LONG_TERM_PAPER_MIN_SCORE = min(100.0, max(0.0, _efloat("LONG_TERM_PAPER_MIN_SCORE", "80")))
+LONG_TERM_PAPER_POSITION_PCT = min(50.0, max(1.0, _efloat("LONG_TERM_PAPER_POSITION_PCT", "20")))
+LONG_TERM_PAPER_TAKE_PROFIT_PCT = max(1.0, _efloat("LONG_TERM_PAPER_TAKE_PROFIT_PCT", "15"))
+LONG_TERM_PAPER_TRAIL_PCT = max(1.0, _efloat("LONG_TERM_PAPER_TRAIL_PCT", "8"))
+LONG_TERM_PAPER_STOP_PCT = max(1.0, _efloat("LONG_TERM_PAPER_STOP_PCT", "12"))
+LONG_TERM_PAPER_REENTRY_COOLDOWN = max(3600, _eint("LONG_TERM_PAPER_REENTRY_COOLDOWN", str(24*3600)))
+LONG_TERM_PAPER_ENGINE_LOCK = threading.RLock()
+
+def _long_term_paper_market_snapshot(symbol):
+    """Fetch and persist verified daily candles; never infer missing history."""
+    if not market_is_active_spot_usdt(symbol):
+        raise ValueError("Market is not an active Bitget spot/USDT pair")
+    candles = REAL.fetch_ohlcv(symbol, timeframe="1d", limit=100) or []
+    now = int(time.time())
+    valid = []
+    for row in candles:
+        if len(row) < 6: continue
+        ts,o,h,l,c,v = row[:6]
+        vals = [float(x) for x in (o,h,l,c,v)]
+        if int(ts) > now*1000 or int(ts) < (now-120*86400)*1000: continue
+        if any(not math.isfinite(x) for x in vals) or min(vals[:4]) <= 0 or vals[4] < 0: continue
+        if vals[2] < max(vals[0],vals[1],vals[3]) or vals[3] > min(vals[0],vals[1],vals[2]): continue
+        valid.append((int(ts)//1000,*vals))
+    valid.sort(key=lambda x:x[0])
+    # Require enough complete daily history for long-term context and indicator stability.
+    if len(valid) < 60: raise RuntimeError("Fewer than 60 valid daily candles; paper entry/exit held")
+    latest = valid[-1]
+    if now-latest[0] > 36*3600: raise RuntimeError("Latest daily candle is stale")
+    cdb=conn(True)
+    try:
+        cdb.executemany("""INSERT OR REPLACE INTO long_term_paper_prices
+            (symbol,candle_at,open,high,low,close,volume,observed_at) VALUES(?,?,?,?,?,?,?,?)""",
+            [(symbol,*x,now) for x in valid])
+        cdb.commit()
+    finally: cdb.close()
+    closes=[x[4] for x in valid]
+    lows=[x[3] for x in valid]
+    gains=[]; losses=[]
+    for a,b in zip(closes[-15:-1],closes[-14:]):
+        delta=b-a; gains.append(max(0.0,delta)); losses.append(max(0.0,-delta))
+    avg_gain=sum(gains)/14; avg_loss=sum(losses)/14
+    rsi=100.0 if avg_loss==0 else 100-(100/(1+avg_gain/avg_loss))
+    ma5=sum(closes[-5:])/5; ma20=sum(closes[-20:])/20; ma50=sum(closes[-50:])/50
+    low30=min(lows[-30:]); high90=max(x[2] for x in valid[-90:])
+    return {"price":latest[4],"previous":closes[-2],"rsi":rsi,"ma5":ma5,"ma20":ma20,
+            "ma50":ma50,"low30":low30,"high90":high90,"candle_at":latest[0],
+            "quote_volume":latest[5]}
+
+def _long_term_paper_entry_signal(snapshot, assessment):
+    if not assessment.get("complete") or float(assessment.get("score") or 0) < LONG_TERM_PAPER_MIN_SCORE:
+        return False, "Fundamental score incomplete or below paper threshold"
+    p=snapshot["price"]; low=snapshot["low30"]; rsi=snapshot["rsi"]
+    near_low = low > 0 and p <= low*1.12
+    momentum_turn = p > snapshot["previous"] and p >= snapshot["ma5"] and snapshot["ma5"] >= snapshot["ma20"]
+    if near_low and 25 <= rsi <= 45 and momentum_turn:
+        return True, "Verified fundamentals plus near-30-day-low RSI recovery"
+    return False, "No confirmed low-zone and RSI recovery entry"
+
+def _long_term_paper_auto_position(symbol, now=None):
+    now=int(now or time.time())
+    assessment=long_term_assessment(symbol,now)
+    if not assessment.get("complete") or float(assessment.get("score") or 0)<LONG_TERM_PAPER_MIN_SCORE:
+        return {"symbol":symbol,"action":"HOLD","reason":"Fundamental data incomplete or below paper threshold"}
+    snapshot=_long_term_paper_market_snapshot(symbol)
+    c=conn(True)
+    try:
+        state=c.execute("SELECT * FROM long_term_paper_state WHERE symbol=?",(symbol,)).fetchone()
+        pos=c.execute("SELECT * FROM long_term_positions WHERE symbol=? AND status='OPEN' AND quantity>0",(symbol,)).fetchone()
+    finally:c.close()
+    if pos:
+        peak=max(float(state["peak_price"] or 0) if state else 0,float(snapshot["price"]))
+        entry=float(pos["avg_entry"]); change=(snapshot["price"]/entry-1)*100 if entry else 0
+        drawdown=(snapshot["price"]/peak-1)*100 if peak else 0
+        reason=None
+        if change <= -LONG_TERM_PAPER_STOP_PCT: reason="Paper hard stop"
+        elif change >= LONG_TERM_PAPER_TAKE_PROFIT_PCT: reason="Paper take-profit target"
+        elif peak>entry and drawdown <= -LONG_TERM_PAPER_TRAIL_PCT: reason="Paper trailing protection"
+        c=conn(True)
+        try:
+            c.execute("""INSERT INTO long_term_paper_state(symbol,peak_price,updated_at) VALUES(?,?,?)
+                ON CONFLICT(symbol) DO UPDATE SET peak_price=MAX(long_term_paper_state.peak_price,excluded.peak_price),updated_at=excluded.updated_at""",
+                (symbol,peak,now));c.commit()
+        finally:c.close()
+        if reason:
+            result=long_term_paper_sell(symbol,reason)
+            c=conn(True)
+            try:c.execute("UPDATE long_term_paper_state SET last_exit_at=?,last_action='SELL',last_action_at=?,updated_at=? WHERE symbol=?",
+                          (now,now,now,symbol));c.commit()
+            finally:c.close()
+            return {"symbol":symbol,"action":"SELL","reason":reason,"result":result}
+        return {"symbol":symbol,"action":"HOLD","reason":"Position retained; exit thresholds not reached"}
+    c=conn(True)
+    try:
+        state=c.execute("SELECT * FROM long_term_paper_state WHERE symbol=?",(symbol,)).fetchone()
+    finally:c.close()
+    if state and now-int(state["last_exit_at"] or 0)<LONG_TERM_PAPER_REENTRY_COOLDOWN:
+        return {"symbol":symbol,"action":"WAIT","reason":"Re-entry cooldown active"}
+    signal,reason=_long_term_paper_entry_signal(snapshot,assessment)
+    if not signal:return {"symbol":symbol,"action":"WAIT","reason":reason}
+    wallet=long_term_paper_wallet()
+    debit=min(wallet["free_usdt"],wallet["free_usdt"]*LONG_TERM_PAPER_POSITION_PCT/100)
+    if debit<MIN_ORDER_USDT:return {"symbol":symbol,"action":"WAIT","reason":"Virtual cash below minimum paper order"}
+    result=long_term_paper_buy(symbol,debit)
+    c=conn(True)
+    try:
+        c.execute("""INSERT INTO long_term_paper_state(symbol,peak_price,last_action,last_action_at,updated_at)
+            VALUES(?,?,'BUY',?,?) ON CONFLICT(symbol) DO UPDATE SET peak_price=excluded.peak_price,
+            last_action='BUY',last_action_at=excluded.last_action_at,updated_at=excluded.updated_at""",
+            (symbol,snapshot["price"],now,now));c.commit()
+    finally:c.close()
+    return {"symbol":symbol,"action":"BUY","reason":reason,"result":result}
+
+def long_term_paper_auto_pass():
+    """Automated virtual trading only; every coin is independently fail-closed."""
+    if not LONG_TERM_PAPER_AUTO_ENABLED:return []
+    if not REAL:return []
+    c=conn(True)
+    try:symbols=[r["symbol"] for r in c.execute("SELECT symbol FROM long_term_coins WHERE status='MARKED' ORDER BY marked_at")]
+    finally:c.close()
+    results=[]
+    for sym in symbols:
+        try:
+            results.append(_long_term_paper_auto_position(sym))
+        except Exception as e:
+            log(f"Long-Term paper auto {sym}: {str(e)[:140]}")
+            results.append({"symbol":sym,"action":"BLOCKED","reason":str(e)[:180]})
+        time.sleep(1)
+    return results
+
+def long_term_paper_auto_loop():
+    time.sleep(90)
+    while True:
+        try:
+            with LONG_TERM_PAPER_ENGINE_LOCK:
+                long_term_paper_auto_pass()
+        except Exception as e:log(f"Long-Term paper auto loop: {str(e)[:160]}")
+        threading.Event().wait(LONG_TERM_PAPER_AUTO_INTERVAL)
+
 def long_term_collect_loop():
     """Low-frequency public-data refresh; no source data directly creates a BUY score."""
     time.sleep(45)
@@ -9461,6 +9611,8 @@ def run_bot():
         STATE["watch_dca_thread"] = threading.Thread(target=_watch_dca_loop, daemon=True); STATE["watch_dca_thread"].start()
     if not (STATE.get("long_term_collector_thread") and STATE["long_term_collector_thread"].is_alive()):
         STATE["long_term_collector_thread"] = threading.Thread(target=long_term_collect_loop, daemon=True); STATE["long_term_collector_thread"].start()
+    if not (STATE.get("long_term_paper_auto_thread") and STATE["long_term_paper_auto_thread"].is_alive()):
+        STATE["long_term_paper_auto_thread"] = threading.Thread(target=long_term_paper_auto_loop, daemon=True); STATE["long_term_paper_auto_thread"].start()
     if not (STATE.get("live_inventory_thread") and STATE["live_inventory_thread"].is_alive()):
         STATE["live_inventory_thread"] = threading.Thread(target=_live_inventory_loop, daemon=True); STATE["live_inventory_thread"].start()
     if STATE.get("boot_recent", 0) >= 3 or STATE.get("boot_why", "").startswith("it was killed"):
