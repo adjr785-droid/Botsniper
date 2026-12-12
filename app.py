@@ -2047,16 +2047,8 @@ def fill_info(o, sym, fallback_qty=0.0):
                 if trade_fees: o['fees'] = trade_fees
                 o['filled'], o['average'] = filled, px
         except Exception as e: log(f"trade fill lookup {sym}: {e}")
-    if (not px or not filled or float(px) <= 0 or float(filled) <= 0) and fallback_qty and float(fallback_qty) > 0:
-        # The buy was sent but its fill could not be read back. Do NOT leave the coins without a record and a stop: use the live price and the wallet balance.
-        try:
-            coin_ = sym.split('/')[0]; last = float(exchange.fetch_ticker(sym).get('last') or 0)
-            free_ = float((exchange.fetch_balance().get('free') or {}).get(coin_, 0) or 0)
-            if last > 0 and (free_ > 0 or float(fallback_qty) > 0):
-                est = float(fallback_qty); filled = min(est, free_) if free_ > 0 else est; px = last
-                o['fees'] = []; o['fee'] = None; o['filled'], o['average'] = filled, px; o['_estimated_fill'] = True
-                send_alert(f"⚠️ {sym}: the buy went through but Bitget did not return the fill. Recorded from your wallet balance ({filled:.6g}) at the live price; verify it in Portfolio.", layer="alert")
-        except Exception as e: log(f"fill fallback {sym}: {e}")
+    # Never estimate an execution from ticker price or wallet balance. An ambiguous order
+    # remains unaccounted until exchange order/trade history confirms its actual fill.
     if not px or not filled or float(px) <= 0 or float(filled) <= 0:
         raise RuntimeError(f"Actual fill price/quantity unavailable for {sym}; order not safely accounted")
     fee = 0.0; coin = sym.split('/')[0]
