@@ -154,5 +154,35 @@ class ArchitectureSafetyTests(unittest.TestCase):
         self.assertNotIn("market_sell", fn)
         self.assertNotIn("exit_position(", fn)
 
+    def test_holdings_summary_uses_aggregate_coin_value_and_free_usdt_once(self):
+        fn = source_of("holdings_text")
+        self.assertIn("total_live = total_usdt + coin_value", fn)
+        self.assertIn('f"Coin: {coin_value:,.2f} USDT       Free: {free_usdt:,.2f} USDT"', fn)
+        self.assertIn('f"Total Live Balance: {total_live:,.2f} USDT"', fn)
+        self.assertIn('f"{coin:<12} {amount:.8g}"', fn)
+        self.assertIn('f"             {amount * price:,.2f} USDT"', fn)
+        self.assertIn('f"             {verdict}"', fn)
+        self.assertNotIn('f"{coin}: {amount * price', fn)
+
+    def test_long_term_dashboard_keeps_execution_explicitly_locked(self):
+        dashboard = source_of("long_term_dashboard_text")
+        self.assertIn("Execution: LOCKED", dashboard)
+        self.assertIn("long_term_reserve_balance()", dashboard)
+        for name in ("long_term_mark_coin", "long_term_record_observation",
+                     "long_term_assessment", "long_term_ai_assess",
+                     "long_term_collect_public_data", "long_term_refresh_all"):
+            fn = source_of(name)
+            self.assertNotIn("place_market_buy(", fn)
+            self.assertNotIn("market_sell(", fn)
+            self.assertNotIn("exit_position(", fn)
+
+    def test_rotation_review_is_advisory_not_an_execution_path(self):
+        fn = source_of("auto_rotation_review_pass")
+        self.assertIn("READY_REVIEW", fn)
+        self.assertIn("No order submitted", fn)
+        self.assertNotIn("place_market_buy(", fn)
+        self.assertNotIn("market_sell(", fn)
+        self.assertNotIn("exit_position(", fn)
+
 if __name__ == "__main__":
     unittest.main()
