@@ -690,7 +690,11 @@ def tg_api(method, body, quiet=False, _retry=True):
     if not TG_TOKEN: return {}
     try:
         body = _phone_safe_telegram(body)
-        try: r = _tg_http().post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=10)
+        if method == "sendMessage" and not str((body or {}).get("text") or "").strip():
+            log("TG sendMessage suppressed: empty message body")
+            return {"ok": False, "description": "empty message suppressed"}
+        timeout = 5 if method == "answerCallbackQuery" else 10
+        try: r = _tg_http().post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=timeout)
         except Exception:
             if _retry and method in ("editMessageText", "deleteMessage", "answerCallbackQuery"):
                 time.sleep(0.4); return tg_api(method, body, quiet, False)       # V84: one quick retry so a network blip does not lose the screen update
@@ -852,6 +856,7 @@ def _raw_display(text, kb, mode, mid=None):
     """Low-level write of the Output layer; inline keyboards never exceed 20 buttons."""
     kb = _cap_keyboard(kb, 20)
     if not mid: mid = kv_get("disp_mid")
+    text = str(text or "").strip() or "📋 Ready. Use the Menu button below."
     body = {"chat_id": TG_CHAT_ID, "text": text[:4000]}
     if kb: body["reply_markup"] = kb
     if mode: body["parse_mode"] = mode
@@ -8211,6 +8216,40 @@ def _handle_callback(data, mid, use):
 def _bg(fn, *a):
     t = threading.Thread(target=fn, args=a, daemon=True); t.start(); return t
 
+# Telegram user actions are serialized through one worker. A newer tap/command
+# replaces the one pending action, while the action already running is allowed
+# to finish; this bounds thread growth and preserves latest-action-wins screens.
+_TG_TASK_QUEUE = queue.Queue(maxsize=1)
+_TG_TASK_LOCK = threading.Lock()
+_TG_TASK_THREAD = None
+
+def _tg_task_worker():
+    while True:
+        fn, args = _TG_TASK_QUEUE.get()
+        try:
+            fn(*args)
+        except Exception as e:
+            log(f"Telegram task dispatcher error: {e}")
+        finally:
+            _TG_TASK_QUEUE.task_done()
+
+def _queue_tg_task(fn, *args):
+    global _TG_TASK_THREAD
+    with _TG_TASK_LOCK:
+        if _TG_TASK_THREAD is None or not _TG_TASK_THREAD.is_alive():
+            _TG_TASK_THREAD = threading.Thread(target=_tg_task_worker, daemon=True, name="telegram-action-worker")
+            _TG_TASK_THREAD.start()
+    try:
+        _TG_TASK_QUEUE.put_nowait((fn, args))
+    except queue.Full:
+        try: _TG_TASK_QUEUE.get_nowait(); _TG_TASK_QUEUE.task_done()
+        except queue.Empty: pass
+        try: _TG_TASK_QUEUE.put_nowait((fn, args))
+        except queue.Full:
+            log("Telegram action queue busy; newest action could not be queued")
+            return False
+    return True
+
 def _slow_note(what, t0):
     d = time.time() - t0
     if d >= 4.0: log(f"SLOW {what}: {d:.1f}s")
@@ -8293,18 +8332,18 @@ def listen_telegram():
                     chat_id = str(cb_message.get("chat", {}).get("id", ""))
                     sender_id = str((cb.get("from") or {}).get("id", ""))
                     if chat_id == TG_CHAT_ID and _telegram_sender_allowed(sender_id):
-                        # Acknowledge the tap before starting exchange/AI work so Telegram does not leave the button spinning.
-                        _bg(tg_api, "answerCallbackQuery", {"callback_query_id": cb["id"]}, True)
+                        # Acknowledge immediately, then serialize the action on the single UI worker.
+                        tg_api("answerCallbackQuery", {"callback_query_id": cb["id"]}, quiet=True)
                         request_gen = _new_ui_generation()
                         log(f"Telegram button received: {str(cb.get('data', ''))[:48]}")
-                        threading.Thread(target=_run_cb_bg, args=(cb.get("data", ""), cb_message.get("message_id"), None, request_gen), daemon=True).start()
+                        _queue_tg_task(_run_cb_bg, cb.get("data", ""), cb_message.get("message_id"), None, request_gen)
                     continue
                 m = upd.get("message") or {}
                 if str(m.get("chat", {}).get("id", "")) != TG_CHAT_ID: continue
                 if not _telegram_sender_allowed((m.get("from") or {}).get("id")): continue
                 if m.get("text"):
                     request_gen = _new_ui_generation()
-                    threading.Thread(target=_run_cmd_bg, args=(m["text"], m.get("message_id"), request_gen), daemon=True).start()
+                    _queue_tg_task(_run_cmd_bg, m["text"], m.get("message_id"), request_gen)
         except Exception as e:
             log(f"TG Listener ERR: {_redact_secrets(e)}"); time.sleep(5)
 
