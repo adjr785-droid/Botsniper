@@ -151,6 +151,44 @@ class ExchangeReliabilityTests(unittest.TestCase):
             load_function("market_sell", ns)("ABC/USDT", 0.5)
         self.assertEqual(calls, [])
 
+    def test_sell_below_exchange_minimum_notional_fails_before_order(self):
+        calls = []
+        ex = types.SimpleNamespace(
+            fetch_balance=lambda: {"free": {"ABC": 10}},
+            amount_to_precision=lambda s, q: str(q),
+            market=lambda s: {"limits": {"amount": {"min": 0.1}, "cost": {"min": 5.0}}},
+            fetch_ticker=lambda s: {"bid": 1.0, "last": 1.0},
+            create_market_sell_order=lambda *a: calls.append(a),
+        )
+        ns = {
+            "EXEC_LOCK": threading.RLock(), "exchange": ex,
+            "time": types.SimpleNamespace(sleep=lambda *_: None),
+        }
+        with self.assertRaisesRegex(RuntimeError, "below exchange minimum"):
+            load_function("market_sell", ns)("ABC/USDT", 2.0)
+        self.assertEqual(calls, [])
+
+    def test_market_catalogue_initialization_uses_shared_gate(self):
+        loaded = []
+        class Target:
+            markets = None
+            def set_markets(self, markets): self.markets = {m["symbol"]: m for m in markets}
+        engine = types.SimpleNamespace(markets={})
+        def gated_load():
+            loaded.append(True)
+            engine.markets = {"ABC/USDT": {"symbol": "ABC/USDT"}}
+        ns = {
+            "_ENGINE_EX": engine,
+            "_ENGINE_GATED": types.SimpleNamespace(load_markets=gated_load),
+            "_Gated": lambda ex: types.SimpleNamespace(load_markets=lambda: loaded.append("fallback")),
+            "_MARKET_SYNC_LOCK": threading.Lock(),
+            "log": lambda *_: None,
+        }
+        target = Target()
+        load_function("_sync_markets", ns)(target)
+        self.assertEqual(loaded, [True])
+        self.assertIn("ABC/USDT", target.markets)
+
     def test_six_hour_conversion_cooldown_is_persisted(self):
         stored = {}
         now = [1000.0]
