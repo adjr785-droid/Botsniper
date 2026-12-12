@@ -3641,6 +3641,10 @@ def scan_new_strategies():
         except Exception: return None
     hits = [x for x in scan_map(look, uni) if x]
     _scan_note("ns", f"checked {len(uni)} coins · {len(hits)} signal(s)")
+    can_execute = trading_allowed() and len(get_positions()) < MAX_OPEN_POSITIONS
+    btc_clear = btc_ok() if can_execute and hits else False
+    needed_kinds = set("breakout" if b else "ai" if g else "verdict" if v else "bounce" for _, _, b, n, v, g in hits)
+    kind_allowed = {k: plan_allows(k) and regime_allows(k) for k in needed_kinds}
     for sym, o1h, b, n, v, g in hits:
         if (b and _daycap(cb)) or (n and _daycap(cn)) or (v and _daycap(cv)) or (g and _daycap(cg.get(g["id"], 0))): continue
         try:
@@ -3667,8 +3671,8 @@ def scan_new_strategies():
                 kind, ck, cnt, head = "bounce", kn, cn, "↩️ BOUNCE BUY"
                 detail = f"Oversold dip (1h RSI {n['rsi']:.0f}) inside a daily uptrend, first green candle"
             # Re-apply every execution permission only after a signal has been discovered.
-            if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: continue
-            if not btc_ok() or not plan_allows(kind) or not regime_allows(kind): continue
+            if not can_execute or len(get_positions()) >= MAX_OPEN_POSITIONS: continue
+            if not btc_clear or not kind_allowed.get(kind, False): continue
             sl_pct = (price - sl) / price * 100
             if sl_pct < 0.6 or sl_pct > MOMENTUM_MAX_STOP_PCT: continue
             if (tp1 - price) / price * 100 / sl_pct < 1.2: continue
