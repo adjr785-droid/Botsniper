@@ -128,3 +128,13 @@ This is a logical module layout inside one file, not a move to multiple Python f
 7. Move the live spot balance to the top of Holdings and verify Telegram output/keyboard preservation.
 8. Complete staged Bitget read-only and Paper Mode testing. Request separate approval before any real-money order test.
 
+
+
+## 2026-12-12 — Holdings display simplification
+- Updated `holdings_text()` on the staging branch only.
+- Main Holdings overview now places total live spot balance above the Holdings heading and uses a compact per-coin row: coin, 24-hour change, live value, quality and verdict.
+- Removed the verbose per-coin RSI, MA5/MA10, 4H technicals, ATH/ATL, source timestamps, entry/stop, quantity and DCA detail from the main Holdings output; the screen points users to individual coin search for detailed technical information.
+- Kept live wallet reads read-only, retained USDT/free balance, coin valuation, daily PnL, market sentiment, wallet-monitor freshness, and stock-token warning.
+- No trading, sizing, risk, order, reserve or position-management logic was intentionally changed. `main` and the live Render service were not changed or deployed.
+- Commit: `94e9436a3b98796df85bb82c998f43bd208c5fb5`.
+- Validation status: source update committed; Python compile/runtime and Telegram rendering checks remain pending. No Bitget order test was run.
