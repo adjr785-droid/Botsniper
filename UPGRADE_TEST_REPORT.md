@@ -325,3 +325,11 @@ Still outstanding before production readiness: free-source adapters and source i
 - Added five isolated simulations for the real replacement-buy helper: risk-budget sizing and shared rotation gate, fee-inclusive minimum enforcement, failed six-stage qualification, invalid stop-distance rejection, and the emergency lock/alert when a filled replacement cannot obtain a verified exchange stop.
 - CI run `48994489610` (run #74) passed Python 3.11 compilation and **50 tests** (39 architecture checks plus 11 isolated rotation sell/buy simulations).
 - These are mocked adapter tests; Bitget order payload/precision, real fill reconciliation, live protective-stop verification and extended runtime recovery still require a dedicated sandbox/testnet validation before production. No Render deployment or live order was made.
+
+
+## 2026-12-12 — Phase 16: fail-closed exchange fill reconciliation
+- Removed the unsafe buy-fill fallback that estimated execution price from the current ticker and quantity from the wallet balance when Bitget had not confirmed the order fill. Wallet balances can include pre-existing holdings and ticker prices are not execution prices; using them could misstate position size, entry price, fees, PnL and protective-stop quantity.
+- Fill accounting now accepts only the submitted order's reported fill, a follow-up exchange order lookup, or matched private trade records for that exact order ID. If these sources do not confirm a positive filled quantity and price, the operation raises an explicit unconfirmed-fill error for reconciliation; it does not invent a fill.
+- Added four mocked CCXT contract tests for order-reported fills, matching trade aggregation, rejection of unconfirmed fills even when a fallback quantity is supplied, and rejection when no order ID is available.
+- CI run #77 passed Python 3.11 compilation and **54 tests** (50 previous architecture/rotation tests plus 4 exchange-fill contract tests). These are mocked exchange responses, not Bitget Demo execution.
+- Bitget Demo API credentials have not been supplied to the deployment environment, so actual Demo order payload/precision, fill reconciliation, protective-stop placement and restart recovery remain unverified. No real funds, live orders or production deployment were used.
