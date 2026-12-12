@@ -325,5 +325,14 @@ class ArchitectureSafetyTests(unittest.TestCase):
         self.assertIn("now-float(stamp)/1000>120", market)
         self.assertIn('"price":live_price', market)
 
+
+    def test_holdings_total_live_balance_uses_free_usdt_plus_non_usdt_coins(self):
+        holdings = source_of("holdings_text")
+        self.assertIn("total_live = free_usdt + coin_value", holdings)
+        self.assertIn("rate = ngn_rate()", holdings)
+        self.assertNotIn("total_usdt + coin_value", holdings)
+        self.assertIn("Coin:", holdings)
+        self.assertIn("Free:", holdings)
+
 if __name__ == "__main__":
     unittest.main()
