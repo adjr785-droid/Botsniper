@@ -396,7 +396,7 @@ class RotationExecutionSimulationTests(unittest.TestCase):
         self.trading = True
         self.ns = {
             "sqlite3": sqlite3, "DB": self.tmp.name,
-            "conn": lambda live=False: sqlite3.connect(self.tmp.name),
+            "conn": self._connect,
             "EXEC_LOCK": threading.RLock(), "STABLES": {"USDT", "USDC", "DAI"},
             "trading_allowed": lambda: self.trading,
             "get_positions": lambda: self.positions,
@@ -424,6 +424,11 @@ class RotationExecutionSimulationTests(unittest.TestCase):
             status TEXT NOT NULL, reason TEXT NOT NULL)""")
         db.commit()
         db.close()
+
+    def _connect(self, live=False):
+        db = self.ns["sqlite3"].connect(self.tmp.name)
+        db.row_factory = self.ns["sqlite3"].Row
+        return db
 
     def tearDown(self):
         import os
