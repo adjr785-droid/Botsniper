@@ -230,3 +230,11 @@ Still outstanding before production readiness: free-source adapters and source i
 - Added static regression tests for this exact Holdings layout, for the Long-Term dashboard's explicit execution lock, and for rotation remaining advisory-only.
 - Test update commit: `cb6cba07188bde4f7cbfff52b9dbc7db80008e9a`.
 - GitHub Actions run `48990065382` was queued at the time of this report update; results are pending. No production deployment or Bitget order was made.
+
+
+## 2026-12-12 — Phase 5 validation result
+- GitHub Actions run: `48990065382` — **completed successfully** on Python 3.11.18.
+- `python -m py_compile app.py`: **passed**.
+- `python -m unittest discover -s tests -v`: **20 tests passed** in 1.967 seconds, including the new Holdings layout, Long-Term execution-lock and rotation advisory-only checks.
+- This validates syntax and static architecture assertions only. It does not validate database migrations against the live Render disk, Telegram rendering, API rate-limit recovery, scanner stress/recovery, Paper Mode order/fill/stop handling, or live exchange execution.
+- No Render deployment, real-money order, reserve transfer, or rotation order was performed.
