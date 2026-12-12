@@ -911,7 +911,7 @@ def show(text, kb=None, mode=None, mid=None, page=None):
     text = str(text)
     try:
         lb = live_bal(True)
-        if lb and "Total:" not in text[:400] and not text.startswith("💰"): text = lb + "\n" + text
+        if lb and "Total:" not in text[:400] and not text.startswith(("💰", "🌱 LONG TERM")): text = lb + "\n" + text
     except Exception as _e: _swallow(_e)
     w = STATE.get("work")
     if w: w["done"] = True                         # a real result replaces the "working" text
@@ -7995,7 +7995,9 @@ def handle_command(txt):
             show(f"❌ Could not mark coin: {str(e)[:160]}", long_term_menu_kb())
         return
 
-    if cmd == "/start": ensure_keyboard(True); show_portfolio()
+    if cmd == "/start":
+        ensure_keyboard(True); STATE["ui_mode"] = None
+        show(menu_text(), menu_kb(), None)
     elif cmd in ("/portfolio", "/holdings", "/status", "/reserve", "/positions"): show_portfolio()
     elif cmd == "/release_reserve":
         try:
@@ -8136,7 +8138,7 @@ def handle_command(txt):
             else: send_alert("Not in chat room. Type a coin name (e.g. SOL), use 🌐 Market ▸ 🔍 Search Coin, or press 💬 Ask AI.")
     else: send_alert("Unknown command.")
 
-DISPLAY_CB = ("x:", "dr:", "rt:", "mk:", "mkr:", "pf:", "sys:panel", "sys:status", "analyze:", "moms", "pg:", "m:", "a:", "q:", "qi:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:", "qb:")
+DISPLAY_CB = ("x:", "dr:", "rt:", "mk:", "mkr:", "pf:", "sys:panel", "sys:status", "analyze:", "moms", "pg:", "m:", "a:", "q:", "qi:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:", "qb:", "mode:", "lt:")
 
 def _claim_display(mid):
     # only a tap on the real output-layer message may edit it; stale older ones are deleted
