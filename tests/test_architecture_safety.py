@@ -502,6 +502,14 @@ class RotationExecutionSimulationTests(unittest.TestCase):
         self.ns["auto_rotation_execute_pass"]()
         self.assertEqual(sum(1 for e in self.events if e[0] == "buy"), 1)
 
+    def test_unresolved_rotation_freezes_other_ready_reviews(self):
+        blocked = self._review(status="BUY_UNCERTAIN", held="OLD/USDT", replacement="NEW/USDT")
+        ready = self._review(status="READY_REVIEW", held="OLD2/USDT", replacement="NEW2/USDT")
+        self.ns["auto_rotation_execute_pass"]()
+        self.assertEqual(self._status(blocked), "BUY_UNCERTAIN")
+        self.assertEqual(self._status(ready), "READY_REVIEW")
+        self.assertFalse(any(e[0] in ("sell", "buy") for e in self.events))
+
     def test_bgb_and_owner_managed_positions_are_excluded(self):
         rid = self._review(held="BGB/USDT", replacement="NEW/USDT")
         self.ns["auto_rotation_execute_pass"]()
