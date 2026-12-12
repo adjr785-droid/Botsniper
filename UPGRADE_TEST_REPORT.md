@@ -157,3 +157,16 @@ This is a logical module layout inside one file, not a move to multiple Python f
 - Existing position-management loop remains independent; no order sizing, stops, exits, wallet accounting, buttons or manual trade controls were intentionally changed.
 - Staging branch: `scanner-resilience-2026-12-12`.
 - Source compile, regression, scanner-stall/recovery, Paper Mode and Bitget read-only tests: **pending**. No real-money order test or live deployment of this scanner upgrade was performed.
+
+
+## 2026-12-12 — Integrated resilience and entry-safety phase (staging)
+- Integration branch: `integrated-resilience-gate-2026-12-12`, based on scanner-resilience staging commit `8486c19342121d02e9ef97a447a15f3900508612`.
+- Integrated the bounded single-worker Telegram action queue, immediate callback acknowledgement, empty-message suppression and safe display fallback from the Telegram resilience work.
+- Made verdict evaluation fail closed when required verdict data is missing or the calculation raises an error; the newer-strategy safety gate now rejects the unavailable-verdict result.
+- Applied the six-stage qualification plus 30-minute Paper Mode requirement to breakout, bounce, verdict and generated-strategy entries, pullback re-entries, and automatic new-token entries. Momentum already used the qualification gate.
+- Enforced the approved $5.00 gross allocation minimum (including the fee allowance) across automatic-buy sizing paths; manual buy sizing retains the existing Bitget exchange minimum.
+- Added deterministic regression tests for fail-closed verdicts, the newer-strategy gate, automatic minimum sizing, qualification checks on new-strategy/re-entry/new-token paths, scanner stage isolation and Telegram latest-pending-action replacement.
+- GitHub Actions run `48971808288`: **passed** on Python 3.11; `py_compile app.py` and all 8 regression tests passed.
+- These are deterministic mocked/unit checks only. Scanner stall/recovery under real worker conditions, Telegram end-to-end rendering, database/restart tests, Render memory profiling and Bitget authenticated read-only checks remain pending.
+- No deployment was triggered; no live order was submitted or modified. The existing $1.75 live position was not accessed or changed.
+- Still outstanding: automatic 8-hour rotation, separate Long-Term mode/reserve/ledger, full Paper Mode execution and reconciliation tests, and root-cause profiling of Render memory growth/OOM.
