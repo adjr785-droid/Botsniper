@@ -2059,7 +2059,8 @@ def market_sell(sym, qty, with_fee=False, with_meta=False):
             raise RuntimeError(f"{sym} sell quantity {q:.12g} is below Bitget minimum {float(amount_min):.12g}; no sell submitted")
         if cost_min is not None:
             try:
-                mark = float((exchange.fetch_ticker(sym) or {}).get("bid") or (exchange.fetch_ticker(sym) or {}).get("last") or 0)
+                ticker = exchange.fetch_ticker(sym) or {}
+                mark = float(ticker.get("bid") or ticker.get("last") or 0)
             except Exception as e:
                 raise RuntimeError(f"{sym} minimum-notional check unavailable; no sell submitted: {e}")
             if mark <= 0 or q * mark + 1e-12 < float(cost_min):
