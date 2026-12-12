@@ -228,6 +228,15 @@ class ArchitectureSafetyTests(unittest.TestCase):
                         fn.index("remove_position(sym, why)"))
         self.assertIn("bgb_convert_sold_dust([sym])", fn)
 
+    def test_manage_positions_keeps_positive_sub_dollar_dust_tracked(self):
+        fn = source_of("_manage_positions_locked")
+        self.assertIn('wallet_qty = float(totals.get(coin, 0) or 0) if totals is not None else None', fn)
+        self.assertIn('wallet_qty > 0 and wallet_qty * price < 1.0', fn)
+        self.assertIn('continue', fn[fn.index('wallet_qty > 0'):fn.index('if wallet_qty is not None and wallet_qty <= 0:')])
+        self.assertLess(fn.index('wallet_qty > 0'), fn.index('closed_stop_fill(p)'))
+        self.assertIn('if wallet_qty is not None and wallet_qty <= 0:', fn)
+        self.assertIn('DUST HELD', fn)
+
     def test_live_market_sell_never_estimates_fill_from_wallet_or_ticker(self):
         fn = source_of("market_sell")
         self.assertIn("px, filled, _ = fill_info(o, sym, 0.0)", fn)
