@@ -2528,8 +2528,8 @@ def _trade_allocation_key():
     return "successful_buys:" + today()
 
 def default_trade_budget(free_usdt, risk_cap, allocation_cap, minimum=MIN_ORDER_USDT):
-    """First default buy is 5 USDT; later default buys may use the remaining wallet.
-    Existing risk, reserve, exposure, fee and exchange-minimum limits remain binding.
+    """Return a risk-capped allocation; callers choose the minimum for auto or manual buys.
+    The allocation includes the fee allowance deducted by place_market_buy().
     """
     try:
         free = max(0.0, float(free_usdt))
@@ -3605,8 +3605,8 @@ def _open_new_kind(sym, price, sl, tp1, trail, kind, count_key, count, head, det
         bot_health, _, _ = health_scores()
         if bot_health < ENTRY_HEALTH_FLOOR: return False
         free_now = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
-        spend = default_trade_budget(free_now, position_size_momentum(sl_pct, btc_down=btc_down), bot_reserve_room(free_now))
-        if spend < MIN_ORDER_USDT: return False
+        spend = default_trade_budget(free_now, position_size_momentum(sl_pct, btc_down=btc_down), bot_reserve_room(free_now), MIN_TRADE_USDT)
+        if spend < MIN_TRADE_USDT: return False
         try: o = place_market_buy(sym, spend)
         except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
         px, filled, fee = fill_info(o, sym, spend / price)
@@ -8555,6 +8555,13 @@ def newtok_gate(base, x, d):
 def open_new_token(sym, spend, auto=False):
     """Buy a new token under the new-token rules: own stop and trailing stop. Returns True when bought."""
     base = sym.split("/")[0]
+    if auto:
+        try:
+            qready, qreason = qualification_gate(sym, "new-token")
+        except Exception as e:
+            qready, qreason = False, f"qualification check failed: {str(e)[:100]}"
+        if not qready:
+            raise ValueError(f"New-token automatic entry held by six-stage qualification: {qreason[:120]}")
     with EXEC_LOCK:
         if not trading_allowed(): raise ValueError("New-token BUY blocked: bot paused, circuit breaker tripped, daily loss limit reached, or risk valuation unavailable")
         bot_health, ai_health, _ = health_scores()
@@ -8574,7 +8581,8 @@ def open_new_token(sym, spend, auto=False):
         else:
             # A manually entered new-token amount is a ceiling; risk limits and the protected 20% reserve apply.
             spend = math.floor(min(float(spend), free, risk_cap, manual_reserve_room(free)) * 100) / 100
-        if spend < MIN_ORDER_USDT: raise ValueError(f"not enough USDT after risk sizing and reserve allocation cap (free ${free:.2f}, manual room ${manual_reserve_room(free):.2f}, need at least ${MIN_ORDER_USDT:.2f})")
+        required_minimum = MIN_TRADE_USDT if auto else MIN_ORDER_USDT
+        if spend < required_minimum: raise ValueError(f"not enough USDT after risk sizing and reserve allocation cap (free ${free:.2f}, manual room ${manual_reserve_room(free):.2f}, need at least ${required_minimum:.2f})")
         order = place_market_buy(sym, spend)
         px, filled, base_fee = fill_info(order, sym, spend / price)
         qty = max(0.0, float(filled) - float(base_fee or 0))
