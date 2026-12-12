@@ -247,3 +247,11 @@ Still outstanding before production readiness: free-source adapters and source i
 - Long-Term dashboard displays the target reserve and the separately ledger-funded reserve. **No funds have been transferred or credited to the ledger**, and Long-Term order execution remains locked; this is a protected allocation calculation, not an exchange sub-account.
 - Validation: GitHub Actions run `48990372850` passed Python compilation and **21 architecture safety tests**.
 - This does not yet validate live wallet reconciliation, paper order lifecycle, or actual reserve funding. No Render deployment or live order was made.
+
+
+## 2026-12-12 — Phase 7: Reserve reconciliation correction
+- Corrected the reserve model to include any already ledger-funded Long-Term balance in total tracked capital, then subtract only the **unfunded shortfall** from Normal free USDT. This avoids double-withholding once reserve funding is later implemented.
+- Corrected dashboard wording: the 30% target is based on total tracked capital (free wallet USDT + verified Normal tracked exposure + ledger-funded Long-Term reserve), not free USDT alone.
+- Regression test was updated to cover funded-reserve reconciliation and the revised dashboard label.
+- An earlier CI run for this change failed because the test still asserted the old calculation/label; that stale assertion has been corrected in commit `4a22b74369969144d1239ac313e7512241bd5d63`. The corrected test run has not yet been observed as complete.
+- No deployment, reserve transfer or trade was made.
