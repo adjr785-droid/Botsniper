@@ -1003,8 +1003,9 @@ def _create_long_term_schema(c):
         symbol TEXT PRIMARY KEY, base TEXT NOT NULL, chain TEXT DEFAULT '',
         contract_address TEXT DEFAULT '', coingecko_id TEXT DEFAULT '',
         defillama_slug TEXT DEFAULT '', github_repo TEXT DEFAULT '',
-        marked_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'MARKED', notes TEXT DEFAULT '')""")
-    for col, typ in (("coingecko_id", "TEXT DEFAULT ''"), ("defillama_slug", "TEXT DEFAULT ''"), ("github_repo", "TEXT DEFAULT ''")):
+        official_disclosure_url TEXT DEFAULT '', marked_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'MARKED', notes TEXT DEFAULT '')""")
+    for col, typ in (("coingecko_id", "TEXT DEFAULT ''"), ("defillama_slug", "TEXT DEFAULT ''"),
+                     ("github_repo", "TEXT DEFAULT ''"), ("official_disclosure_url", "TEXT DEFAULT ''")):
         try: c.execute(f"ALTER TABLE long_term_coins ADD COLUMN {col} {typ}")
         except Exception as _e: _swallow(_e)
     c.execute("""CREATE TABLE IF NOT EXISTS long_term_raw_data (
@@ -8009,9 +8010,10 @@ def handle_command(txt):
         STATE.pop("await_long_term_mark", None)
         try:
             parts = [x.strip() for x in raw.split("|")]
-            parts += [""] * (6 - len(parts))
+            parts += [""] * (7 - len(parts))
             symbol = long_term_mark_coin(parts[0], chain=parts[1], contract_address=parts[2],
-                                         coingecko_id=parts[3], defillama_slug=parts[4], github_repo=parts[5])
+                                         coingecko_id=parts[3], defillama_slug=parts[4], github_repo=parts[5],
+                                         official_disclosure_url=parts[6])
             show("🌱 LONG TERM\n" + f"✅ {symbol} added to the research list. No order was placed and no funds were allocated.\n\n" + long_term_dashboard_text(), long_term_menu_kb())
         except Exception as e:
             show(f"❌ Could not mark coin: {str(e)[:160]}", long_term_menu_kb())
@@ -8249,7 +8251,7 @@ def _handle_callback(data, mid, use):
         return
     if data == "lt:mark":
         STATE["await_long_term_mark"] = time.time()
-        show("🌱 MARK LONG TERM COIN\nSend: SYMBOL | chain | contract address | CoinGecko ID | DefiLlama slug | GitHub owner/repo. Unknown fields may be left blank. Example: SOL | solana | | solana | solana | solana-labs/solana. This only adds it to research; it does not buy or allocate funds.", inline([[("Cancel", "mode:longterm")]]), None, use); return
+        show("🌱 MARK LONG TERM COIN\nSend: SYMBOL | chain | contract address | CoinGecko ID | DefiLlama slug | GitHub owner/repo | official disclosure URL. Unknown fields may be left blank. The official URL must be on the CoinGecko-listed project homepage. This only adds it to research; it does not buy or allocate funds.", inline([[("Cancel", "mode:longterm")]]), None, use); return
     if data.startswith("q:"):
         action=data[2:]
         if action=="menu": query_menu(use)
@@ -8797,6 +8799,7 @@ def long_term_collect_public_data(symbol):
         _lt_source_health(sym, "Bitget", False, e); log(f"Long Term Bitget data {sym}: {str(e)[:100]}")
     # CoinGecko free public API. An exact CoinGecko ID is required; ticker-only guesses are prohibited.
     cg_id = str(meta.get("coingecko_id") or "").strip()
+    official_homepages = []
     if cg_id:
         try:
             if not cg_ready(): raise RuntimeError("CoinGecko rate-limit cooldown active")
@@ -8814,8 +8817,10 @@ def long_term_collect_public_data(symbol):
                 "max_supply": md.get("max_supply"), "fully_diluted_valuation_usd": (md.get("fully_diluted_valuation") or {}).get("usd"),
                 "twitter_followers": community.get("twitter_followers"), "reddit_subscribers": community.get("reddit_subscribers"),
                 "github_stars": dev.get("stars"), "github_forks": dev.get("forks"),
-                "commits_4_weeks": dev.get("commit_count_4_weeks"), "last_updated": data.get("last_updated")
+                "commits_4_weeks": dev.get("commit_count_4_weeks"), "last_updated": data.get("last_updated"),
+                "official_homepages": [x for x in ((data.get("links") or {}).get("homepage") or []) if x]
             }
+            official_homepages = fields["official_homepages"]
             if str(fields["symbol"] or "").upper() != sym.split("/")[0]: raise ValueError("CoinGecko symbol does not match the marked asset")
             cg_price = float((md.get("current_price") or {}).get("usd") or 0)
             if bitget_price and cg_price and not (0.5 <= cg_price / bitget_price <= 2.0):
@@ -8879,6 +8884,51 @@ def long_term_collect_public_data(symbol):
     else:
         _lt_source_health(sym, "Blockscout", False,
                           "Contract/chain mapping missing or no free Blockscout adapter for this chain")
+    # Official disclosures are accepted only from a homepage linked by the exact CoinGecko asset record.
+    disclosure_url = str(meta.get("official_disclosure_url") or "").strip()
+    if disclosure_url:
+        try:
+            if not disclosure_url.lower().startswith("https://"): raise ValueError("Official disclosure URL must use HTTPS")
+            if not official_homepages:
+                c = conn(True)
+                try:
+                    cached = c.execute("""SELECT value_json FROM long_term_raw_data
+                        WHERE symbol=? AND source='CoinGecko' AND field='official_homepages'
+                        ORDER BY observed_at DESC LIMIT 1""", (sym,)).fetchone()
+                finally: c.close()
+                if cached:
+                    try: official_homepages = json.loads(cached["value_json"]) or []
+                    except Exception: official_homepages = []
+            host_match = re.search(r"^https://([^/]+)", disclosure_url, re.I)
+            host = host_match.group(1).lower().split(":")[0] if host_match else ""
+            official_hosts = set()
+            for home in official_homepages:
+                hm = re.search(r"^https?://([^/]+)", str(home), re.I)
+                if hm: official_hosts.add(hm.group(1).lower().split(":")[0])
+            if not host or not any(host == h or host.endswith("." + h) for h in official_hosts):
+                raise ValueError("Disclosure host is not on the CoinGecko-listed official homepage")
+            resp = requests.get(disclosure_url, headers={"User-Agent":"Mozilla/5.0"}, timeout=15)
+            resp.raise_for_status()
+            final_match = re.search(r"^https://([^/]+)", str(resp.url), re.I)
+            final_host = final_match.group(1).lower().split(":")[0] if final_match else ""
+            if not final_host or not any(final_host == h or final_host.endswith("." + h) for h in official_hosts):
+                raise ValueError("Official disclosure redirected outside the verified project domain")
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            if not any(x in ctype for x in ("text/html", "text/plain")):
+                raise ValueError("Official disclosure is not an HTML/text page")
+            page = resp.text[:500000]
+            page = re.sub(r"(?is)<(script|style|noscript).*?>.*?</\\1>", " ", page)
+            page = html.unescape(re.sub(r"<[^>]+>", " ", page))
+            page = re.sub(r"\\s+", " ", page).strip()[:12000]
+            if len(page) < 80: raise ValueError("Official disclosure page has insufficient readable text")
+            _lt_store_raw(sym, "OfficialDisclosure", {"text": page, "url": resp.url},
+                          resp.url, ttl_seconds=86400, verified=True)
+            _lt_source_health(sym, "OfficialDisclosure", True); collected.append("OfficialDisclosure")
+        except Exception as e:
+            _lt_source_health(sym, "OfficialDisclosure", False, e)
+            log(f"Long Term official disclosure {sym}: {str(e)[:100]}")
+    else:
+        _lt_source_health(sym, "OfficialDisclosure", False, "Official disclosure URL not mapped")
     # GitHub public API; only an explicit owner/repository mapping is accepted.
     repo = str(meta.get("github_repo") or "").strip()
     if repo:
@@ -8936,14 +8986,14 @@ def long_term_ai_assess(symbol, force=False):
         "Score five criteria independently from 0 to 20, but use null when the supplied data does not directly support a score. "
         "Never infer buyback/burn activity from a falling supply number; never infer completed unlocks without explicit unlock evidence. "
         "Never infer utility/adoption from social followers alone. Use only the supplied evidence catalogue. "
-        "For every non-null score, cite one exact evidence_ref from the catalogue; do not invent sources, values, URLs or project facts. "
+        "For every non-null score, cite one exact evidence_ref from the catalogue and include evidence_quote as an exact substring of that field value; do not invent sources, values, URLs or project facts. "
         "RSI and short-term price indicators are NOT fundamental potential criteria. "
         "Return ONLY JSON in this shape: {\"criteria\":{"
-        "\"buyback_burn\":{\"score\":null,\"evidence_ref\":null,\"rationale\":\"\"},"
-        "\"volume\":{\"score\":null,\"evidence_ref\":null,\"rationale\":\"\"},"
-        "\"completed_unlock_cycle\":{\"score\":null,\"evidence_ref\":null,\"rationale\":\"\"},"
-        "\"utility_adoption\":{\"score\":null,\"evidence_ref\":null,\"rationale\":\"\"},"
-        "\"development_sustainability\":{\"score\":null,\"evidence_ref\":null,\"rationale\":\"\"}}}. "
+        "\"buyback_burn\":{\"score\":null,\"evidence_ref\":null,\"evidence_quote\":null,\"rationale\":\"\"},"
+        "\"volume\":{\"score\":null,\"evidence_ref\":null,\"evidence_quote\":null,\"rationale\":\"\"},"
+        "\"completed_unlock_cycle\":{\"score\":null,\"evidence_ref\":null,\"evidence_quote\":null,\"rationale\":\"\"},"
+        "\"utility_adoption\":{\"score\":null,\"evidence_ref\":null,\"evidence_quote\":null,\"rationale\":\"\"},"
+        "\"development_sustainability\":{\"score\":null,\"evidence_ref\":null,\"evidence_quote\":null,\"rationale\":\"\"}}}. "
         "Each evidence_ref must be exactly one catalogue ref; otherwise use null.\n"
         f"ASSET: {sym}\nEVIDENCE CATALOGUE: {json.dumps(evidence, ensure_ascii=False, default=str)[:12000]}"
     )
@@ -8967,11 +9017,13 @@ def long_term_ai_assess(symbol, force=False):
         if score is None or ref not in catalog: continue
         row, value = catalog[ref]
         if row["source"] not in allowed[criterion] or value is None: continue
+        quote = str(item.get("evidence_quote") or "").strip()
+        if not quote or quote not in str(value): continue
         try: score = float(score)
         except Exception: continue
         if not 0 <= score <= 20: continue
         rationale = str(item.get("rationale") or "").strip()[:500]
-        evidence_text = f'{row["field"]}={value}' + (f'; AI rationale: {rationale}' if rationale else "")
+        evidence_text = f'{row["field"]} quote: {quote}' + (f'; AI rationale: {rationale}' if rationale else "")
         long_term_record_observation(sym, criterion, score, evidence_text, row["source"],
             observed_at=int(row["observed_at"]), verified=True,
             expires_at=int(row["expires_at"]), source_url=row["source_url"])
@@ -9020,7 +9072,7 @@ LONG_TERM_SCORE_BANDS = (
     (35, "WEAK"), (20, "CRITICAL"), (0, "POTENTIAL LOST")
 )
 
-def long_term_mark_coin(symbol, chain="", contract_address="", notes="", coingecko_id="", defillama_slug="", github_repo=""):
+def long_term_mark_coin(symbol, chain="", contract_address="", notes="", coingecko_id="", defillama_slug="", github_repo="", official_disclosure_url=""):
     """Mark a Long Term research candidate only; this never places an order or allocates funds."""
     sym = str(symbol or "").upper().replace("-", "/").strip()
     if not sym: raise ValueError("A coin symbol is required")
@@ -9034,13 +9086,15 @@ def long_term_mark_coin(symbol, chain="", contract_address="", notes="", coingec
         if slug and not re.fullmatch(r"[a-z0-9-]+", slug): raise ValueError("DefiLlama slug contains invalid characters")
         if repo and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo): raise ValueError("GitHub repository must be owner/repo")
         c.execute("""INSERT INTO long_term_coins
-                     (symbol,base,chain,contract_address,coingecko_id,defillama_slug,github_repo,marked_at,status,notes)
-                     VALUES(?,?,?,?,?,?,?,?,'MARKED',?)
+                     (symbol,base,chain,contract_address,coingecko_id,defillama_slug,github_repo,official_disclosure_url,marked_at,status,notes)
+                     VALUES(?,?,?,?,?,?,?,?,?,'MARKED',?)
                      ON CONFLICT(symbol) DO UPDATE SET chain=excluded.chain,
                      contract_address=excluded.contract_address,coingecko_id=excluded.coingecko_id,
-                     defillama_slug=excluded.defillama_slug,github_repo=excluded.github_repo,notes=excluded.notes""",
+                     defillama_slug=excluded.defillama_slug,github_repo=excluded.github_repo,
+                     official_disclosure_url=excluded.official_disclosure_url,notes=excluded.notes""",
                   (sym, base, str(chain or "").strip(), str(contract_address or "").strip(),
-                   str(coingecko_id or "").strip().lower(), slug, repo, int(time.time()), str(notes or "")[:500]))
+                   str(coingecko_id or "").strip().lower(), slug, repo, str(official_disclosure_url or "").strip(),
+                   int(time.time()), str(notes or "")[:500]))
         c.commit()
     finally: c.close()
     return sym
