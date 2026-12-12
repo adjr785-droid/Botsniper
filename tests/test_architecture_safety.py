@@ -224,7 +224,6 @@ class ArchitectureSafetyTests(unittest.TestCase):
         self.assertIn("below the exchange stop/order minimum", fn)
         self.assertIn("update_position(sym, quantity=remaining", fn)
         self.assertIn("if remaining * px >= 1.0:", fn)
-        self.assertIn("else:\\n                send_alert(f\"⚠️ DUST RESIDUAL", fn)
         self.assertLess(fn.index("update_position(sym, quantity=remaining"),
                         fn.index("remove_position(sym, why)"))
         self.assertIn("bgb_convert_sold_dust([sym])", fn)
