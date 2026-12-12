@@ -312,3 +312,10 @@ Still outstanding before production readiness: free-source adapters and source i
 - Rotation runs one reviewed pair at a time. It closes the old position through the existing protected sell/position-accounting path; a partial or unconfirmed sell prevents the replacement buy. The replacement uses the shared automatic-buy gate, normal risk sizing, reserve/exposure limits, fee-inclusive $5 minimum, and verified exchange-stop installation.
 - Persistent review states track each order leg. In-flight or ambiguous sell/buy states are quarantined after restart and are never blindly resubmitted; a failed replacement leg leaves proceeds in USDT and raises an alert for reconciliation. The executor is called by the existing 60-second supervisor after the eight-hour review check.
 - Added static regression checks for the rotation state machine, exclusions, revalidation, partial/uncertain outcomes and protected replacement buy. This is staged code only; no live order or Render deployment was made. CI validation pending.
+
+
+## 2026-12-12 — Phase 14: isolated rotation execution simulations
+- Added six executable tests that run the actual rotation state-machine functions against temporary SQLite storage and mocked sell/buy legs; no exchange client, API credentials or live order endpoints are involved.
+- Scenarios cover successful sell-then-buy sequencing, partial sell blocking the replacement, failed STRONG BUY revalidation preserving the old position, interrupted in-flight order quarantine, uncertain replacement buy not being resubmitted, and BGB/manual-position exclusions.
+- CI run `48994375383` (run #72) passed Python 3.11 compilation and **45 tests** (39 architecture tests plus 6 isolated rotation execution simulations).
+- These simulations validate the state-machine decisions and database transitions only. They do not yet test actual Bitget order payloads, partial-fill reconciliation, fee/precision behavior, stop placement, or long-running recovery. No Render deployment and no live orders were made.
