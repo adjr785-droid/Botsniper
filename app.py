@@ -9168,7 +9168,7 @@ def _long_term_paper_market_snapshot(symbol):
             "quote_volume":latest[5]}
 
 def _long_term_paper_live_price(symbol):
-    """Fresh live mark for managing an existing paper position; independent of long daily history."""
+    """Fail-closed live mark for existing paper exits; independent of candle history and fundamentals."""
     if not market_is_active_spot_usdt(symbol):
         raise ValueError("Market is not an active Bitget spot/USDT pair")
     ticker=REAL.fetch_ticker(symbol) or {}
