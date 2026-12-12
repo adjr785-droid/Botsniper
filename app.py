@@ -1035,6 +1035,10 @@ def _create_long_term_schema(c):
     c.execute("""CREATE TABLE IF NOT EXISTS data_source_health (
         source TEXT PRIMARY KEY, status TEXT NOT NULL, last_success INTEGER,
         last_error TEXT DEFAULT '', failures INTEGER NOT NULL DEFAULT 0)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS long_term_source_health (
+        symbol TEXT NOT NULL, source TEXT NOT NULL, status TEXT NOT NULL,
+        last_success INTEGER, last_error TEXT DEFAULT '', failures INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(symbol,source))""")
     c.execute("""CREATE TABLE IF NOT EXISTS scanner_runs (
         id INTEGER PRIMARY KEY AUTOINCREMENT, started_at INTEGER NOT NULL,
         finished_at INTEGER, status TEXT NOT NULL, stage TEXT DEFAULT '',
@@ -8722,19 +8726,19 @@ def auto_rotation_review_pass(force=False):
 
 LONG_TERM_DATA_REFRESH_SECONDS = max(3600, _eint("LONG_TERM_DATA_REFRESH_SECONDS", str(6 * 3600)))
 
-def _lt_source_health(source, ok, error=""):
+def _lt_source_health(symbol, source, ok, error=""):
     c = conn(True)
     try:
         if ok:
-            c.execute("""INSERT INTO data_source_health(source,status,last_success,last_error,failures)
-                         VALUES(?,'OK',?,'',0) ON CONFLICT(source) DO UPDATE SET
+            c.execute("""INSERT INTO long_term_source_health(symbol,source,status,last_success,last_error,failures)
+                         VALUES(?,?,'OK',?,'',0) ON CONFLICT(symbol,source) DO UPDATE SET
                          status='OK',last_success=excluded.last_success,last_error='',failures=0""",
-                      (source, int(time.time())))
+                      (symbol, source, int(time.time())))
         else:
-            c.execute("""INSERT INTO data_source_health(source,status,last_error,failures)
-                         VALUES(?,'ERROR',?,1) ON CONFLICT(source) DO UPDATE SET
-                         status='ERROR',last_error=excluded.last_error,failures=data_source_health.failures+1""",
-                      (source, str(error)[:300]))
+            c.execute("""INSERT INTO long_term_source_health(symbol,source,status,last_error,failures)
+                         VALUES(?,?,'ERROR',?,1) ON CONFLICT(symbol,source) DO UPDATE SET
+                         status='ERROR',last_error=excluded.last_error,failures=long_term_source_health.failures+1""",
+                      (symbol, source, str(error)[:300]))
         c.commit()
     finally: c.close()
 
@@ -8762,10 +8766,12 @@ def long_term_collect_public_data(symbol):
         meta = dict(row)
     finally: c.close()
     collected = []
+    bitget_price = None
     # Bitget public market observations: market timing/liquidity, not fundamental potential.
     try:
         ticker = exchange.fetch_ticker(sym) or {}
         price = float(ticker.get("last") or 0)
+        bitget_price = price
         volume = float(ticker.get("quoteVolume") or 0)
         if price <= 0 or volume <= 0: raise ValueError("Bitget price/24h volume missing")
         book = exchange.fetch_order_book(sym, limit=20) or {}
@@ -8776,9 +8782,9 @@ def long_term_collect_public_data(symbol):
         _lt_store_raw(sym, "Bitget", {"price_usdt": price, "quote_volume_24h_usdt": volume,
                      "best_bid": bid, "best_ask": ask, "spread_pct": spread},
                      "https://www.bitget.com/api-doc/common/market", ttl_seconds=300, verified=True)
-        _lt_source_health("Bitget", True); collected.append("Bitget")
+        _lt_source_health(sym, "Bitget", True); collected.append("Bitget")
     except Exception as e:
-        _lt_source_health("Bitget", False, e); log(f"Long Term Bitget data {sym}: {str(e)[:100]}")
+        _lt_source_health(sym, "Bitget", False, e); log(f"Long Term Bitget data {sym}: {str(e)[:100]}")
     # CoinGecko free public API. An exact CoinGecko ID is required; ticker-only guesses are prohibited.
     cg_id = str(meta.get("coingecko_id") or "").strip()
     if cg_id:
@@ -8801,12 +8807,22 @@ def long_term_collect_public_data(symbol):
                 "commits_4_weeks": dev.get("commit_count_4_weeks"), "last_updated": data.get("last_updated")
             }
             if str(fields["symbol"] or "").upper() != sym.split("/")[0]: raise ValueError("CoinGecko symbol does not match the marked asset")
+            cg_price = float((md.get("current_price") or {}).get("usd") or 0)
+            if bitget_price and cg_price and not (0.5 <= cg_price / bitget_price <= 2.0):
+                raise ValueError("CoinGecko price conflicts materially with Bitget; source rejected")
+            contract = str(meta.get("contract_address") or "").strip().lower()
+            chain = str(meta.get("chain") or "").strip().lower()
+            if contract:
+                platforms = data.get("platforms") or {}
+                mapped_contract = str(platforms.get(chain) or "").strip().lower()
+                if not chain or not mapped_contract or mapped_contract != contract:
+                    raise ValueError("CoinGecko chain/contract identity does not match the marked coin")
             _lt_store_raw(sym, "CoinGecko", fields, url, ttl_seconds=86400, verified=True)
-            _lt_source_health("CoinGecko", True); collected.append("CoinGecko")
+            _lt_source_health(sym, "CoinGecko", True); collected.append("CoinGecko")
         except Exception as e:
-            _lt_source_health("CoinGecko", False, e); log(f"Long Term CoinGecko {sym}: {str(e)[:100]}")
+            _lt_source_health(sym, "CoinGecko", False, e); log(f"Long Term CoinGecko {sym}: {str(e)[:100]}")
     else:
-        _lt_source_health("CoinGecko", False, "Exact CoinGecko ID not mapped; ticker-only matching is not accepted")
+        _lt_source_health(sym, "CoinGecko", False, "Exact CoinGecko ID not mapped; ticker-only matching is not accepted")
     # DefiLlama public protocol endpoint; only an explicit slug is accepted.
     llama = str(meta.get("defillama_slug") or "").strip()
     if llama:
@@ -8815,15 +8831,17 @@ def long_term_collect_public_data(symbol):
             resp = requests.get(url, timeout=15); resp.raise_for_status(); data = resp.json()
             tvl = data.get("tvl") or []
             latest_tvl = tvl[-1] if tvl else {}
+            if str(data.get("symbol") or "").upper() != sym.split("/")[0]:
+                raise ValueError("DefiLlama protocol symbol does not match the marked asset")
             fields = {"name": data.get("name"), "symbol": data.get("symbol"), "category": data.get("category"),
                       "chains": data.get("chains"), "current_tvl_usd": latest_tvl.get("totalLiquidityUSD"),
                       "tvl_observed_at": latest_tvl.get("date"), "url": data.get("url")}
             _lt_store_raw(sym, "DefiLlama", fields, url, ttl_seconds=86400, verified=True)
-            _lt_source_health("DefiLlama", True); collected.append("DefiLlama")
+            _lt_source_health(sym, "DefiLlama", True); collected.append("DefiLlama")
         except Exception as e:
-            _lt_source_health("DefiLlama", False, e); log(f"Long Term DefiLlama {sym}: {str(e)[:100]}")
+            _lt_source_health(sym, "DefiLlama", False, e); log(f"Long Term DefiLlama {sym}: {str(e)[:100]}")
     else:
-        _lt_source_health("DefiLlama", False, "DefiLlama protocol slug not mapped")
+        _lt_source_health(sym, "DefiLlama", False, "DefiLlama protocol slug not mapped")
     # GitHub public API; only an explicit owner/repository mapping is accepted.
     repo = str(meta.get("github_repo") or "").strip()
     if repo:
@@ -8840,11 +8858,11 @@ def long_term_collect_public_data(symbol):
                       "open_issues": data.get("open_issues_count"), "archived": data.get("archived"),
                       "pushed_at": data.get("pushed_at"), "latest_commit_at": latest_commit}
             _lt_store_raw(sym, "GitHub", fields, url, ttl_seconds=86400, verified=True)
-            _lt_source_health("GitHub", True); collected.append("GitHub")
+            _lt_source_health(sym, "GitHub", True); collected.append("GitHub")
         except Exception as e:
-            _lt_source_health("GitHub", False, e); log(f"Long Term GitHub {sym}: {str(e)[:100]}")
+            _lt_source_health(sym, "GitHub", False, e); log(f"Long Term GitHub {sym}: {str(e)[:100]}")
     else:
-        _lt_source_health("GitHub", False, "Official GitHub repository not mapped")
+        _lt_source_health(sym, "GitHub", False, "Official GitHub repository not mapped")
     return collected
 
 def long_term_collect_loop():
