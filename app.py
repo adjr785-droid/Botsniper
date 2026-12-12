@@ -2982,7 +2982,15 @@ def _manage_positions_locked():
             trail_pct = float(p.get('trail_pct') or (NEW_TRAIL_PCT if p.get('kind') == 'new' else TRAIL_PCT))  # honour each strategy's stored trail; legacy rows use defaults
             if not math.isfinite(trail_pct) or trail_pct <= 0: trail_pct = TRAIL_PCT
 
-            if totals is not None and float(totals.get(coin, 0) or 0) * price < 1.0:
+            wallet_qty = float(totals.get(coin, 0) or 0) if totals is not None else None
+            if wallet_qty is not None and wallet_qty > 0 and wallet_qty * price < 1.0:
+                # A positive sub-$1 wallet balance is still-held dust, not evidence that a stop filled.
+                # Keep it tracked and avoid repeated market-sell attempts below the exchange minimum.
+                _alert_throttled("dust-managed:" + sym,
+                    f"🧹 DUST HELD {sym}: {wallet_qty:.8g} remains in the wallet (about {wallet_qty * price:.4f} USDT); position stays tracked and no market sell is attempted below the order minimum.", every=3600)
+                continue
+
+            if wallet_qty is not None and wallet_qty <= 0 or (wallet_qty is not None and wallet_qty * price < 1.0):
                 fill_px, fill_qty, exit_fee, exact, fee_estimated = closed_stop_fill(p)
                 if not exact and not PAPER["on"]:
                     first = STATE.setdefault("gone_first", {}).setdefault(sym, time.time())
