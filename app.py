@@ -75,6 +75,8 @@ RSI_MIN, RSI_MAX = 42.0, 68.0
 MAX_EXTENSION_PCT = 3.5
 LOOP_SECONDS = 20
 SCAN_SECONDS = max(30, _eint("SCAN_SECONDS", "60"))
+SCAN_WATCHDOG_SECONDS = max(180, _eint("SCAN_WATCHDOG_SECONDS", str(max(300, SCAN_SECONDS * 4))))
+SCAN_RESTART_GRACE_SECONDS = max(120, _eint("SCAN_RESTART_GRACE_SECONDS", "180"))
 HOURLY_BALANCE = os.getenv("HOURLY_BALANCE", "1") == "1"
 BTC_RSI_MIN = 45.0
 BTC_DROP_1H_PCT = 1.5
@@ -995,6 +997,39 @@ def conn(live=False):
     c.execute("PRAGMA synchronous=NORMAL")
     return c
 
+def _create_long_term_schema(c):
+    """Create isolated Long Term research, reserve, position and audit tables; never shares Normal positions."""
+    c.execute("""CREATE TABLE IF NOT EXISTS long_term_coins (
+        symbol TEXT PRIMARY KEY, base TEXT NOT NULL, chain TEXT DEFAULT '',
+        contract_address TEXT DEFAULT '', marked_at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'MARKED', notes TEXT DEFAULT '')""")
+    c.execute("""CREATE TABLE IF NOT EXISTS long_term_observations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, criterion TEXT NOT NULL,
+        score REAL, evidence TEXT NOT NULL, source TEXT NOT NULL, source_url TEXT DEFAULT '',
+        observed_at INTEGER NOT NULL, expires_at INTEGER, verified INTEGER NOT NULL DEFAULT 0)""")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_lt_obs_symbol_criterion ON long_term_observations(symbol,criterion,observed_at)")
+    c.execute("""CREATE TABLE IF NOT EXISTS long_term_reserve_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, amount_usdt REAL NOT NULL,
+        fee_usdt REAL NOT NULL DEFAULT 0, reference TEXT DEFAULT '', created_at INTEGER NOT NULL)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS long_term_positions (
+        symbol TEXT PRIMARY KEY, quantity REAL NOT NULL, avg_entry REAL NOT NULL,
+        invested_usdt REAL NOT NULL, opened_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'OPEN')""")
+    c.execute("""CREATE TABLE IF NOT EXISTS long_term_orders (
+        order_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, side TEXT NOT NULL,
+        amount REAL NOT NULL, price REAL, fee_usdt REAL DEFAULT 0, status TEXT NOT NULL,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS long_term_cycles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, cycle_no INTEGER NOT NULL,
+        buy_at INTEGER, sell_at INTEGER, buy_price REAL, sell_price REAL,
+        quantity REAL, fees_usdt REAL DEFAULT 0, net_pnl_usdt REAL, exit_reason TEXT DEFAULT '')""")
+    c.execute("""CREATE TABLE IF NOT EXISTS data_source_health (
+        source TEXT PRIMARY KEY, status TEXT NOT NULL, last_success INTEGER,
+        last_error TEXT DEFAULT '', failures INTEGER NOT NULL DEFAULT 0)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS scanner_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, started_at INTEGER NOT NULL,
+        finished_at INTEGER, status TEXT NOT NULL, stage TEXT DEFAULT '',
+        symbols_seen INTEGER DEFAULT 0, error TEXT DEFAULT '')""")
+
 def init_db():
     c = conn()
     c.execute('''CREATE TABLE IF NOT EXISTS positions (symbol TEXT PRIMARY KEY, entry_price REAL, quantity REAL, stop_loss REAL, peak_price REAL, opened_at INTEGER, tp1_done INTEGER DEFAULT 0)''')
@@ -1010,6 +1045,7 @@ def init_db():
     c.execute('''CREATE TABLE IF NOT EXISTS coins (base TEXT PRIMARY KEY, status TEXT, reason TEXT, price REAL, pct REAL, vol REAL, first_seen INTEGER, last_seen INTEGER)''')
     c.execute("CREATE TABLE IF NOT EXISTS coin_history (base TEXT NOT NULL, bucket INTEGER NOT NULL, price REAL, pct REAL, vol REAL, PRIMARY KEY(base,bucket))")
     c.execute("CREATE INDEX IF NOT EXISTS idx_coin_history_bucket ON coin_history(bucket)")
+    _create_long_term_schema(c)
     c.execute("CREATE TABLE IF NOT EXISTS coin_watch (symbol TEXT PRIMARY KEY, status TEXT, reason TEXT, price REAL, change_pct REAL, rsi REAL, ma5 REAL, ma10 REAL, last_seen INTEGER, stopped_at INTEGER DEFAULT 0, dca_done INTEGER DEFAULT 0)")
     for col, typ in [("dca_done", "INTEGER DEFAULT 0"), ("last_dca_at", "INTEGER DEFAULT 0")]:
         try: c.execute(f"ALTER TABLE positions ADD COLUMN {col} {typ}")
@@ -1028,6 +1064,7 @@ def init_db():
             live_c.execute("""CREATE TABLE IF NOT EXISTS coins (base TEXT PRIMARY KEY, status TEXT, reason TEXT, price REAL, pct REAL, vol REAL, first_seen INTEGER, last_seen INTEGER)""")
             live_c.execute("""CREATE TABLE IF NOT EXISTS coin_history (base TEXT NOT NULL, bucket INTEGER NOT NULL, price REAL, pct REAL, vol REAL, PRIMARY KEY(base,bucket))""")
             live_c.execute("CREATE INDEX IF NOT EXISTS idx_coin_history_bucket ON coin_history(bucket)")
+            _create_long_term_schema(live_c)
             live_c.execute("""CREATE TABLE IF NOT EXISTS live_holdings (coin TEXT PRIMARY KEY, symbol TEXT, amount REAL NOT NULL, price REAL, value_usdt REAL, checked_at INTEGER NOT NULL)""")
             live_c.commit()
         finally:
@@ -2587,11 +2624,10 @@ def place_market_buy(sym, spend):
 def open_trade(sym, chg, rsi, reason, rebuy=False):
     try: _pre_candles = exchange.fetch_ohlcv(sym, "1h", limit=55) or []      # public data: read before the order lock so buttons never wait for it
     except Exception: _pre_candles = None
-    if not rebuy:
-        qready,qreason=qualification_gate(sym,"pullback")
-        if not qready:
-            _scan_note("pb_entry", f"{sym} awaiting six-stage qualification: {qreason[:120]}")
-            return False
+    qready,qreason=qualification_gate(sym,"pullback-rebuy" if rebuy else "pullback")
+    if not qready:
+        _scan_note("pb_entry", f"{sym} awaiting six-stage qualification: {qreason[:120]}")
+        return False
     with EXEC_LOCK:
         # Final execution-time check: a stale scanner result must never bypass the regime router.
         if not rebuy and not regime_allows("pullback"):
@@ -3018,10 +3054,10 @@ def regime_allows(kind):
 
 def scan_and_buy():
     if not STRATEGY_PULLBACK: _scan_note("pb", "OFF"); return False
-    if not regime_allows("pullback"): _scan_note("pb", "paused by market-regime selector"); return False
-    if not plan_allows("pullback"): _scan_note("pb", "OFF today - AI vote"); return False
     npos = len(get_positions())
-    auto_allowed = trading_allowed() and npos < MAX_OPEN_POSITIONS
+    # Keep discovery active while pause, regime, AI plan or position limits block execution.
+    auto_allowed = (trading_allowed() and npos < MAX_OPEN_POSITIONS
+                    and regime_allows("pullback") and plan_allows("pullback"))
     btc_clear = btc_ok()   # BTC down only blocks BUYING: the scan below keeps running so Gates and the scanner monitor stay fresh
     tickers = exchange.fetch_tickers(); cands = []
     held = {p['symbol'] for p in get_positions()}; top15 = top15_marketcap_symbols(); topset = top_token_set()
@@ -3227,7 +3263,7 @@ def momentum_scan():
     if not STRATEGY_MOMENTUM: return
     if time.time() - STATE.get("momentum_last_scan", 0) < MOMENTUM_SCAN_SECONDS: return
     STATE["momentum_last_scan"] = time.time()
-    if not trading_allowed(): _scan_note("mo", "screen skipped - paused / daily loss limit"); return
+    # Discovery is independent of trade permission; execution remains gated in scan_and_buy_momentum().
     try:
         STATE["momentum"] = momentum_screener()
         _scan_note("mo", f"screened {(STATE.get('monitor') or {}).get('scored', 0)} of {STATE['scanstat']['mo']['universe']} coins in {STATE['scanstat']['mo']['secs']:.1f}s ({STATE['scanstat']['mo']['workers']} workers) · {sum(1 for r in STATE['momentum'] if _is_buy_advice(r))} buy-advice")
@@ -3508,10 +3544,16 @@ def verdict_flag(x, c24):
     return "STRONG SELL" if d == "STRONG SELL" else "SELL" if d == "SELL" else None
 
 def verdict_block(sym, t=None):
+    """Fail closed when the configured verdict safety check cannot be completed."""
     if not VERDICT_BLOCK: return None
     try:
-        x = entry_timing(sym, t); return verdict_flag(x, x.get("change24"))
-    except Exception: return None
+        x = entry_timing(sym, t)
+        if not isinstance(x, dict) or not x.get("price") or x.get("rsi") is None:
+            return "DATA UNAVAILABLE"
+        return verdict_flag(x, x.get("change24"))
+    except Exception as e:
+        note_error("verdict_gate", e)
+        return "DATA UNAVAILABLE"
 
 def verdict_exit_pass():
     """Sell automatic positions whose verdict turned SELL / FALLING KNIFE / OVERBOUGHT. Manual positions are yours: never sold by this."""
@@ -3563,14 +3605,24 @@ def _bounce_signal(o1h, sym):
     return {"rsi": rsi, "low": min(float(x[3]) for x in o1h[-7:-1]), "ma10": sum(closes[-10:]) / 10}
 
 def _open_new_kind(sym, price, sl, tp1, trail, kind, count_key, count, head, detail):
+    # Every automatic strategy shares the six-stage qualification; unknown data blocks entry.
+    qready, qreason = qualification_gate(sym, kind)
+    if not qready:
+        _scan_note("ns_entry", f"{sym} awaiting six-stage qualification: {qreason[:120]}")
+        return False
     # Keep the DCA trigger (-4%) safely ahead of the exchange stop (at least -6%).
     sl = min(float(sl), float(price) * (1 - DCA_MIN_STOP_PCT / 100.0))
     sl_pct = (price - sl) / price * 100; tp_pct = (tp1 - price) / price * 100
     btc_down = bool(STATE.get("btc_blocked"))
     with EXEC_LOCK:
         # All breakout, bounce, verdict and generated-strategy orders pass one final shared gate.
-        if not regime_allows(kind):
-            _scan_note("ns_entry", f"blocked {sym}: {kind} not permitted by current market regime")
+        # Revalidate the six-stage verdict immediately before an order; stale BUY verdicts are revoked.
+        qready, qreason = qualification_gate(sym, kind + "-final")
+        if not qready:
+            _scan_note("ns_entry", f"blocked {sym}: qualification not current ({qreason[:100]})")
+            return False
+        if not regime_allows(kind) or not plan_allows(kind):
+            _scan_note("ns_entry", f"blocked {sym}: {kind} not permitted by strategy/regime controls")
             return False
         if not trading_allowed() or any(p["symbol"] == sym for p in get_positions()) or len(get_positions()) >= MAX_OPEN_POSITIONS: return False
         bot_health, _, _ = health_scores()
@@ -3610,13 +3662,14 @@ def scan_new_strategies():
     kv_, cv = f"vb_count:{today()}", 0
     try: cv = int(kv_get(kv_, 0) or 0)
     except Exception: cv = 0
-    do_b = STRATEGY_BREAKOUT and plan_allows("breakout") and regime_allows("breakout") and (not _daycap(cb)); do_n = STRATEGY_BOUNCE and plan_allows("bounce") and regime_allows("bounce") and (not _daycap(cn))
-    do_v = STRATEGY_VERDICT and plan_allows("verdict") and regime_allows("verdict") and (not _daycap(cv))
+    # Signal discovery is not suppressed by trading pause, market regime or daily execution caps.
+    do_b = STRATEGY_BREAKOUT and (not _daycap(cb)); do_n = STRATEGY_BOUNCE and (not _daycap(cn))
+    do_v = STRATEGY_VERDICT and (not _daycap(cv))
     cg = {}
     for q in plan_gens():
         try: cg[q["id"]] = int(kv_get(f"g_count:{today()}:{q['id']}", 0) or 0)
         except Exception: cg[q["id"]] = 0
-    gspecs = [q for q in plan_gens() if regime_allows("ai") and not _daycap(cg.get(q["id"], 0))]
+    gspecs = [q for q in plan_gens() if not _daycap(cg.get(q["id"], 0))]
     if not (do_b or do_n or do_v or gspecs): _scan_note("ns", "daily limit used"); return
     held = {p["symbol"] for p in get_positions()}
     uni = sorted([r for r in token_universe() if r[2] >= MIN_VOLUME_USDT and f"{r[0]}/USDT" not in held], key=lambda r: -r[2])[:NEWSTRAT_CANDIDATES]
@@ -3643,6 +3696,8 @@ def scan_new_strategies():
         try:
             t = exchange.fetch_ticker(sym); price = float(t.get('last') or 0)
             if price <= 0 or not _new_gate(sym, t): continue
+            if not trading_allowed() or not plan_allows("breakout" if b else "bounce" if n else "verdict" if v else "ai"): continue
+            if not regime_allows("breakout" if b else "bounce" if n else "verdict" if v else "ai"): continue
             atr = _atr(o1h, 14)
             if not atr or atr <= 0: continue
             if b:
@@ -8329,25 +8384,54 @@ def analyze_coin(sym):
 
 # ---------------- BACKGROUND SCAN CYCLE ----------------
 def _scan_cycle_bg():
-    """Keep slow market-universe scans off the position-management heartbeat."""
-    _L.ctx = "scan"  # route every scanner request through the shared rate-limited scan client
+    """Run discovery stages independently; one strategy exception cannot suppress later discovery."""
+    _L.ctx = "scan"
+    started = time.time()
+    STATE.update(scan_running=True, scan_started=started, scan_heartbeat=started, scan_stage="starting")
+    run_id = None
     try:
-        # Refresh BTC state and the broad-market regime before any automatic strategy can enter.
-        try: btc_ok()
-        except Exception as e: log(f"regime BTC refresh: {str(e)[:80]}")
-        update_market_regime()
-        scan_and_buy()
-        momentum_scan()
-        scan_and_buy_momentum()
-        scan_new_strategies()
+        try:
+            c = conn(True)
+            cur = c.execute("INSERT INTO scanner_runs(started_at,status,stage) VALUES(?,?,?)",
+                            (int(started), "RUNNING", "starting"))
+            run_id = cur.lastrowid; c.commit(); c.close()
+        except Exception as e: log(f"scanner run ledger unavailable: {str(e)[:80]}")
+        stages = [
+            ("btc_refresh", btc_ok),
+            ("market_regime", update_market_regime),
+            ("pullback_discovery", scan_and_buy),
+            ("momentum_discovery", momentum_scan),
+            ("momentum_execution", scan_and_buy_momentum),
+            ("other_strategy_discovery", scan_new_strategies)
+        ]
+        errors = []
+        for name, fn in stages:
+            STATE.update(scan_stage=name, scan_heartbeat=time.time())
+            try: fn()
+            except Exception as e:
+                errors.append(f"{name}: {str(e)[:160]}")
+                log(f"scan stage {name} failed: {str(e)[:120]}")
+                note_error("scan_" + name, e)
+            finally:
+                STATE["scan_heartbeat"] = time.time()
+        STATE["scan_last_error"] = "; ".join(errors)[:800]
+        STATE["scan_last_success"] = time.time() if not errors else STATE.get("scan_last_success", 0)
+        if run_id:
+            c = conn(True)
+            c.execute("UPDATE scanner_runs SET finished_at=?,status=?,stage=?,error=? WHERE id=?",
+                      (int(time.time()), "OK" if not errors else "PARTIAL", "finished",
+                       STATE["scan_last_error"], run_id))
+            c.commit(); c.close()
     except Exception as e:
-        log(f"scan cycle error: {e}"); note_error("scan_cycle", e)
+        log(f"scan cycle fatal error: {e}"); note_error("scan_cycle", e)
+        if run_id:
+            try:
+                c=conn(True); c.execute("UPDATE scanner_runs SET finished_at=?,status='FAILED',error=? WHERE id=?",
+                    (int(time.time()),str(e)[:800],run_id)); c.commit(); c.close()
+            except Exception as _e: _swallow(_e)
     finally:
-        STATE["scan_running"] = False
-        STATE["scan_finished"] = time.time()
+        STATE.update(scan_running=False, scan_finished=time.time(), scan_heartbeat=time.time(), scan_stage="idle")
         _L.ctx = None
-        # Continuous discovery uses its own configurable interval; the engine's
-        # position/stop heartbeat remains independent and overlap is prevented.
         if STATE.get("scan_continuous", True):
             time.sleep(SCAN_SECONDS)
             if not STATE.get("scan_running"):
@@ -8527,6 +8611,121 @@ def newtok_screen(mid=None):
     kb.append([("⚙️ New-token rules", "cg:newtok"), ("🌐 Market", "m:market")])
     show(newtok_text(), inline(kb), None, mid)
 
+# ---------------- LONG TERM MODE: isolated research and reserve foundation ----------------
+LONG_TERM_CRITERIA = (
+    "buyback_burn", "volume", "completed_unlock_cycle",
+    "utility_adoption", "development_sustainability"
+)
+LONG_TERM_CRITERION_LABELS = {
+    "buyback_burn": "Buyback and burn",
+    "volume": "Volume",
+    "completed_unlock_cycle": "Completed unlock cycle",
+    "utility_adoption": "Utility and adoption",
+    "development_sustainability": "Development and sustainability"
+}
+LONG_TERM_SCORE_BANDS = (
+    (80, "EXCELLENT"), (65, "STRONG"), (50, "CAUTION"),
+    (35, "WEAK"), (20, "CRITICAL"), (0, "POTENTIAL LOST")
+)
+
+def long_term_mark_coin(symbol, chain="", contract_address="", notes=""):
+    """Mark a Long Term research candidate only; this never places an order or allocates funds."""
+    sym = str(symbol or "").upper().replace("-", "/").strip()
+    if not sym: raise ValueError("A coin symbol is required")
+    if "/" not in sym: sym = sym + "/USDT"
+    base = sym.split("/", 1)[0]
+    if base in STABLES: raise ValueError("Stablecoins cannot be marked as Long Term investment candidates")
+    c = conn(True)
+    try:
+        c.execute("""INSERT INTO long_term_coins(symbol,base,chain,contract_address,marked_at,status,notes)
+                     VALUES(?,?,?,?,?,'MARKED',?)
+                     ON CONFLICT(symbol) DO UPDATE SET chain=excluded.chain,
+                     contract_address=excluded.contract_address,notes=excluded.notes""",
+                  (sym, base, str(chain or "").strip(), str(contract_address or "").strip(),
+                   int(time.time()), str(notes or "")[:500]))
+        c.commit()
+    finally: c.close()
+    return sym
+
+def long_term_record_observation(symbol, criterion, score, evidence, source, observed_at=None,
+                                 verified=False, expires_at=None, source_url=""):
+    """Store sourced evidence. Scores are 0-20 per criterion; unverified/expired data never qualifies."""
+    sym = str(symbol or "").upper().replace("-", "/").strip()
+    if "/" not in sym: sym += "/USDT"
+    criterion = str(criterion or "").strip().lower()
+    if criterion not in LONG_TERM_CRITERIA: raise ValueError("Unknown Long Term criterion")
+    if score is not None and not 0 <= float(score) <= 20: raise ValueError("Criterion score must be between 0 and 20")
+    evidence, source = str(evidence or "").strip(), str(source or "").strip()
+    if not evidence or not source: raise ValueError("Evidence and source are mandatory")
+    observed = int(observed_at or time.time())
+    expiry = int(expires_at) if expires_at is not None else None
+    c = conn(True)
+    try:
+        c.execute("""INSERT INTO long_term_observations
+            (symbol,criterion,score,evidence,source,source_url,observed_at,expires_at,verified)
+            VALUES(?,?,?,?,?,?,?,?,?)""",
+            (sym, criterion, float(score) if score is not None else None, evidence[:2000],
+             source[:120], str(source_url or "")[:500], observed, expiry, int(bool(verified))))
+        c.commit()
+    finally: c.close()
+    return True
+
+def long_term_assessment(symbol, now=None):
+    """Return a five-criterion assessment; incomplete/stale/unverified evidence cannot produce a score."""
+    sym = str(symbol or "").upper().replace("-", "/").strip()
+    if "/" not in sym: sym += "/USDT"
+    now = int(now or time.time())
+    c = conn(True)
+    try:
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM long_term_observations WHERE symbol=? ORDER BY observed_at DESC,id DESC", (sym,))]
+    finally: c.close()
+    latest = {}
+    for row in rows:
+        latest.setdefault(row["criterion"], row)
+    criteria, scores = {}, []
+    for key in LONG_TERM_CRITERIA:
+        row = latest.get(key)
+        valid = bool(row and row.get("verified") and row.get("evidence") and row.get("source")
+                     and row.get("score") is not None
+                     and (row.get("expires_at") is None or int(row["expires_at"]) > now)
+                     and int(row.get("observed_at") or 0) <= now)
+        criteria[key] = {
+            "label": LONG_TERM_CRITERION_LABELS[key],
+            "score": float(row["score"]) if valid else None,
+            "source": row.get("source") if row else None,
+            "observed_at": int(row["observed_at"]) if row else None,
+            "valid": valid,
+            "evidence": row.get("evidence") if row else None
+        }
+        if valid: scores.append(float(row["score"]))
+    if len(scores) != len(LONG_TERM_CRITERIA):
+        return {"symbol": sym, "complete": False, "score": None, "status": "INCOMPLETE", "criteria": criteria}
+    total = sum(scores)
+    status = next(label for floor, label in LONG_TERM_SCORE_BANDS if total >= floor)
+    return {"symbol": sym, "complete": True, "score": round(total, 1), "status": status, "criteria": criteria}
+
+def long_term_reserve_balance():
+    """Ledger balance only; no funds are assigned until an explicit reserve-funding action is implemented."""
+    c = conn(True)
+    try:
+        row = c.execute("SELECT COALESCE(SUM(amount_usdt-fee_usdt),0) AS balance FROM long_term_reserve_ledger").fetchone()
+        return max(0.0, float(row["balance"] or 0))
+    finally: c.close()
+
+def long_term_dashboard_text():
+    c = conn(True)
+    try: coins = [dict(r) for r in c.execute("SELECT * FROM long_term_coins ORDER BY marked_at DESC")]
+    finally: c.close()
+    lines = ["🌱 LONG TERM", "━━━━━━━━━━━━━━━━", f"Dedicated reserve: {long_term_reserve_balance():,.2f} USDT",
+             "No funds are transferred from Normal mode automatically.", ""]
+    if not coins: lines.append("No coins marked yet.")
+    for row in coins:
+        a = long_term_assessment(row["symbol"])
+        score = f'{a["score"]:.1f}/100 · {a["status"]}' if a["complete"] else "INCOMPLETE DATA · NO BUY"
+        lines.append(f'{row["base"]}: {score}')
+    return "\n".join(lines)
+
 # ---------------- MAIN ENGINE ----------------
 def run_bot():
     try: saved_mode = kv_get("paper_mode", None)
@@ -8615,12 +8814,42 @@ def run_bot():
         except Exception as e: log(f"Loop Error: {e}")
         time.sleep(LOOP_SECONDS)
 
+def scanner_watchdog():
+    """Detect a wedged or missing scan cycle without overlapping a still-running scanner."""
+    now = time.time()
+    if STATE.get("scan_running"):
+        last = float(STATE.get("scan_heartbeat") or STATE.get("scan_started") or now)
+        age = now - last
+        if age > SCAN_WATCHDOG_SECONDS:
+            first = float(STATE.get("scan_stalled_at") or now)
+            STATE["scan_stalled_at"] = first
+            _alert_throttled("scanner_stalled", f"🚨 SCANNER STALLED: stage {STATE.get('scan_stage','unknown')} has made no progress for {int(age)} seconds. Discovery is not considered healthy.", every=300)
+            if now - first >= SCAN_RESTART_GRACE_SECONDS:
+                log("scanner watchdog: no progress after alert grace; restarting process to recover scanner thread")
+                try: kv_set("last_exit", "scanner_stall"); backup_now(True)
+                except Exception as _e: _swallow(_e)
+                os._exit(1)
+        return
+    STATE.pop("scan_stalled_at", None)
+    last_finish = float(STATE.get("scan_finished") or STATE.get("scan_started") or 0)
+    if STATE.get("scan_continuous", True) and (not last_finish or now - last_finish > max(SCAN_WATCHDOG_SECONDS, SCAN_SECONDS * 3)):
+        lock = STATE.setdefault("scan_watchdog_lock", threading.Lock())
+        if lock.acquire(False):
+            try:
+                if not STATE.get("scan_running"):
+                    STATE["scan_running"] = True; STATE["scan_started"] = now; STATE["scan_heartbeat"] = now
+                    send_alert("⚠️ Scanner heartbeat missing; watchdog restarted the discovery cycle.", layer="alert")
+                    threading.Thread(target=_scan_cycle_bg, daemon=True).start()
+            finally: lock.release()
+
 def supervisor():
     th = {"engine": threading.Thread(target=run_bot, daemon=True), "telegram": threading.Thread(target=listen_telegram, daemon=True)}
     for t in th.values(): t.start()
     fn = {"engine": run_bot, "telegram": listen_telegram}
     while True:
         time.sleep(30)
+        try: scanner_watchdog()
+        except Exception as e: log(f"scanner watchdog error: {str(e)[:100]}")
         for name in list(th):
             if not th[name].is_alive():
                 send_alert(f"🩺 {name} thread died; restarted."); log(f"restarting {name}")
