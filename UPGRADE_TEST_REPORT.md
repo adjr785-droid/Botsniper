@@ -271,3 +271,15 @@ Still outstanding before production readiness: free-source adapters and source i
 - This is a **manual simulation plumbing stage**, not yet the automated Long-Term entry/exit/re-entry strategy. It does not yet implement market timing, scale-in, target/trailing exits, automatic re-entry, or live reserve funding.
 - Validation: run `48991670835` completed successfully; Python compilation passed and **27 architecture safety tests passed**. An earlier run `48991535191` failed because it ran against the test file before its updated dashboard assertion was committed; the subsequent full run passed.
 - No Render deployment, live order, real-fund transfer or reserve funding was performed.
+
+
+## 2026-12-12 — Phase 9: Automated Long-Term Paper entry, exit and re-entry
+- Added a periodic Long-Term paper strategy worker (30-minute default; configurable) that evaluates only coins explicitly marked in Long-Term. It uses its separate virtual wallet and Long-Term-only paper position/order/cycle records.
+- Entry requires all five fundamental criteria to be complete and fresh, a configurable provisional score threshold (default 80/100), at least 60 valid daily candles, a fresh ticker, price within 12% of the 30-day low, RSI between 25 and 45, and a recovery confirmation (live price above previous daily close and MA5 at/above MA20). The threshold and signal are experimental simulation parameters, not a validated profitable strategy or an approved live-trading rule.
+- Each simulated entry uses at most 20% of current virtual free cash (configurable, capped at 50%) and respects the paper order minimum. Buys include simulated fee and configured slippage.
+- Existing paper positions are checked for exits independently of the fundamental score result, so missing fundamental data does not suppress price-based paper protection. Exits simulate a hard stop at -12%, take profit at +15%, or trailing protection after price rises above entry and falls 8% from the recorded peak. Each is configurable.
+- After a paper sale, re-entry is allowed only after a 24-hour cooldown (configurable) and only if the full fresh entry signal qualifies again. No automatic buy is forced simply because virtual cash is available.
+- Price history is stored separately from normal trading data. Stale/missing daily candles or ticker data block automated actions. Paper execution calls no live exchange order endpoint.
+- A review of the first CI attempt found a test referencing a non-existent startup function; the test was corrected to inspect the actual `run_bot` startup. Validation run `48992192027` completed the compile and test steps successfully: **34 tests passed**.
+- These are architecture/source regression tests; they do not constitute a live exchange integration test, profitability backtest, or proof of simulated fill accuracy. The strategy remains experimental Paper Mode only; live Long-Term execution is locked.
+- No Render deployment, real order, real-fund transfer or reserve funding was performed.
