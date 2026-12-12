@@ -7640,6 +7640,1044 @@ def query_verdict(mid=None):
             rv = rsi_map.get(b)
             blocks.append(
                 f"🪙 {b} · {float(pct or 0):+.2f}%\n"
+                f"Price: {('
+        txt=(f"🧭 VERDICT · {len(classified)} coins\n"
+             f"Six-stage scan: {len(scanned)} of {len(liquid)} liquidity-qualified coins checked; lower-volume coins fail Stage 3.\n"
+             "Sorted: STRONG BUY → BUY → WATCH → SELL → STRONG SELL → KNIFE\n\n"
+             + "\n".join(blocks)
+             + "\nRSI is from CoinGecko; up to 40 coin values are refreshed per screen, and unavailable values show N/A. BUY requires all six stages, including the 30-minute Paper Mode. This view is read-only.")
+        show(txt,back,None,mid)
+    except Exception as e:
+        show(f"🧭 VERDICT: ❌ {str(e)[:120]}",back,None,mid)
+
+def query_verdict_buy(mid=None):
+    back = inline([[("🔙 Query", "q:menu"), ("🏠 Main menu", "m:main")]])
+    try:
+        uni = {r[0]:r for r in token_universe(True)}
+        candidates = []
+        qdata = _qual_load()
+        for sym,row in qdata.items():
+            if row.get("status") != "BUY": continue
+            b=sym.split("/")[0]; market=uni.get(b)
+            if not market: continue
+            try:
+                pre=qualification_stages(sym)
+                if not pre.get("passed"): continue
+                verdict="STRONG BUY" if row.get("strong") or pre.get("strong") else "BUY"
+                candidates.append((b,market[3],market[1],verdict))
+            except Exception:
+                continue
+        candidates.sort(key=lambda z:float(z[2] or 0),reverse=True)
+        if not candidates:
+            show("🟢 VERDICT BUY\nNo current BUY candidates have passed all six stages and remain valid.", back, None, mid); return
+        market_rows = token_universe(True)
+        caps = _market_cap_map(market_rows)
+        rsi_map = _query_rsi_map([z[0] for z in candidates], limit=40)
+        head=f"{'Coin':<12} {'24H Cap':>10} {'RSI':>6} Verdict"
+        body=[f"{b[:12]:<12} {_fmt_market_cap(caps.get(b)):>10} {f'{rsi_map[b]:.1f}' if rsi_map.get(b) is not None else 'N/A':>6} {v}" for b,p,chg,v in candidates]
+        show(f"🟢 VERDICT BUY · {len(candidates)} valid candidates\n<pre>{html.escape(head + chr(10) + chr(10).join(body))}</pre>\nMarket cap and RSI are CoinGecko data; unavailable values show N/A. Only current BUY candidates are shown; execution still rechecks wallet, fees and risk limits.\n____________", back, "HTML", mid)
+    except Exception as e:
+        show(f"🟢 VERDICT BUY: ❌ {str(e)[:120]}", back, None, mid)
+
+
+def query_individual_analysis(query, mid=None):
+    base, near = _find_base(query)
+    back = inline([[("🔙 Query", "q:menu"), ("🏠 Main menu", "m:main")]])
+    if not base:
+        rows = [[(b, f"qi:{b}") for b in near[:3]]] if near else []
+        show(f"🔬 INDIVIDUAL ANALYSIS\nNo Bitget spot USDT market for '{str(query)[:20].upper()}'.", inline(rows + [[("🔙 Query", "q:menu")]]), None, mid); return
+    sym=f"{base}/USDT"
+    try:
+        t=exchange.fetch_ticker(sym) or {}
+        price=float(t.get("last") or 0)
+        pct = float(t.get("percentage") or 0)
+        cap = _market_cap_map([(base, pct, float(t.get("quoteVolume") or 0), price)]).get(base)
+        one=holdings_technical_metrics(sym, "1h")
+        four=holdings_technical_metrics(sym, "4h")
+        qrow=(_qual_load().get(sym) or {})
+        verdict, _why = _query_stage_verdict(sym, pct, _qual_load())
+        rsi = one.get("rsi")
+        head=f"{'Timeframe':<10} {'RSI':>7} {'MA5':>13} {'MA10':>13}"
+        def _tech_row(label, data):
+            rv, ma5, ma10 = data.get("rsi"), data.get("ma5"), data.get("ma10")
+            return f"{label:<10} {('%.1f'%rv) if rv is not None else 'N/A':>7} {_px(ma5) if ma5 is not None else 'N/A':>13} {_px(ma10) if ma10 is not None else 'N/A':>13}"
+        rows_tech = _tech_row("1H", one) + chr(10) + _tech_row("4H", four)
+        rows=[[("📋 Full analysis",f"analyze:{base}")]]
+        if qrow.get("status")=="BUY": rows.append([("⭐ Mark BUY for execution",f"qb:{base}")])
+        rows.append([("🔙 Query","q:menu"),("🏠 Main menu","m:main")])
+        source_note = (f"1H source: {one.get('source')} · {one.get('timestamp') or 'no timestamp'}\n"
+                       f"4H source: {four.get('source')} · {four.get('timestamp') or 'no timestamp'}")
+        show(f"🔬 INDIVIDUAL COIN ANALYSIS · {sym}\n24H market cap: {_fmt_market_cap(cap)}\nBitget price: {_px(price)}\nRSI: {f'{rsi:.1f}' if rsi is not None else 'N/A'}\nVerdict: {verdict}\n\nON-DEMAND TECHNICALS\n<pre>{html.escape(head + chr(10) + rows_tech)}</pre>\n{html.escape(source_note)}\nSix-stage status: {qrow.get('status','NOT QUALIFIED')}\n{qrow.get('reason','No completed qualification record yet.')}\n____________", inline(rows), "HTML", mid)
+    except Exception as e:
+        show(f"🔬 {sym}: ❌ {str(e)[:120]}", back, None, mid)
+
+
+def verdict_query(f=None, mid=None):
+    query_verdict(mid)
+
+def market_query(kind, n=8, mid=None):
+    back = inline([[("🧭 Help", "a:qhelp"), ("🌐 Market", "m:market"), ("💼 Holdings", "pf:r")]])
+    if kind == "help": query_menu(mid); return
+    if kind == "coin_all": query_coin_all(mid); return
+    if kind == "verdict_buy": query_verdict_buy(mid); return
+    if kind == "individual": coin_picker(mid); return
+    if kind == "filter": market_filter(n, mid); return
+    if kind == "verdict": query_verdict(mid); return
+    try:
+        base_rows = token_universe(True)
+        held = {p["symbol"].split("/")[0] for p in get_positions()}
+        title = _Q_LABEL[kind]; note = ""
+        if kind == "volume":
+            out = _timed(sorted(base_rows, key=lambda r: r[2], reverse=True)[:n], n)
+        else:
+            if kind in ("early", "good"): pool = sorted([r for r in base_rows if -3 <= r[1] < 15], key=lambda r: r[2], reverse=True)
+            elif kind in ("late", "overbought"): pool = sorted([r for r in base_rows if r[1] >= 5], key=lambda r: r[1], reverse=True)
+            elif kind == "oversold": pool = sorted([r for r in base_rows if r[1] <= 0], key=lambda r: r[1])
+            else: pool = sorted(base_rows, key=lambda r: r[2], reverse=True)
+            tm = _timed(pool, QUERY_SCAN)
+            if kind == "early": out = [x for x in tm if x[5] == "EARLY"]
+            elif kind == "late": out = [x for x in tm if x[5] == "LATE"]
+            elif kind == "neutral": out = [x for x in tm if x[5] == "NEUTRAL"]
+            elif kind == "overbought": out = sorted([x for x in tm if x[3] is not None and x[3] >= 70], key=lambda x: -x[3])
+            elif kind == "oversold": out = sorted([x for x in tm if x[3] is not None and x[3] <= 32], key=lambda x: x[3])
+            else:
+                out = [x for x in tm if x[5] == "EARLY"]
+                if len(out) < 3: out += [x for x in tm if x[5] == "NEUTRAL" and x[3] is not None and 45 <= x[3] <= 65 and x[4] is not None and 0 <= x[4] <= 3][:5]
+                note = "Good = early uptrend, RSI not stretched, real volume."
+            out = out[:n]
+            note = (note + " " if note else "") + f"Checked {len(tm)} of the top {len(base_rows)} Bitget tokens (stocks/ETFs excluded)."
+        if not out: show(f"🧭 {title.upper()}\nNothing matches right now.\n{note}".strip(), back, None, mid); return
+        icon = {"EARLY": "🟢", "NEUTRAL": "🟡", "LATE": "🔴"}
+        body = "\n".join(f"{('★' if b in held else ' ')}{b[:7]:<7} {_px(p):>9} {c:>+6.1f}% {('%.0f' % r) if r is not None else '—':>3} {('%+.1f%%' % e) if e is not None else '—':>6} {icon.get(lab, '')}" for b, p, c, r, e, lab, v in out)
+        head = f"{' Coin':<8} {'Price':>9} {'24H':>7} {'RSI':>3} {'vsMA20':>6}"
+        show(f"🧭 <b>{title.upper()}</b> · {len(out)} found\n<pre>{html.escape(head + chr(10) + body)}</pre>\n🟢 early  🟡 neutral  🔴 late  ★ you hold it" + (f"\n{note}" if note else "") + "\nType a coin name for its full check.", back, "HTML", mid)
+    except Exception as e: show(f"🧭 {kind}: ❌ {str(e)[:120]}", back, None, mid)
+
+def search_coin(query, mid=None):
+    base, near = _find_base(query)
+    back = [("🔍 Search again", "a:search"), ("🌐 Market", "m:market")]
+    if not base:
+        rows = ([[(b, f"sq:{b}") for b in near[:3]], [(b, f"sq:{b}") for b in near[3:6]]] if near else []) + [back]
+        stock = is_stock_token(re.sub(r"[^A-Z0-9]", "", str(query).upper().replace("/USDT", "")))
+        if stock: show(f"🔍 SEARCH\n{str(query)[:20].upper()} is a tokenized stock/ETF, not a crypto token. The bot does not handle stocks.", inline([back]), None, mid); return
+        show(f"🔍 SEARCH\nNo Bitget spot USDT market for '{str(query)[:20]}'." + ("\nDid you mean:" if near else "") , inline([r for r in rows if r]), None, mid); return
+    sym = f"{base}/USDT"
+    try: t = exchange.fetch_ticker(sym)
+    except Exception as e: show(f"🔍 {sym}\n❌ {str(e)[:120]}", inline([back]), None, mid); return
+    price = float(t.get("last") or 0); pct = float(t.get("percentage") or 0)
+    cap = _market_cap_map([(base, pct, float(t.get("quoteVolume") or 0), price)]).get(base)
+    technical = holdings_technical_metrics(sym, "1h")
+    rsi = technical.get("rsi")
+    verdict, _why = _query_stage_verdict(sym, pct, _qual_load())
+    lines = [f"🔍 INDIVIDUAL COIN SEARCH · {sym}", "━━━━━━━━━━",
+             f"24H market cap: {_fmt_market_cap(cap)}",
+             f"Price: ${_px(price)}" if price else "Price: unavailable",
+             f"RSI: {rsi:.1f}" if rsi is not None else "RSI: N/A",
+             f"Verdict: {verdict}"]
+    if is_untradable(sym): lines.append("⚠️ Bitget refused this coin through the bot's API; buy it in the Bitget app.")
+    show("\n".join(lines + ["____________"]), inline([[("🔬 Full analysis", f"analyze:{base}")], back]), None, mid)
+
+def paper_screen(mid=None, note=""):
+    if PAPER["on"]:
+        w, eq, start, n = paper_summary()
+        txt = (f"📝 PAPER MODE · ON\n━━━━━━━━━━\nVirtual account: ${eq:,.2f} (started ${start:,.0f}) · {((eq / start - 1) * 100 if start else 0):+.2f}%\n"
+               f"Open {len(get_positions())}/{MAX_OPEN_POSITIONS} · closed trades {n}\nFees {_fee_rate('BTC/USDT') * 100:.2f}% per side + {PAPER_SLIPPAGE_PCT:g}% slippage per fill. Real orders are blocked.\n"
+               "Same gates, AI, sizing, stops and take-profits as live.")
+        rows = [[("📊 Paper report", "a:pnl"), ("💼 Holdings", "pf:r")], [("♻️ Reset account", "pp:reset")]]
+        if LIVE_TRADING_ENABLED: rows.append([("⚠️ Enable LIVE mode (10% cap)", "pp:off")])
+        else: txt += "\n\nLive mode is locked until LIVE_TRADING_ENABLED=1 is configured in Render."
+        rows.append([("🔙 Setting", "m:setting")])
+    else:
+        txt = ("⚠️ LIVE MODE · ON\n━━━━━━━━━━\nReal Bitget orders are enabled. All open bot-tracked live positions share a 10% aggregate allocation cap based on available USDT capital.\n"
+               f"Tracked live positions: {len(get_positions())}/{MAX_OPEN_POSITIONS}. Existing wallet coins are not auto-adopted or sold.\n"
+               + ("🚨 New buys are locked until every tracked live position has a verified exchange stop." if STATE.get("live_stop_gate") else "🛡 Live stop verification gate: clear."))
+        rows = [[("📝 Switch to Paper", "pp:on")], [("🔙 Setting", "m:setting")]]
+    show((note + "\n\n" if note else "") + txt, inline(rows), None, mid)
+
+def scancfg_text():
+    return (f"🔭 SCANNER CONFIG\nWorkers: {SCAN_WORKERS} (max 16)\nRate cap: {SCAN_RPS:g} requests/s\nPullback candidates: {PULLBACK_MAX_CANDIDATES}\nMomentum candidates: {MOMENTUM_MAX_CANDIDATES}\nPullback cycle every {SCAN_SECONDS}s\nMomentum scan every {MOMENTUM_SCAN_SECONDS}s\n\n"
+            f"Default buy allocation: first successful buy ${DEFAULT_TRADE_USDT:.2f}, later default buys use remaining available USDT within risk limits. Fees are included.\n"
+            f"Portfolio exposure cap: {MAX_PORTFOLIO_EXPOSURE_PCT:.0f}% of equity; planned downside cap {MAX_PORTFOLIO_DOWNSIDE_RISK_PCT:.1f}% (MAX_PORTFOLIO_EXPOSURE_PCT / MAX_PORTFOLIO_DOWNSIDE_RISK_PCT)\n\n"
+            "These are set in Render environment variables (SCAN_WORKERS, SCAN_RPS, PULLBACK_MAX_CANDIDATES, MOMENTUM_MAX_CANDIDATES, MAX_PORTFOLIO_EXPOSURE_PCT) because a wrong value can get the API key rate-limited.")
+
+_BACK = lambda m: inline([[("🔙 Back", f"m:{m}"), ("🏠 Main menu", "m:main")]])
+
+def menu_callback(data, use):
+    """Returns True when the tap belongs to the menu system."""
+    if data.startswith("m:"):
+        n = data[2:]
+        if n in MENUS or n == "main": show_menu(n, use)
+        elif n == "buy": buy_menu(use)
+        elif n == "sell": sell_menu(use)
+        elif n == "shortcuts": shortcut_screen(None, use)
+        elif n == "paper": paper_screen(use)
+        elif n == "advanced": show_menu("advanced", use)
+        else: return False
+    elif data.startswith("a:"):
+        a = data[2:]
+        screens = {"dash": (dashboard_text, "menu", None), "pos": (positions_text, "menu", None), "tracked": (tracked_coins_text, "menu", None), "hist": (history_text, "menu", "HTML"), "pnl": (pnl_text, "menu", None),
+                   "scanh": (scan_history_text, "system", "HTML"), "exch": (exchange_text, "system", None), "emerg": (emergency_text, "system", None),
+                   "act": (activity_text, "system", None), "funnel": (funnel_text, "system", None), "coins": (coins_text, "system", None), "err": (errors_text, "system", None), "scancfg": (scancfg_text, "setting", None)}
+        if a == "coins":
+            show(coins_text(), inline([[("Refresh prices + technicals", "rt:confirm")], [("Back", "m:system"), ("Main menu", "m:main")]]), None, use)
+        elif a in screens:
+            fn, back, mode = screens[a]; show(fn(), _BACK(back), mode, use)
+        elif a == "newl": newtok_screen(use)
+        elif a == "dust": bgb_dust_screen(use)
+        elif a == "qhelp": query_menu(use)
+        elif a == "ask": handle_command("/chat")
+        elif a == "search":
+            STATE["await_search"] = time.time()
+            show("🔍 SEARCH COIN\nType any coin from the Bitget spot market in the message box below (e.g. SOL, PEPE, FUEL). You can also type: looking good, early entry, late entry, overbought, oversold.\nYou get price, RSI, 24H % and the verdict: EARLY ENTRY, LATE ENTRY, NEUTRAL or OVERBOUGHT.", inline([[("🌐 Market", "m:market")]]), None, use)
+        elif a == "cancel": cancel_orders_screen(use)
+        elif a == "coin": coin_picker(use)
+        else: return False
+    elif data.startswith("cg:"):
+        g = data[3:]
+        if g in CFG_GROUPS: cfg_screen(g, use)
+    elif data.startswith("cf:"):
+        _, k, op, g = (data.split(":") + ["", "", ""])[:4]
+        if k in CFG:
+            if op in ("+", "-", "t"): cfg_change(k, op)
+            if g in CFG_GROUPS: cfg_screen(g, use)
+    elif data.startswith("sc:"):
+        p = data.split(":")
+        if len(p) == 2 and p[1] in ("1", "2"): shortcut_screen(p[1], use)
+        elif len(p) == 3 and p[1] in ("1", "2") and p[2] in SHORTCUT_CATALOG:
+            cur = get_shortcuts(); cur[int(p[1]) - 1] = p[2]; kv_set("shortcuts", json.dumps(cur)); ensure_keyboard(True); shortcut_screen(None, use)
+    elif data == "dr:ask":
+        show("🧹 DATA RESET\nClears stored market prices and technical-indicator data only, then refetches fresh data.\nKept: positions, trade history, exclusions, trading settings, saved records.\nThe automatic 24-hour reset cycle keeps its own clock.\n" + price_technical_reset_status(),
+             inline([[("✅ Confirm reset", "dr:go"), ("✖ Cancel", "m:setting")]]), None, use)
+    elif data == "dr:go":
+        try:
+            if kv_get("price_tech_reset_enabled", "0") != "1":      # first tap: reset now and start the automatic 24-hour cycle from this moment
+                start_price_technical_reset(); msg = "✅ Data reset done. Prices and technical data are refetching.\nAutomatic reset now runs every 24 hours from this tap.\nPositions, trade history, exclusions and settings are unchanged."
+            else: manual_data_reset(); msg = "✅ Data reset done. Prices and technical data are refetching.\nPositions, trade history, exclusions and settings are unchanged."
+        except Exception as e: msg = f"❌ Data reset failed: {str(e)[:120]}"
+        show(msg + "\n" + price_technical_reset_status(), inline([[("⚙️ Settings", "m:setting")]]), None, use)
+    elif data == "rt:confirm":
+        show("START DAILY PRICE + TECHNICAL RESET?\nRefreshes coin prices and technical indicators now, then every 24 hours from confirmation. It does NOT reset phone settings, trading settings, positions, trade history, or coin-exclusion filters.",
+             inline([[("Confirm and start", "rt:start"), ("Cancel", "a:coins")]]), None, use)
+    elif data == "rt:start":
+        status = start_price_technical_reset()
+        show("Price and technical refresh started.\n" + status, inline([[("Coin Database", "a:coins"), ("System", "m:system")]]), None, use)
+    elif data.startswith("pp:"):
+        a = data[3:]
+        if a == "on": ok, msg = set_paper(True); paper_screen(use, msg)
+        elif a == "off":
+            if not LIVE_TRADING_ENABLED:
+                paper_screen(use, "⛔ Live mode is locked. Set LIVE_TRADING_ENABLED=1 in Render first.")
+            else:
+                show("⚠️ ENABLE REAL LIVE TRADING?\n\nThe bot will send real Bitget orders. All open bot-tracked positions share a strict 10% aggregate allocation cap. Existing wallet coins will not be auto-adopted or sold. Live positions must have verified exchange stops; new buys lock if stop verification fails.", inline([[("⚠️ Confirm LIVE mode", "pp:offy"), ("✖ Cancel", "m:paper")]]), None, use)
+        elif a == "offy": ok, msg = set_paper(False); paper_screen(use, msg)
+        elif a == "reset": show("♻️ RESET PAPER ACCOUNT?\nVirtual positions, trades and balance are erased. Your real account is not touched.", inline([[("✅ Yes, reset", "pp:resety"), ("✖ Cancel", "m:paper")]]), None, use)
+        elif a == "resety": ok, msg = paper_reset(); paper_screen(use, msg)
+    elif data.startswith("sq:"): STATE.pop("await_search", None); search_coin(data[3:], use)
+    elif data.startswith("pr:"):
+        if data[3:] in PROFILES: set_profile(data[3:])
+        cfg_screen("freq", use)
+    elif data.startswith("sl:"): sell_confirm(data[3:].upper(), use)
+    elif data.startswith("sy:"):
+        parts = data[3:].split(":"); b = parts[0].upper(); mode = parts[1] if len(parts) > 1 else "all"
+        if mode.startswith("u"):
+            amt = float(mode[1:]); show(f"💸 Selling ${amt:g} of {b}…", _BACK("tool"), None, use); sell_do(b, usdt=amt)
+        else:
+            show(f"💸 Selling all {b}…", _BACK("tool"), None, use); sell_do(b, pct=100.0)
+    elif data.startswith("bz:"):
+        base = data[3:].upper(); show(f"🛒 Buying {base} with automatic risk-based sizing…", _BACK("tool"), None, use)
+        try: execute_manual_buy(f"{base}/USDT", None)
+        except Exception as e: send_alert(f"❌ MANUAL BUY NOT EXECUTED: {base}/USDT\n{str(e)[:220]}", layer="alert")
+    elif data.startswith("by:"):
+        try:
+            _, base, amt = data.split(":"); base = base.upper(); amount = None if amt.lower() == "auto" else float(amt)
+        except Exception: return True
+        show(f"🛒 Buying {base} with {'automatic risk-based sizing' if amount is None else f'${amount:g} maximum spend'}…", _BACK("tool"), None, use)
+        try: execute_manual_buy(f"{base}/USDT", amount)
+        except Exception as e: send_alert(f"❌ MANUAL BUY NOT EXECUTED: {base}/USDT\n{str(e)[:220]}", layer="alert")
+    elif data == "cx:go":
+        n = cancel_orphans(); show(f"🧹 Cancelled {n} stray order(s).", _BACK("tool"), None, use)
+    else: return False
+    return True
+
+def handle_command(txt):
+    global BOT_PAUSED
+    raw = txt.strip(); low = raw.lower(); low = BUTTONS.get(low, low); cmd, _, arg = low.partition(" ")
+
+    if cmd == "/start": ensure_keyboard(True); show_portfolio()
+    elif cmd in ("/portfolio", "/holdings", "/status", "/reserve", "/positions"): show_portfolio()
+    elif cmd == "/release_reserve":
+        try:
+            result = release_protected_reserve()
+            show(result + "\n\n" + holdings_text(), inline([[("🔒 Re-lock reserve", "rs:lock"), ("🔄 Refresh", "pf:r")], [("⚙️ System", "sys:panel")]]), None)
+        except Exception as e:
+            send_alert(f"❌ Could not release protected reserve: {str(e)[:160]}", layer="out")
+    elif cmd == "/lock_reserve":
+        result = lock_protected_reserve()
+        show(result + "\n\n" + holdings_text(), inline([[("🔓 Release reserve", "rs:release"), ("🔄 Refresh", "pf:r")], [("⚙️ System", "sys:panel")]]), None)
+    elif cmd == "/markets": buy_menu()
+    elif cmd in ("/dust", "/convertbgb"):
+        if arg.strip().lower() in ("confirm", "yes"):
+            bgb_dust_convert()
+        elif arg.strip().lower() == "cancel":
+            STATE.pop("bgb_dust_pending", None)
+            show("BGB conversion cancelled. No assets were converted.", inline([[ ("🛠 Tools", "m:tool"), ("📋 Menu", "m:main") ]]))
+        else:
+            bgb_dust_screen()
+    elif cmd == "/system": system_panel()
+    elif cmd in ("/next", "/prev", "next", "prev"):
+        pg = STATE.get("pg")
+        if pg: show(pg["text"], pg["kb"], pg.get("mode"), None, page=STATE.get("pg_i", 0) + (1 if cmd.endswith("next") else -1))
+    elif cmd == "/menu": go_main_menu()
+    elif cmd == "/exit": exit_all()
+    elif cmd == "/search":
+        if arg.strip(): search_coin(arg)
+        else: STATE["await_search"] = time.time(); show("🔍 SEARCH COIN\nType a coin name (e.g. SOL).", inline([[("🌐 Market", "m:market")]]))
+    elif cmd == "/tracked": show(tracked_coins_text(), nav_kb())
+    elif cmd == "/pnl": show(pnl_text(), nav_kb())
+    elif cmd == "/history": show(history_text(), nav_kb(), "HTML")
+    elif cmd == "/sell": sell_command(arg.strip())
+    elif cmd == "/dca":
+        coin = (arg or "").strip().upper().split("/")[0]
+        if not re.fullmatch(r"[A-Z0-9]{2,15}", coin):
+            send_alert("Usage: /DCA COIN  (example: /DCA SOL). The bot calculates the add-on amount from live balance and risk limits.", layer="out")
+        elif is_stock_token(coin):
+            send_alert(f"⛔ {coin} is a tokenized stock/ETF; DCA is not available for it.", layer="out")
+        elif f"{coin}/USDT" not in exchange.markets or not market_is_active_spot_usdt(f"{coin}/USDT"):
+            send_alert(f"⛔ {coin}/USDT is not an active eligible Bitget spot market.", layer="out")
+        elif not any(p.get("symbol") == f"{coin}/USDT" for p in get_positions()):
+            send_alert(f"⛔ You do not currently hold {coin}; /DCA only adds to an existing position.", layer="out")
+        else:
+            send_alert(f"⏳ DCA requested for {coin}. Calculating the add-on amount from available USDT, position room and portfolio risk limits…", layer="alert")
+            try:
+                ok = execute_manual_buy(f"{coin}/USDT", None)
+                if not ok: send_alert(f"⛔ DCA for {coin} was not placed; see the Alerts layer for the safety/risk reason.", layer="out")
+            except Exception as e:
+                send_alert(f"❌ DCA {coin} not executed: {str(e)[:180]}", layer="out")
+    elif cmd == "/momentum": show(momentum_text(), momentum_kb())
+    elif cmd == "/chat":
+        chat_exit() if STATE.get("chat_mode") else chat_enter()
+    elif cmd in ("/newchat", "/clearchat"): clear_chat()
+    elif cmd == "/stats": send_alert(stats_text())
+    elif cmd == "/gates": send_alert(gates_text())
+    elif cmd == "/coins": show(coins_text(), _BACK("system"), None)
+    elif cmd in ("/allow", "/block"):
+        coin = (arg or "").strip().upper().split("/")[0]
+        if not re.fullmatch(r"[A-Z0-9]{2,15}", coin): show(f"Use: {cmd} COIN   (example: {cmd} RAVE)", _BACK("system"), None)
+        else:
+            add, drop = ("stock_allow", "stock_block") if cmd == "/allow" else ("stock_block", "stock_allow")
+            a_, d_ = _kv_set_of(add) | {coin}, _kv_set_of(drop) - {coin}
+            kv_set(add, json.dumps(sorted(a_))); kv_set(drop, json.dumps(sorted(d_))); STATE["tok"] = None; _KVS.clear()
+            try: token_universe(True)
+            except Exception as _e: _swallow(_e)
+            show(f"✅ {coin} is now treated as " + ("a real crypto token (the bot may trade it)." if cmd == "/allow" else "a tokenized stock (the bot skips it)."), _BACK("system"), None)
+    elif cmd == "/plan": show(plan_text(), _BACK("system"), None)
+    elif cmd == "/why":
+        coin = (arg or "").strip()
+        show(why_text(coin) if coin else "Send /why COIN, for example /why RCB", _BACK("system"), None)
+    elif cmd == "/backup":
+        show(backup_now(True) + "\n" + backup_status(), inline([[("🖥 System", "m:system"), ("💼 Holdings", "pf:r")]]), None)
+    elif cmd == "/audit": run_audit()
+    elif cmd == "/health": send_alert(health_text())
+    elif cmd == "/fixai":
+        res = repair_all(True); STATE["last_fixai"] = time.time()
+        send_alert("🛠 AI SELF-REPAIR\n" + ("\n".join(("✅ " if st == "fixed" else "🟢 " if st == "ok" else "⚠️ ") + m for st, m in res) or "Nothing to repair."))
+    elif cmd == "/doctor": ai_doctor(manual=True)
+    elif cmd == "/balance":
+        try: send_alert(f"💰 Free USDT: ${exchange.fetch_balance()['free'].get('USDT', 0):.2f}")
+        except Exception as e: send_alert(f"❌ {str(e)[:150]}")
+    elif cmd == "/pause":
+        with EXEC_LOCK:
+            BOT_PAUSED = True; kv_set("bot_paused", "1")
+        send_alert("⏸ Paused. This state survives a restart.")
+    elif cmd == "/resume":
+        with EXEC_LOCK:
+            BOT_PAUSED = False; STATE["breaker"] = False; STATE["errors"] = []
+            kv_set("bot_paused", "0"); kv_set("circuit_breaker", "0")
+        send_alert("▶️ Resumed. Pause and breaker states cleared by explicit command.")
+    elif cmd == "/break":
+        PENDING.update(action="/break", t=time.time())
+        send_alert("⚠️ Send /confirm within 2 min to sell everything and pause.")
+    elif cmd == "/confirm":
+        if PENDING["action"] and time.time() - PENDING["t"] < 120:
+            a = PENDING["action"]; PENDING.update(action=None)
+            if a == "/break": do_break()
+            else: send_alert("Unknown pending action.")
+        else: send_alert("Nothing to confirm.")
+    elif cmd == "/buy":
+        parts = arg.upper().split()
+        if not parts: buy_menu(); return
+        if len(parts) > 2:
+            send_alert("Usage: /buy COIN or /buy COIN AMOUNT (USDT ceiling).", layer="out"); return
+        sym = f"{parts[0]}/USDT"
+        try:
+            amount = float(parts[1]) if len(parts) > 1 else None
+            if amount is not None and (not math.isfinite(amount) or amount <= 0): raise ValueError("Amount must be a positive USDT value")
+            execute_manual_buy(sym, amount)
+        except Exception as e:
+            send_alert(f"❌ MANUAL BUY NOT EXECUTED: {sym}\n{str(e)[:220]}", layer="out")
+    elif cmd == "/advice":
+        coin = arg.strip().upper()
+        if not coin: send_alert("Usage: /advice COIN"); return
+        sym = coin if "/" in coin else f"{coin}/USDT"
+        if is_stock_token(sym.split("/")[0]): send_alert(f"{sym} is a tokenized stock/ETF, not a crypto token. The bot does not handle stocks."); return
+        if sym not in exchange.markets: send_alert(f"No {sym} market."); return
+        t = exchange.fetch_ticker(sym); decision, reason = manual_ai_comment(sym, t)
+        send_alert(f"🧠 AI ADVICE: {sym} — {decision}\n{reason}\nAdvisory only; no trade was placed.")
+    elif not raw.startswith("/") and len(raw) >= 2:
+        tc = parse_trade_text(raw)
+        if tc: trade_text(tc, raw); return
+        if STATE.get("chat_mode"):
+            _L.ctx = "chat"; chat_room(raw)
+        else:
+            tech_request = re.fullmatch(r"([A-Z0-9]{2,15})\s+(?:(?:RSI|MA5|MA10)\s*)+", raw.strip().upper())
+            if tech_request:
+                query_individual_analysis(tech_request.group(1)); return
+            waiting_query = time.time() - STATE.get("await_query_coin", 0) < 180
+            if waiting_query:
+                STATE.pop("await_query_coin", None); query_individual_analysis(raw); return
+            waiting = time.time() - STATE.get("await_search", 0) < 180
+            if waiting: STATE.pop("await_search", None)
+            q = None if waiting else market_intent(raw)
+            if q: market_query(*q); return
+            base = raw.strip().upper()
+            if waiting or (2 <= len(base) <= 10 and base.isalnum() and base not in STABLES and (is_stock_token(base) or f"{base}/USDT" in exchange.markets)): search_coin(raw)
+            else: send_alert("Not in chat room. Type a coin name (e.g. SOL), use 🌐 Market ▸ 🔍 Search Coin, or press 💬 Ask AI.")
+    else: send_alert("Unknown command.")
+
+DISPLAY_CB = ("x:", "dr:", "rt:", "mk:", "mkr:", "pf:", "sys:panel", "sys:status", "analyze:", "moms", "pg:", "m:", "a:", "q:", "qi:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:", "qb:")
+
+def _claim_display(mid):
+    # only a tap on the real output-layer message may edit it; stale older ones are deleted
+    if not mid: return None
+    mid = int(mid)
+    if str(mid) in (str(kv_get("alert_mid")), str(kv_get("kb_mid")), str(kv_get("chat_mid"))) or mid in set(_ids_get("chat_ids")): return None
+    cur = kv_get("disp_mid")
+    if not cur: kv_set("disp_mid", mid); return mid
+    if str(mid) == str(cur): return mid
+    tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": mid}, quiet=True)
+    return None
+
+def go_main_menu(use=None):
+    """Leave AI chat / any active command and show the main menu."""
+    if STATE.get("chat_mode"): chat_exit()
+    STATE["view"] = "out"; STATE.pop("await_search", None)
+    show(menu_text(), menu_kb(), None, use)
+
+def exit_all(use=None):
+    """Exit: cancel running display jobs safely (an order already sent to the exchange is never interrupted) and return to the main menu."""
+    _L.gen = _new_ui_generation()
+    w = STATE.get("work")
+    if w: w["done"] = True; STATE["work"] = None
+    go_main_menu(use)
+
+def handle_callback(data, mid=None):
+    if data in ("x:exit", "chat:exit") or (STATE.get("chat_mode") and data in ("m:main", "m:menu")):
+        exit_all(); return
+    if STATE.get("chat_mode") and not (data.startswith(("chat:", "cp:", "ci:", "ip:")) or (SINGLE_SCREEN and data == "al:clear")):
+        chat_notice(); return
+    if SINGLE_SCREEN and (data.startswith("ci:") or data.startswith("ip:")):
+        try:
+            if data == "ci:open": STATE["view"] = "inbox"; STATE["inbox_page"] = 0; STATE["unread"] = 0
+            elif data == "ci:back": STATE["view"] = "chat" if STATE.get("chat_mode") else "out"
+            else: STATE["inbox_page"] = int(data[3:])
+            screen_render()
+        except Exception as e: log(f"inbox: {e}")
+        return
+    if SINGLE_SCREEN and data == "al:clear":
+        kv_set("alert_ring", "[]"); STATE["unread"] = 0; STATE["view"] = "chat" if STATE.get("chat_mode") else "out"; screen_render(); return
+    if SINGLE_SCREEN and STATE.get("view") == "inbox" and not STATE.get("chat_mode") and not data.startswith("pa:"): STATE["view"] = "out"      # tapping anything from the inbox returns to the output screen
+    if data.startswith("pa:"):                               # legacy proposal buttons are ignored while normal mode is active only
+        try: _, a_, pid = data.split(":"); prop_answer(a_ == "y", pid)
+        except Exception as e: log(f"proposal answer: {e}")
+        return
+    if data.startswith("cp:"):                               # browse the AI chat layer
+        try: STATE["chat_page"] = int(data[3:]); chat_layer()
+        except Exception as e: log(f"chat page: {e}")
+        return
+    if data.startswith("ci:") or data.startswith("ip:"):     # inbox inside the AI room: open / back / page
+        try:
+            if data == "ci:open": STATE["chat_view"] = "inbox"; STATE["inbox_page"] = 0; STATE["unread"] = 0
+            elif data == "ci:back": STATE["chat_view"] = "chat"
+            else: STATE["inbox_page"] = int(data[3:])
+            chat_layer()
+        except Exception as e: log(f"inbox: {e}")
+        return
+    if data.startswith("ap:") and mid:                       # browse the Alerts layer (older / newer)
+        try: alert_page(int(data[3:]), mid)
+        except Exception as e: log(f"alert page: {e}")
+        return
+    use = _claim_display(mid) if data.startswith(DISPLAY_CB) else None
+    w = None
+    if use and not (data.startswith(FAST_CB) and data != "m:paper"): w = work_begin(_cb_label(data), use)     # shown at once; result replaces it
+    try: _handle_callback(data, mid, use)
+    finally: work_end(w)
+
+def _handle_callback(data, mid, use):
+    if data.startswith("q:"):
+        action=data[2:]
+        if action=="menu": query_menu(use)
+        elif action=="all": query_coin_all(use)
+        elif action=="verdict": query_verdict(use)
+        elif action=="buy": query_verdict_buy(use)
+        elif action=="coin": coin_picker(use)
+        return
+    if data.startswith("qi:"):
+        STATE.pop("await_query_coin",None); query_individual_analysis(data[3:],use); return
+    if data == "du:all":
+        pending = STATE.get("bgb_dust_pending") or {}
+        if not pending.get("coins") or time.time() - float(pending.get("time", 0)) > 300:
+            STATE.pop("bgb_dust_pending", None)
+            show("⌛ The conversion preview expired. Refresh the eligible list.", inline([[ ("🪙 Refresh dust list", "a:dust") ]]), None, use); return
+        pending["selected"] = not bool(pending.get("selected"))
+        _bgb_dust_preview(pending, use); return
+    if data.startswith(("m:", "a:", "cg:", "cf:", "sc:", "sl:", "sy:", "bz:", "by:", "cx:", "pr:", "sq:", "pp:", "qb:", "dr:", "rt:", "du:")) and menu_callback(data, use): return
+    if data == "du:confirm": bgb_dust_convert(use); return
+    if data == "du:cancel":
+        STATE.pop("bgb_dust_pending", None)
+        show("BGB conversion cancelled. No assets were converted.", inline([[ ("🛠 Tools", "m:tool"), ("📋 Menu", "m:main") ]]), None, use); return
+    if data.startswith("nb:"):
+        try: _, b, amt = data.split(":"); b = b.upper(); amt = float(amt)
+        except Exception: return
+        try: open_new_token(f"{b}/USDT", amt)
+        except UntradableError as e: send_alert(f"🚫 NEW-TOKEN BUY SKIPPED {b}/USDT: {e}", layer="alert")
+        except Exception as e: send_alert(f"❌ NEW-TOKEN BUY NOT EXECUTED: {b}/USDT\n{str(e)[:200]}", layer="alert")
+        return
+    if data in ("pf:r", "sys:status"): _TICKS["t"] = 0
+    if data.startswith("mk:") or data.startswith("mkr:"):
+        try: n = int(data.split(":")[1])
+        except Exception: n = 0
+        buy_menu(use)
+    elif data.startswith("pg:"):
+        pg = STATE.get("pg")
+        if pg:
+            try: i = int(data[3:])
+            except Exception: i = 0
+            show(pg["text"], pg["kb"], pg.get("mode"), use, page=i)
+    elif data in ("pf:r", "sys:status"): show_portfolio(use)
+    elif data == "rs:release":
+        try:
+            result = release_protected_reserve()
+            show(result + "\n\n" + holdings_text(), inline([[ ("🔄 Refresh Holdings", "pf:r")], [("⚙️ System", "sys:panel")]]), None, use)
+        except Exception as e:
+            show(f"❌ Could not release protected reserve: {str(e)[:160]}", inline([[ ("💼 Holdings", "pf:r")]]), None, use)
+    elif data == "rs:lock":
+        result = lock_protected_reserve()
+        show(result + "\n\n" + holdings_text(), inline([[("🔓 Release reserve", "rs:release"), ("🔄 Refresh", "pf:r")], [("⚙️ System", "sys:panel")]]), None, use)
+    elif data == "sys:panel": system_panel(use)
+    elif data == "sys:pause": handle_command("/pause")
+    elif data == "sys:resume": handle_command("/resume")
+    elif data == "sys:stats": handle_command("/stats")
+    elif data == "sys:break": handle_command("/break")
+    elif data == "sys:audit": handle_command("/audit")
+    elif data == "sys:backup": handle_command("/backup")
+    elif data == "sys:health": handle_command("/health")
+    elif data == "sys:fixai": handle_command("/fixai")
+    elif data == "sys:doctor": handle_command("/doctor")
+    elif data == "sys:gates": handle_command("/gates")
+    elif data == "sys:chat": handle_command("/chat")
+    elif data.startswith("analyze:"):
+        base = data.split(":", 1)[1].upper()
+        sym = f"{base}/USDT"
+        momo = next((r for r in (STATE.get("momentum") or []) if r["sym"] == sym), None)
+        if momo: body=analyze_coin_momentum(momo)
+        elif sym in exchange.markets: body=analyze_coin(sym)
+        else: body="Coin market is unavailable."
+        qrow=(_qual_load().get(sym) or {})
+        qkb=[[ ("⭐ Mark BUY for execution",f"qb:{base}") ]] if qrow.get("status")=="BUY" else []
+        qkb += [[ ("💼 Holdings", "pf:r") ]]
+        show(body + (f"\n\nSix-stage status: {qrow.get('status','NOT QUALIFIED')} · {qrow.get('reason','Stages 1–5 and 30-minute Paper Mode are required.') }"), inline(qkb), None, use)
+    elif data.startswith("qb:"):
+        base=data[3:].upper(); ok,msg=mark_qualified_buy(f"{base}/USDT")
+        show(("✅ " if ok else "⛔ ")+msg,inline([[ ("🔬 Coin Analysis",f"analyze:{base}"),("💼 Holdings","pf:r") ]]),None,use)
+    elif data == "moms": show(momentum_text(), momentum_kb(), None, use)
+    elif data == "chat:new": clear_chat()
+    elif data == "al:clear":
+        kv_set("alert_ring", "[]")
+        if mid: tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": "🔔 ALERTS\nCleared.", "reply_markup": alert_kb()}, quiet=True)
+
+def _bg(fn, *a):
+    t = threading.Thread(target=fn, args=a, daemon=True); t.start(); return t
+
+def _slow_note(what, t0):
+    d = time.time() - t0
+    if d >= 4.0: log(f"SLOW {what}: {d:.1f}s")
+
+def _run_cmd_bg(text, mid=None, request_gen=None):
+    _t0 = time.time(); _L.ctx = "out"; w = None
+    try:
+        request_gen = STATE.get("cancel_gen", 0) if request_gen is None else request_gen
+        if request_gen != STATE.get("cancel_gen", 0): return  # superseded before its worker started
+        _L.gen = request_gen
+        low = text.strip().lower(); is_cmd = low.startswith("/") or low in BUTTONS or low in ("next", "prev")
+        if mid:
+            _bg(tg_api, "deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, True)   # the typed command vanishes at once (in parallel)
+        full = BUTTONS.get(low, low); cmd = full.partition(" ")[0]
+        if cmd in ("/exit", "/menu") and is_cmd:
+            exit_all(); return
+        if STATE.get("chat_mode") and ((is_cmd and cmd != "/chat") or (not is_cmd and parse_trade_text(low))):
+            chat_notice(); return      # AI room accepts chat text only; all trading/system commands stay locked until exit
+        if SINGLE_SCREEN and STATE.get("view") == "inbox" and not STATE.get("chat_mode"): STATE["view"] = "out"
+        bare_coin = (not is_cmd) and (not STATE.get("chat_mode")) and 2 <= len(low) <= 10 and low.isalnum()
+        qi = None if (is_cmd or STATE.get("chat_mode")) else market_intent(low)
+        if qi and qi[0] != "help": w = work_begin("Scanning Bitget: " + _Q_LABEL[qi[0]].lower())
+        elif qi: pass
+        elif (is_cmd and (cmd not in FAST_CMDS or (cmd == "/sell" and full.partition(" ")[2].strip()))) or bare_coin:
+            w = work_begin(WORK_LABELS.get(cmd) or (f"Looking up {low.upper()}" if bare_coin else cmd[1:].capitalize()))
+        handle_command(text)
+    except Exception as e:
+        log(f"bg cmd err: {e}")
+        try: show(f"⚠️ That command failed: {str(e)[:160]}\nMenu and Exit still work.", nav_kb())
+        except Exception as _e: _swallow(_e)
+    finally:
+        try: work_end(w)
+        except Exception as e: log(f"work end err: {e}")
+        _L.ctx = None
+        _slow_note("command " + text[:24], _t0)
+        if time.time() - STATE.get("kb_chk", 0) >= 30:        # the bottom keyboard is permanent: bring its carrier back if it was removed (in the background, never delays the next answer)
+            STATE["kb_chk"] = time.time()
+            _bg(restore_layers)
+
+def _run_cb_bg(data, mid, cbid=None, request_gen=None):
+    if cbid: _bg(tg_api, "answerCallbackQuery", {"callback_query_id": cbid}, True)   # stops the spinner at once, in parallel with the work
+    request_gen = STATE.get("cancel_gen", 0) if request_gen is None else request_gen
+    if request_gen != STATE.get("cancel_gen", 0): return  # stale button press cannot overwrite a newer screen
+    _L.ctx = "out"; _L.gen = request_gen
+    _t0 = time.time()
+    try: handle_callback(data, mid)
+    except Exception as e:
+        log(f"bg cb err: {e}")
+        try: show(f"⚠️ That button failed: {str(e)[:160]}\nMenu and Exit still work.", nav_kb())
+        except Exception as _e: _swallow(_e)
+    finally: _L.ctx = None; _slow_note("button " + str(data)[:24], _t0)
+
+def _telegram_sender_allowed(sender_id):
+    # In private chats, TG_CHAT_ID itself identifies the owner. In groups, require TG_USER_ID.
+    if TG_USER_ID: return str(sender_id or "") == TG_USER_ID
+    return not TG_CHAT_ID.startswith("-")
+
+def listen_telegram():
+    last = None
+    if not TG_TOKEN or not TG_CHAT_ID:
+        log("Telegram listener disabled: missing keys.")
+        return
+    while True:
+        STATE["hb_tg"] = time.time()
+        try:
+            params = {"timeout": 30}
+            if last is not None: params["offset"] = last + 1
+            response = requests.get(f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates", params=params, timeout=35)
+            try: r = response.json()
+            except Exception: r = {}
+            if response.status_code == 409:
+                log("TG 409: another instance is polling this bot token - stop the old bot/workflow!"); time.sleep(10); continue
+            if not response.ok or not r.get("ok"): time.sleep(5); continue
+            for upd in r.get("result", []):
+                last = upd["update_id"]
+                cb = upd.get("callback_query")
+                _note_mid(((cb or {}).get("message") or upd.get("message") or {}).get("message_id"))
+                if cb:
+                    cb_message = cb.get("message") or {}
+                    chat_id = str(cb_message.get("chat", {}).get("id", ""))
+                    sender_id = str((cb.get("from") or {}).get("id", ""))
+                    if chat_id == TG_CHAT_ID and _telegram_sender_allowed(sender_id):
+                        request_gen = _new_ui_generation()
+                        threading.Thread(target=_run_cb_bg, args=(cb.get("data", ""), cb_message.get("message_id"), cb["id"], request_gen), daemon=True).start()
+                    continue
+                m = upd.get("message") or {}
+                if str(m.get("chat", {}).get("id", "")) != TG_CHAT_ID: continue
+                if not _telegram_sender_allowed((m.get("from") or {}).get("id")): continue
+                if m.get("text"):
+                    request_gen = _new_ui_generation()
+                    threading.Thread(target=_run_cmd_bg, args=(m["text"], m.get("message_id"), request_gen), daemon=True).start()
+        except Exception as e:
+            log(f"TG Listener ERR: {_redact_secrets(e)}"); time.sleep(5)
+
+def analyze_coin(sym):
+    try: t = exchange.fetch_ticker(sym)
+    except Exception as e: return f"❌ {sym}: {str(e)[:100]}"
+    ok, fails, rsi = gate_check(sym, t)
+    bot_verdict = "✅ PASS" if ok else "🚫 BLOCKED"
+    bot_reason = "All rules passed" if ok else "; ".join(fails)
+    ai_verdict = "Not called (Bot blocked)"; ai_reason = "Bot rules failed"
+    if ok and GROQ_KEY:
+        dec, ai_reason = ask_ai(sym, t['percentage'], t['quoteVolume'], rsi, t)
+        ai_verdict = f"{'✅ BUY' if dec=='BUY' else '⛔ SKIP'}"
+    joint = "🚫 NO TRADE"
+    if ok and ai_verdict == "✅ BUY": joint = "🏆 JOINT BUY"
+    elif ok and ai_verdict == "⛔ SKIP": joint = "⚠️ BOT PASS, AI SKIP"
+    return (f"🔍 {sym} — PULLBACK ANALYSIS\n━━━━━━━━━━━━━━━━━\n"
+            f"🤖 Bot: {bot_verdict}\n   {bot_reason}\n"
+            f"🧠 AI: {ai_verdict}\n   {ai_reason}\n"
+            f"🏆 Verdict: {joint}\n━━━━━━━━━━━━━━━━━\n"
+            f"Price ${t.get('last', 0):.6g} | 24h {t.get('percentage', 0):+.1f}% | RSI {rsi if rsi is not None else 'N/A'}")
+
+# ---------------- BACKGROUND SCAN CYCLE ----------------
+def _scan_cycle_bg():
+    """Keep slow market-universe scans off the position-management heartbeat."""
+    _L.ctx = "scan"  # route every scanner request through the shared rate-limited scan client
+    try:
+        # Refresh BTC state and the broad-market regime before any automatic strategy can enter.
+        try: btc_ok()
+        except Exception as e: log(f"regime BTC refresh: {str(e)[:80]}")
+        update_market_regime()
+        scan_and_buy()
+        momentum_scan()
+        scan_and_buy_momentum()
+        scan_new_strategies()
+    except Exception as e:
+        log(f"scan cycle error: {e}"); note_error("scan_cycle", e)
+    finally:
+        STATE["scan_running"] = False
+        STATE["scan_finished"] = time.time()
+        _L.ctx = None
+        # Continuous discovery uses its own configurable interval; the engine's
+        # position/stop heartbeat remains independent and overlap is prevented.
+        if STATE.get("scan_continuous", True):
+            time.sleep(SCAN_SECONDS)
+            if not STATE.get("scan_running"):
+                STATE["scan_running"] = True; STATE["scan_started"] = time.time()
+                threading.Thread(target=_scan_cycle_bg, daemon=True).start()
+
+# ---------------- NEW TOKENS (their own rules) ----------------
+# Every minute the bot compares Bitget's spot USDT list with the list it already knew. New tokens get informational alerts; if you
+# switch auto-buy on, may be bought under its OWN rules (settings: SETTING > New Tokens). These rules do not use RSI or history (a new token has none);
+# they use liquidity, spread, how far the price already ran, a short wait after listing, small size and a wider stop.
+NEW_NOTIFY = os.getenv("NEW_NOTIFY", "1") == "1"
+NEW_AUTO_BUY = os.getenv("NEW_AUTO_BUY", "1").strip().lower() not in ("0", "false", "no", "off")  # ON by default; all new-token safety gates still apply
+NEW_BUY_USDT = _efloat("NEW_BUY_USDT", "5")
+NEW_MAX_PER_DAY = _eint("NEW_MAX_PER_DAY", "2")
+NEW_MAX_OPEN = _eint("NEW_MAX_OPEN", "2")
+NEW_STOP_PCT = _efloat("NEW_STOP_PCT", "8")
+NEW_TRAIL_PCT = _efloat("NEW_TRAIL_PCT", "8")
+NEW_MIN_RR = max(1.0, _efloat("NEW_MIN_RR", "1.5"))  # minimum planned reward relative to initial stop risk
+NEW_MIN_VOLUME = _efloat("NEW_MIN_VOLUME", "300000")
+NEW_MAX_SPREAD_PCT = _efloat("NEW_MAX_SPREAD_PCT", "1.5")
+NEW_WAIT_MIN = _eint("NEW_WAIT_MIN", "5")
+NEW_MAX_RUNUP_PCT = _efloat("NEW_MAX_RUNUP_PCT", "25")
+NEW_MAX_AGE_H = _eint("NEW_MAX_AGE_H", "6")
+NEW_POLL_SECONDS = _eint("NEW_POLL_SECONDS", "60")
+
+def _nt_load():
+    try: return json.loads(kv_get("newtok", "{}") or "{}")
+    except Exception: return {}
+
+def _nt_save(d):
+    cut = time.time() - 14 * 86400
+    kv_set("newtok", json.dumps({k: v for k, v in d.items() if v.get("t", 0) >= cut}))
+
+def _nt_amounts(): return [round(NEW_BUY_USDT * m, 2) for m in (1, 2, 4)]
+
+def _nt_kb(base):
+    a = _nt_amounts()
+    return inline([[("🔍 Check", f"sq:{base}"), ("📋 Menu", "m:main")]])
+
+def _nt_rules_line():
+    return (f"Rules: auto-buy {'ON' if NEW_AUTO_BUY else 'OFF'} · risk/reward ≥1:{NEW_MIN_RR:g} · stop {NEW_STOP_PCT:g}% · trail {NEW_TRAIL_PCT:g}%")
+
+def newtok_gate(base, x, d):
+    """Reasons a new token is not auto-bought yet (empty list = go)."""
+    sym = f"{base}/USDT"; f = []; now = time.time()
+    if not market_is_active_spot_usdt(sym): f.append("not confirmed as an active spot USDT market")
+    if is_untradable(sym): f.append("API can't trade it")
+    if any(p["symbol"] == sym for p in get_positions()): f.append("already held")
+    age = now - d.get("t", now)
+    if age < NEW_WAIT_MIN * 60: f.append(f"waiting {int(NEW_WAIT_MIN - age / 60) + 1} more min after listing")
+    vol = float(x.get("quoteVolume") or 0)
+    if vol < NEW_MIN_VOLUME: f.append(f"24h volume ${vol:,.0f} below ${NEW_MIN_VOLUME:,.0f}")
+    bid, ask = x.get("bid"), x.get("ask")
+    if not bid or not ask or float(bid) <= 0 or float(ask) < float(bid): f.append("no valid bid/ask")
+    elif (float(ask) - float(bid)) / float(ask) * 100 > NEW_MAX_SPREAD_PCT: f.append(f"spread above {NEW_MAX_SPREAD_PCT:g}%")
+    p0, last = float(d.get("p0") or 0), float(x.get("last") or 0)
+    if p0 > 0 and last > 0 and (last / p0 - 1) * 100 > NEW_MAX_RUNUP_PCT: f.append(f"already +{(last / p0 - 1) * 100:.0f}% since listing (limit {NEW_MAX_RUNUP_PCT:g}%)")
+    try: done = int(kv_get(f"newbuy:{today()}", 0) or 0)
+    except Exception: done = 0
+    if done >= NEW_MAX_PER_DAY: f.append(f"daily limit {NEW_MAX_PER_DAY} reached")
+    if sum(1 for p in get_positions() if p.get("kind") == "new") >= NEW_MAX_OPEN: f.append(f"{NEW_MAX_OPEN} new-token positions already open")
+    if not trading_allowed(): f.append("trading paused / locked")
+    return f
+
+def open_new_token(sym, spend, auto=False):
+    """Buy a new token under the new-token rules: own stop and trailing stop. Returns True when bought."""
+    base = sym.split("/")[0]
+    with EXEC_LOCK:
+        if not trading_allowed(): raise ValueError("New-token BUY blocked: bot paused, circuit breaker tripped, daily loss limit reached, or risk valuation unavailable")
+        bot_health, ai_health, _ = health_scores()
+        if bot_health < ENTRY_HEALTH_FLOOR or (not auto and ai_health < ENTRY_HEALTH_FLOOR):
+            raise ValueError(f"New-token BUY blocked by critical health gate: bot {bot_health}/100, AI {ai_health}/100; applicable health score must be at least {ENTRY_HEALTH_FLOOR}/100")
+        if not market_is_active_spot_usdt(sym): raise ValueError(f"{sym} is not confirmed as an active Bitget spot USDT crypto market")
+        held_positions = get_positions()
+        if any(p["symbol"] == sym for p in held_positions): raise ValueError(f"{sym} is already held")
+        if len(held_positions) >= MAX_OPEN_POSITIONS: raise ValueError(f"Maximum open positions reached ({MAX_OPEN_POSITIONS})")
+        t = exchange.fetch_ticker(sym); price = float(t.get("last") or 0)
+        if price <= 0: raise ValueError("live price unavailable")
+        free = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
+        eq = equity()
+        risk_cap = risk_position_budget(eq, free, NEW_STOP_PCT, INITIAL_ENTRY_RISK_PCT)
+        if auto:
+            spend = default_trade_budget(free, risk_cap, bot_reserve_room(free))
+        else:
+            # A manually entered new-token amount is a ceiling; risk limits and the protected 20% reserve apply.
+            spend = math.floor(min(float(spend), free, risk_cap, manual_reserve_room(free)) * 100) / 100
+        if spend < MIN_ORDER_USDT: raise ValueError(f"not enough USDT after risk sizing and reserve allocation cap (free ${free:.2f}, manual room ${manual_reserve_room(free):.2f}, need at least ${MIN_ORDER_USDT:.2f})")
+        order = place_market_buy(sym, spend)
+        px, filled, base_fee = fill_info(order, sym, spend / price)
+        qty = max(0.0, float(filled) - float(base_fee or 0))
+        if qty <= 0: raise RuntimeError("exchange returned no filled quantity; position not recorded")
+        entry_fee, fee_est = order_fee_usdt(order, sym, px, filled, with_meta=True)
+        sl = px * (1 - NEW_STOP_PCT / 100)
+        risk_distance = px - sl
+        if risk_distance <= 0: raise RuntimeError("new-token stop distance is invalid")
+        # Keep the configured minimum reward/risk after estimated round-trip fees and spread.
+        live_bid = float(t.get("bid") or px); live_ask = float(t.get("ask") or px)
+        spread_cost_pct = max(0.0, (live_ask - live_bid) / live_ask * 100.0) if live_ask > 0 else 0.0
+        round_trip_cost_pct = 2.0 * _fee_rate(sym) * 100.0 + spread_cost_pct
+        stop_pct_actual = risk_distance / px * 100.0
+        net_risk_pct = stop_pct_actual + round_trip_cost_pct
+        gross_target_pct = NEW_MIN_RR * net_risk_pct + round_trip_cost_pct
+        tp1 = px * (1.0 + gross_target_pct / 100.0)
+        add_position(sym, px, qty, sl, tp1_price=tp1, trail_pct=NEW_TRAIL_PCT, kind="new", entry_fee_usdt=entry_fee, entry_fee_estimated=fee_est)
+        stop_ok = False
+        try: stop_ok = bool(ensure_stop(next((p for p in get_positions() if p["symbol"] == sym), None)))
+        except Exception as e: log(f"new-token stop {sym}: {e}")
+        if auto:
+            try: kv_set(f"newbuy:{today()}", int(kv_get(f"newbuy:{today()}", 0) or 0) + 1)
+            except Exception as _e: _swallow(_e)
+    send_alert(f"🆕🟢 NEW-TOKEN BUY{' (auto)' if auto else ''}: {sym}\nSpent ${_spent(order, spend):.2f} (fee included) @ {px:.8g}\nStop {sl:.8g} (-{NEW_STOP_PCT:g}%) {'✅ verified' if stop_ok else '⚠️ verification pending'} · bot-managed trail {NEW_TRAIL_PCT:g}% (hard stop remains exchange-side)", layer="alert")
+    return True
+
+def _nt_reload_markets():
+    for ctx in (None, "out"):
+        old = getattr(_L, "ctx", None); _L.ctx = ctx
+        try: exchange.load_markets(True)
+        except Exception as e: log(f"new-token market reload: {str(e)[:80]}")
+        finally: _L.ctx = old
+
+def newtok_poll():
+    tk = exchange.fetch_tickers(); cur = {}
+    for sym, x in tk.items():
+        base = sym.split("/")[0]
+        if (sym.endswith("/USDT") and ":" not in sym and x.get("last") and base not in STABLES and base not in EXCLUDE_COINS and not is_stock_token(base) and not re.search(r"\d+[LS]$", base)):
+            cur[base] = x
+    raw = kv_get("newtok_known")
+    if raw is None:                                   # first run: everything listed today is old news
+        kv_set("newtok_known", json.dumps(sorted(cur))); return "seeded"
+    try: known = set(json.loads(raw))
+    except Exception: known = set(cur)
+    fresh = [b for b in cur if b not in known]
+    data = _nt_load(); now = time.time()
+    if fresh:
+        kv_set("newtok_known", json.dumps(sorted(known | set(fresh)))); _nt_reload_markets()
+        for b in fresh: data[b] = {"t": now, "p0": float(cur[b]["last"]), "alert": 0}
+    for b, d in list(data.items()):
+        x = cur.get(b)
+        if not x: continue
+        if not d.get("alert") and NEW_NOTIFY:
+            d["alert"] = 1
+            vol = float(x.get("quoteVolume") or 0); bid, ask = x.get("bid"), x.get("ask")
+            sp = f"{(float(ask) - float(bid)) / float(ask) * 100:.2f}%" if bid and ask and float(ask) > 0 else "n/a"
+            send_alert(f"🆕 NEW TOKEN LISTED: {b}/USDT\nPrice {float(x['last']):.8g} · 24h volume ${vol:,.0f} · spread {sp}\nNo RSI or history yet. High risk, prices move fast.\n{_nt_rules_line()}", _nt_kb(b), layer="alert")
+        if NEW_AUTO_BUY and not d.get("bought") and now - d.get("t", now) <= NEW_MAX_AGE_H * 3600:
+            fails = newtok_gate(b, x, d); d["skip"] = "; ".join(fails)[:160]
+            if not fails:
+                d["bought"] = 1
+                if not gate_auto("new", f"{b}/USDT", f"Price {float(x['last']):.8g} · 24h volume ${float(x.get('quoteVolume') or 0):,.0f}"): continue
+                try: open_new_token(f"{b}/USDT", NEW_BUY_USDT, auto=True)
+                except UntradableError as e: send_alert(f"🚫 NEW TOKEN SKIPPED {b}/USDT: {e}", layer="alert")
+                except Exception as e: send_alert(f"❌ NEW-TOKEN AUTO-BUY FAILED {b}/USDT: {str(e)[:160]}", layer="alert")
+    _nt_save(data); return f"{len(fresh)} new"
+
+def _newtok_loop():
+    time.sleep(20)
+    while True:
+        try: newtok_poll()
+        except Exception as e: log(f"new-token watch: {str(e)[:120]}")
+        time.sleep(max(20, NEW_POLL_SECONDS))
+
+def newtok_text():
+    d = _nt_load(); now = time.time()
+    rows = sorted(d.items(), key=lambda kv: -kv[1].get("t", 0))[:6]
+    L = ["🆕 NEW LISTINGS", "━━━━━━━━━━", _nt_rules_line(), ""]
+    if not rows: L.append("No new token seen since the bot started watching. It checks Bitget every minute and alerts you here.")
+    for b, x in rows:
+        try: px = float(exchange.fetch_ticker(f"{b}/USDT")["last"]); chg = f"{(px / x['p0'] - 1) * 100:+.0f}% since seen" if x.get("p0") else ""
+        except Exception: chg = "price n/a"
+        age = (now - x["t"]) / 3600
+        L += [f"{b} · seen {age:.1f}h ago · {chg}", f"   {'bought' if x.get('bought') else (x.get('skip') or 'watching')[:70]}"]
+    return "\n".join(L)
+
+def newtok_screen(mid=None):
+    d = _nt_load(); rows = sorted(d.items(), key=lambda kv: -kv[1].get("t", 0))[:3]
+    kb = [[(b, f"sq:{b}") for b, _ in rows]] if rows else []
+    kb.append([("⚙️ New-token rules", "cg:newtok"), ("🌐 Market", "m:market")])
+    show(newtok_text(), inline(kb), None, mid)
+
+# ---------------- MAIN ENGINE ----------------
+def run_bot():
+    try: saved_mode = kv_get("paper_mode", None)
+    except Exception as e:
+        log(f"account mode read failed; forcing Paper Mode: {str(e)[:100]}")
+        saved_mode = "1"
+    PAPER["on"] = (not LIVE_TRADING_ENABLED) or str(saved_mode if saved_mode is not None else "1") != "0"
+    init_db(); restore_proposals(); apply_settings()
+    kv_set("paper_mode", "1" if PAPER["on"] else "0")
+    init_db()
+    STATE["live_stop_gate"] = not PAPER["on"]
+    log("PAPER MODE ON: virtual account only; real orders blocked" if PAPER["on"] else "LIVE MODE ON: real execution enabled with 10% aggregate live-buy cap")
+    exchange.load_markets()
+    health_scores()
+    daily_row()
+    if not DB_PERSISTENT and not gh_on():
+        send_alert("⚠️ DATABASE STORAGE WARNING: configure a Render persistent disk and set RENDER_DISK_PATH=/var/data (or DB_PATH=/var/data/sniper.db); otherwise deploy/restart can erase positions, PnL and safety state.", layer="alert")
+    if PAPER["on"]:
+        if SELL_LEFTOVERS: sell_existing_coins()
+        elif ADOPT_UNTRACKED: adopt_untracked()
+    else:
+        log("LIVE startup: existing untracked wallet coins are left untouched; only bot-tracked live positions are managed.")
+    if STARTUP_CLEAN:
+        try: sweep_chat()
+        except Exception as e: log(f"startup sweep err {e}")
+    reset_display_layers()
+    if not (STATE.get("stray_thread") and STATE["stray_thread"].is_alive()):
+        STATE["stray_thread"] = threading.Thread(target=_stray_loop, daemon=True); STATE["stray_thread"].start()
+    if not (STATE.get("catalog_thread") and STATE["catalog_thread"].is_alive()):
+        STATE["catalog_thread"] = threading.Thread(target=_catalog_loop, daemon=True); STATE["catalog_thread"].start()
+    if gh_on() and not (STATE.get("backup_thread") and STATE["backup_thread"].is_alive()):
+        STATE["backup_thread"] = threading.Thread(target=_backup_loop, daemon=True); STATE["backup_thread"].start()
+    if _BK["restored"]: send_alert("♻️ DATABASE RESTORED from GitHub backup: " + _BK["restored"] + "\nPositions, PnL and settings are back.", layer="alert")
+    elif not gh_on(): send_alert("💾 GitHub backup is OFF. Add GITHUB_TOKEN in Render so the database is saved and restored automatically.", layer="alert")
+    if not (STATE.get("stock_thread") and STATE["stock_thread"].is_alive()):
+        STATE["stock_thread"] = threading.Thread(target=_stock_loop, daemon=True); STATE["stock_thread"].start()
+    if not (STATE.get("flat_thread") and STATE["flat_thread"].is_alive()):
+        STATE["flat_thread"] = threading.Thread(target=_flat_loop, daemon=True); STATE["flat_thread"].start()
+    if not (STATE.get("day_thread") and STATE["day_thread"].is_alive()):
+        STATE["day_thread"] = threading.Thread(target=_day_loop, daemon=True); STATE["day_thread"].start()
+    if not (STATE.get("price_tech_reset_thread") and STATE["price_tech_reset_thread"].is_alive()):
+        STATE["price_tech_reset_thread"] = threading.Thread(target=_price_technical_reset_loop, daemon=True); STATE["price_tech_reset_thread"].start()
+    if not (STATE.get("newtok_thread") and STATE["newtok_thread"].is_alive()):
+        STATE["newtok_thread"] = threading.Thread(target=_newtok_loop, daemon=True); STATE["newtok_thread"].start()
+    if not (STATE.get("qualification_thread") and STATE["qualification_thread"].is_alive()):
+        STATE["qualification_thread"] = threading.Thread(target=_qualification_loop, daemon=True); STATE["qualification_thread"].start()
+    if not (STATE.get("watch_dca_thread") and STATE["watch_dca_thread"].is_alive()):
+        STATE["watch_dca_thread"] = threading.Thread(target=_watch_dca_loop, daemon=True); STATE["watch_dca_thread"].start()
+    if not (STATE.get("live_inventory_thread") and STATE["live_inventory_thread"].is_alive()):
+        STATE["live_inventory_thread"] = threading.Thread(target=_live_inventory_loop, daemon=True); STATE["live_inventory_thread"].start()
+    if STATE.get("boot_recent", 0) >= 3 or STATE.get("boot_why", "").startswith("it was killed"):
+        send_alert(f"♻️ RESTART NOTICE: started {STATE.get('boot_recent', 1)} time(s) in the last hour" + (f"; the last stop: {STATE['boot_why']}" if STATE.get("boot_why") else "") + f". Memory now {_mem_mb()} MB. Your settings and positions are restored from the latest backup.", layer="alert")
+    ensure_keyboard(); send_alert(f"🚀 Bot started (v{BOT_VERSION})" + (" in 📝 PAPER MODE (virtual money)" if PAPER["on"] else " in ⚠️ LIVE MODE (10% aggregate buy cap)") + ". Continuous scanner enabled; top 15 market-cap coins excluded.", layer="alert"); last_scan = 0
+    STATE["scan_continuous"] = True
+    last_audit = time.time() - AUDIT_SECONDS + min(60, AUDIT_SECONDS); last_doc = time.time() - DOCTOR_SECONDS + min(120, DOCTOR_SECONDS)
+    last_health_check = time.time() - HEALTH_CHECK_SECONDS + min(30, HEALTH_CHECK_SECONDS)
+    while True:
+        STATE["hb_engine"] = time.time()
+        try:
+            with LOCK:
+                if PAPER["on"]: paper_tick()
+                manage_positions(); verify_stops()
+                if VERDICT_EXIT and time.time() - STATE.get("vexit_at", 0) >= 120 and not STATE.get("vexit_busy"):
+                    STATE["vexit_busy"] = True
+                    def _vx():
+                        try: verdict_exit_pass()
+                        except Exception as e: log(f"verdict exit pass: {str(e)[:80]}")
+                        finally: STATE["vexit_busy"] = False
+                    threading.Thread(target=_vx, daemon=True).start()
+                if time.time() - STATE.get("manual_ai_review_at", 0) >= 900:
+                    threading.Thread(target=review_manual_positions, daemon=True).start()
+                if STATE.pop("force_scan", False): last_scan = 0; STATE["momentum_last_scan"] = 0
+                if DOCTOR_SECONDS and time.time() - last_doc >= DOCTOR_SECONDS:
+                    last_doc = time.time(); threading.Thread(target=_doctor_bg, daemon=True).start()
+                if HEALTH_CHECK_SECONDS and time.time() - last_health_check >= HEALTH_CHECK_SECONDS:
+                    last_health_check = time.time(); threading.Thread(target=health_watchdog, daemon=True).start()
+                if AUDIT_SECONDS and time.time() - last_audit >= AUDIT_SECONDS:
+                    last_audit = time.time(); audit_and_heal()
+            # Never let a slow scanner delay the next 20-second position/stop-management cycle.
+            if not STATE.get("scan_chain_started"):
+                STATE["scan_chain_started"] = True
+                STATE["scan_running"] = True; STATE["scan_started"] = time.time()
+                threading.Thread(target=_scan_cycle_bg, daemon=True).start()
+        except Exception as e: log(f"Loop Error: {e}")
+        time.sleep(LOOP_SECONDS)
+
+def supervisor():
+    th = {"engine": threading.Thread(target=run_bot, daemon=True), "telegram": threading.Thread(target=listen_telegram, daemon=True)}
+    for t in th.values(): t.start()
+    fn = {"engine": run_bot, "telegram": listen_telegram}
+    while True:
+        time.sleep(30)
+        for name in list(th):
+            if not th[name].is_alive():
+                send_alert(f"🩺 {name} thread died; restarted."); log(f"restarting {name}")
+                th[name] = threading.Thread(target=fn[name], daemon=True); th[name].start()
+        if time.time() - STATE.get("kb_chk", 0) >= 45:      # keyboard carrier deleted by hand or by Telegram? bring it back
+            STATE["kb_chk"] = time.time()
+            try: restore_layers()
+            except Exception as e: log(f"keyboard check err: {e}")
+        if HANG_RESTART and time.time() - STATE["hb_engine"] > 600:
+            send_alert("🩺 Trading loop hung 10 min; restarting service.")
+            try: kv_set("last_exit", "hang"); backup_now(True)
+            except Exception as _e: _swallow(_e)
+            time.sleep(2); os._exit(1)
+
+def _mem_mb():
+    try:
+        for ln in open("/proc/self/status"):
+            if ln.startswith("VmRSS:"): return int(ln.split()[1]) // 1024
+    except Exception as _e: _swallow(_e)
+    return 0
+
+def boot_check():
+    """Tells you WHY the service restarted: normal stop (deploy / Render sleep), crash or memory kill, or a hung loop. Also counts restarts in the last hour."""
+    prev = kv_get("run_flag"); why = kv_get("last_exit") or ""
+    boots = [float(x) for x in (kv_get("boots", "") or "").split(",") if x][-11:] + [time.time()]
+    kv_set("boots", ",".join(f"{x:.0f}" for x in boots)); kv_set("run_flag", "1"); kv_set("last_exit", "")
+    recent = sum(1 for x in boots if time.time() - x < 3600)
+    reason = {"hang": "the trading loop hung", "term": "a normal stop (deploy or Render restart)"}.get(why) or ("it was killed without warning (crash or out of memory)" if prev == "1" else "")
+    return recent, reason
+
+def _note_ping():
+    STATE["last_ping"] = time.time(); STATE["pings"] = STATE.get("pings", 0) + 1
+    try: STATE["ping_src"] = ("UptimeRobot" if "uptimerobot" in (_flask_request.headers.get("User-Agent", "").lower()) else "other") if _flask_request else "?"
+    except Exception as _e: _swallow(_e)
+
+@app.route('/')
+def home():
+    _note_ping(); return "Sniper Bot is running 24/7!"
+
+@app.route('/health')
+def health_route():
+    _note_ping(); return {"status": "ok", "engine_beat_s": int(time.time() - STATE["hb_engine"])}
+
+if __name__ == "__main__":
+    log("=== STARTING APP ===")
+    try: db_boot()
+    except Exception as e: log(f"db_boot error: {e}")
+    try:
+        _saved_mode = kv_get("paper_mode", None)
+        PAPER["on"] = (not LIVE_TRADING_ENABLED) or str(_saved_mode if _saved_mode is not None else "1") != "0"
+    except Exception as e:
+        PAPER["on"] = True
+        _fallback_mode = "PAPER"
+        log(f"account mode restore failed closed to {_fallback_mode}: {str(e)[:100]}")
+    STATE["live_stop_gate"] = not PAPER["on"]
+    try: STATE["boot_recent"], STATE["boot_why"] = boot_check()
+    except Exception as e: log(f"boot_check: {e}")
+    try:
+        import signal
+        _old_term = signal.getsignal(signal.SIGTERM)
+        def _on_term(sig, frm):
+            try: kv_set("run_flag", "0"); kv_set("last_exit", "term")
+            except Exception as _e: _swallow(_e)
+            try: log("SIGTERM: final backup"); backup_now(True)
+            except Exception as _e: _swallow(_e)
+            if callable(_old_term): _old_term(sig, frm)
+            else: os._exit(0)
+        signal.signal(signal.SIGTERM, _on_term)
+    except Exception as e: log(f"signal setup skipped: {e}")
+    prepare_telegram_polling()
+    threading.Thread(target=supervisor, daemon=True).start()
+    if TG_CHAT_ID.startswith("-") and not TG_USER_ID:
+        log("SECURITY WARNING: TG_CHAT_ID is a group; set TG_USER_ID to the owner's numeric Telegram user ID. Group commands are ignored until configured.")
+    app.run(host="0.0.0.0", port=_eint("PORT", 8080), threaded=True, use_reloader=False)
+ + _px(price)) if price is not None else 'N/A'}\n"
                 f"RSI: {f'{rv:.1f}' if rv is not None else 'N/A'}\n"
                 f"Verdict: {icons.get(verdict, '⚪')} {verdict}\n"
                 "____________"
