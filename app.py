@@ -4536,16 +4536,16 @@ def holdings_text():
         totals, free = bal.get("total") or {}, bal.get("free") or {}
         coins = held_coins(bal, min_value=0.0)
         free_usdt = max(0.0, float(free.get("USDT", 0) or 0))
-        total_usdt = max(0.0, float(totals.get("USDT", free_usdt) or 0))
         coin_value = sum(float(amount) * float(price) for _, _, amount, price in coins)
-        total_live = total_usdt + coin_value
+        # Requested live balance is deployable free USDT plus all non-USDT spot coin value.
+        total_live = free_usdt + coin_value
         open_pnl = 0.0
         tracked = {p["symbol"]: p for p in get_positions()}
         for sym, _, amount, price in coins:
             p = tracked.get(sym)
             if p:
                 open_pnl += (float(price) - float(p.get("entry_price") or price)) * min(float(amount), float(p.get("quantity") or 0))
-        rate = _NGN.get("r")
+        rate = ngn_rate()
         sentiment = str((STATE.get("market_regime") or {}).get("name") or "Neutral").replace("_", " ").title()
     except Exception as e:
         return f"❌ Could not read the live Bitget account: {str(e)[:120]}"
