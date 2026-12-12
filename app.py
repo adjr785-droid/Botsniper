@@ -7150,6 +7150,23 @@ def _qual_queue_save(q):
     kv_set("qualification_buy_queue", json.dumps(q[-100:], separators=(",", ":")))
 
 
+def _normal_regime_profile():
+    """Return conservative Normal-mode thresholds for the latest broad-market regime."""
+    info = STATE.get("market_regime") or {}
+    if not info.get("t") or time.time() - float(info.get("t") or 0) > 300:
+        try: info = update_market_regime()
+        except Exception as e:
+            log(f"Normal market-regime refresh failed: {str(e)[:80]}")
+            return None, None
+    name = str(info.get("name") or "UNCERTAIN").upper()
+    profiles = {
+        "TRENDING_BULLISH": {"rsi": (48.0, 68.0), "min_1h": -0.15, "min_4h": -0.30, "min_24h": -1.0},
+        "RANGING": {"rsi": (48.0, 62.0), "min_1h": 0.00, "min_4h": -0.15, "min_24h": -2.0},
+        "BEARISH": {"rsi": (45.0, 58.0), "min_1h": 0.15, "min_4h": 0.00, "min_24h": -4.0},
+    }
+    return name, profiles.get(name)
+
+
 def qualification_stages(sym, force=False):
     """Return five pre-paper stage results and risk levels; fail closed on missing market data."""
     cached=_QUAL_STAGE_CACHE.get(sym)
@@ -7166,10 +7183,15 @@ def qualification_stages(sym, force=False):
         c4 = [float(z[4]) for z in o4 if z and z[4] is not None]
         cd = [float(z[4]) for z in od if z and z[4] is not None]
         stages=[]
-        # 1. Broad market direction: 1H, 4H and 24H must not be falling.
-        s1 = bool(price > 0 and len(c1)>=2 and len(c4)>=2 and len(cd)>=2 and
-                  c1[-1] >= c1[-2] and c4[-1] >= c4[-2] and cd[-1] >= cd[-2] and change24 > 0)
-        stages.append((1, s1, "market direction 1H/4H/24H"))
+        regime_name, profile = _normal_regime_profile()
+        ch1_now = (c1[-1]/c1[-2]-1)*100 if len(c1)>=2 and c1[-2]>0 else -999
+        ch4_now = (c4[-1]/c4[-2]-1)*100 if len(c4)>=2 and c4[-2]>0 else -999
+        # 1. Primary direction is 1H, confirmed by 4H; thresholds adapt to the broad regime.
+        # Uncertain/high-volatility regimes fail closed rather than manufacturing a BUY.
+        s1 = bool(profile and price > 0 and len(c1)>=2 and len(c4)>=2 and len(cd)>=2 and
+                  ch1_now >= profile["min_1h"] and ch4_now >= profile["min_4h"] and
+                  change24 >= profile["min_24h"])
+        stages.append((1, s1, f"{regime_name} market · 1H {ch1_now:+.2f}% / 4H {ch4_now:+.2f}% / 24H {change24:+.2f}%"))
         # 2. Trend alignment: price > MA5 > MA10 on both 1H and 4H.
         m5=sum(c1[-5:])/5 if len(c1)>=10 else 0; m10=sum(c1[-10:])/10 if len(c1)>=10 else 0
         m5_4=sum(c4[-5:])/5 if len(c4)>=10 else 0; m10_4=sum(c4[-10:])/10 if len(c4)>=10 else 0
@@ -7190,14 +7212,21 @@ def qualification_stages(sym, force=False):
         reward_pct=((resistance/price)-1)*100-cost_pct if price>0 and resistance>0 else 0
         risk_pct=stop_pct+cost_pct
         rr=reward_pct/max(risk_pct,1e-9) if risk_pct>0 else 0
-        s4=bool(0.6<=stop_pct<=8.0 and rr>=QUAL_MIN_RR)
-        stages.append((4,s4,f"stop {stop_pct:.2f}% · resistance reward/risk {rr:.2f}:1 (minimum {QUAL_MIN_RR:.1f}:1)"))
-        # 5. Momentum: healthy RSI band; overbought/weak readings cannot qualify.
+        # 15m is used for entry timing only; it does not replace the 1H/4H trend checks.
+        o15 = _closed_ohlcv(exchange.fetch_ohlcv(sym, "15m", limit=8) or [], "15m")
+        c15 = [float(z[4]) for z in o15 if z and len(z)>4 and z[4] is not None]
+        ma3_15 = sum(c15[-3:])/3 if len(c15)>=3 else 0
+        move15 = (c15[-1]/c15[-2]-1)*100 if len(c15)>=2 and c15[-2]>0 else 999
+        timing15 = bool(len(c15)>=4 and c15[-1]>c15[-2] and c15[-1]>=ma3_15 and move15<=GATE_MAX_15M_PCT)
+        s4=bool(0.6<=stop_pct<=8.0 and rr>=QUAL_MIN_RR and timing15)
+        stages.append((4,s4,f"stop {stop_pct:.2f}% · reward/risk {rr:.2f}:1 · 15m {'confirmed' if timing15 else 'not confirmed'} (minimum RR {QUAL_MIN_RR:.1f}:1)"))
+        # 5. Momentum: regime-adaptive 1H RSI band; unknown regimes fail closed.
         rsi=rsi_wilder(c1) if len(c1)>=15 else None
-        s5=bool(rsi is not None and 50<=rsi<=65)
-        stages.append((5,s5,f"1H RSI {rsi:.1f}" if rsi is not None else "1H RSI unavailable"))
-        ch1=(c1[-1]/c1[-2]-1)*100 if len(c1)>=2 and c1[-2]>0 else 0
-        ch4=(c4[-1]/c4[-2]-1)*100 if len(c4)>=2 and c4[-2]>0 else 0
+        rsi_min, rsi_max = profile["rsi"] if profile else (100.0, 100.0)
+        s5=bool(rsi is not None and rsi_min<=rsi<=rsi_max)
+        stages.append((5,s5,f"1H RSI {rsi:.1f} (regime band {rsi_min:.0f}-{rsi_max:.0f})" if rsi is not None else "1H RSI unavailable"))
+        ch1=ch1_now
+        ch4=ch4_now
         chd=(cd[-1]/cd[-2]-1)*100 if len(cd)>=2 and cd[-2]>0 else 0
         strong=bool(all(x[1] for x in stages) and change24>=0.2 and ch1>=0.2 and ch4>=0.2 and chd>=0.2
                     and volume24>=QUAL_MIN_VOLUME_USDT*1.2 and volx>=1.2 and rr>=QUAL_MIN_RR*1.2
