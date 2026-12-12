@@ -255,3 +255,8 @@ Still outstanding before production readiness: free-source adapters and source i
 - Regression test was updated to cover funded-reserve reconciliation and the revised dashboard label.
 - An earlier CI run for this change failed because the test still asserted the old calculation/label; that stale assertion has been corrected in commit `4a22b74369969144d1239ac313e7512241bd5d63`. The corrected test run has not yet been observed as complete.
 - No deployment, reserve transfer or trade was made.
+
+
+## 2026-12-12 — Phase 7 validation result
+- Corrected validation run `48990650096` completed successfully: Python compilation passed and **21 architecture safety tests passed**.
+- The earlier failed run `48990609785` was caused by stale test expectations after the reserve calculation was corrected; the updated tests now pass.
