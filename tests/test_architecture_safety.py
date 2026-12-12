@@ -166,7 +166,8 @@ class ArchitectureSafetyTests(unittest.TestCase):
 
     def test_long_term_dashboard_keeps_execution_explicitly_locked(self):
         dashboard = source_of("long_term_dashboard_text")
-        self.assertIn("Execution: LOCKED", dashboard)
+        self.assertIn("live execution LOCKED", dashboard)
+        self.assertIn("PAPER SIMULATION ONLY", dashboard)
         self.assertIn("long_term_reserve_balance()", dashboard)
         for name in ("long_term_mark_coin", "long_term_record_observation",
                      "long_term_assessment", "long_term_ai_assess",
@@ -201,6 +202,58 @@ class ArchitectureSafetyTests(unittest.TestCase):
         dashboard = source_of("long_term_dashboard_text")
         self.assertIn("Target reserve ({LONG_TERM_RESERVE_PCT:.0f}% of total tracked capital)", dashboard)
         self.assertIn("Ledger-funded reserve:", dashboard)
+
+
+    def test_long_term_paper_wallet_isolated_from_normal_and_real_wallets(self):
+        schema = source_of("_create_long_term_schema")
+        self.assertIn("long_term_paper_wallet", schema)
+        wallet = source_of("long_term_paper_wallet")
+        self.assertIn("LONG_TERM_PAPER_START_USDT", wallet)
+        self.assertIn("long_term_positions", wallet)
+        self.assertNotIn("fetch_balance", wallet)
+        self.assertNotIn("long_term_reserve_ledger", wallet)
+        self.assertIn("Virtual wallet is independent", source_of("long_term_dashboard_text"))
+
+    def test_long_term_paper_buy_is_manual_verified_and_order_endpoint_free(self):
+        fn = source_of("long_term_paper_buy")
+        self.assertIn("long_term_assessment", fn)
+        self.assertIn('assessment.get("complete")', fn)
+        self.assertIn("BEGIN IMMEDIATE", fn)
+        self.assertIn("long_term_paper_wallet", fn)
+        self.assertIn("PAPER_FILLED", fn)
+        self.assertNotIn("create_market_buy_order", fn)
+        self.assertNotIn("create_order(", fn)
+        self.assertNotIn("place_market_buy(", fn)
+        self.assertIn("already has an open Long-Term paper position", fn)
+
+    def test_long_term_paper_sell_closes_cycle_and_records_net_pnl(self):
+        fn = source_of("long_term_paper_sell")
+        self.assertIn("BEGIN IMMEDIATE", fn)
+        self.assertIn("PAPER_FILLED", fn)
+        self.assertIn("net_pnl_usdt", fn)
+        self.assertIn("sell_at", fn)
+        self.assertNotIn("create_market_sell_order", fn)
+        self.assertNotIn("create_order(", fn)
+        self.assertNotIn("market_sell(", fn)
+
+    def test_long_term_paper_quote_requires_fresh_public_market_price(self):
+        fn = source_of("_long_term_paper_quote")
+        self.assertIn("REAL.fetch_ticker", fn)
+        self.assertIn("ticker.get(\"timestamp\")", fn)
+        self.assertIn("120", fn)
+        self.assertNotIn("exchange.create_", fn)
+
+    def test_long_term_paper_controls_are_separate_and_explicit(self):
+        callback = source_of("_handle_callback")
+        for action in ("lt:buy", "lt:sell", "lt:wallet"):
+            self.assertIn(action, callback)
+        handler = source_of("handle_command")
+        self.assertIn("await_long_term_paper_buy", handler)
+        self.assertIn("await_long_term_paper_sell", handler)
+        menu = source_of("long_term_menu_kb")
+        self.assertIn("Paper Buy", menu)
+        self.assertIn("Paper Sell", menu)
+        self.assertIn("Paper Wallet", menu)
 
 if __name__ == "__main__":
     unittest.main()
