@@ -264,5 +264,45 @@ class ArchitectureSafetyTests(unittest.TestCase):
         self.assertIn('"await_long_term_paper_buy"', callback)
         self.assertIn('"await_long_term_paper_sell"', callback)
 
+
+    def test_long_term_auto_paper_strategy_is_virtual_only(self):
+        engine = source_of("long_term_paper_auto_pass")
+        self.assertIn("LONG_TERM_PAPER_AUTO_ENABLED", engine)
+        self.assertIn("long_term_paper_auto_position", engine)
+        self.assertNotIn("create_order(", engine)
+        self.assertNotIn("place_market_buy(", engine)
+        self.assertNotIn("place_market_sell(", engine)
+
+    def test_long_term_auto_entry_requires_complete_high_score_and_low_zone_recovery(self):
+        signal = source_of("_long_term_paper_entry_signal")
+        self.assertIn('assessment.get("complete")', signal)
+        self.assertIn("LONG_TERM_PAPER_MIN_SCORE", signal)
+        self.assertIn("near_low", signal)
+        self.assertIn("momentum_turn", signal)
+        self.assertIn("25 <= rsi <= 45", signal)
+        self.assertIn("LONG_TERM_PAPER_MIN_SCORE", source_of("_long_term_paper_auto_position"))
+
+    def test_long_term_auto_exit_and_reentry_protection(self):
+        position = source_of("_long_term_paper_auto_position")
+        self.assertIn("LONG_TERM_PAPER_STOP_PCT", position)
+        self.assertIn("LONG_TERM_PAPER_TAKE_PROFIT_PCT", position)
+        self.assertIn("LONG_TERM_PAPER_TRAIL_PCT", position)
+        self.assertIn("LONG_TERM_PAPER_REENTRY_COOLDOWN", position)
+        self.assertIn("long_term_paper_sell", position)
+        self.assertIn("long_term_paper_buy", position)
+
+    def test_long_term_auto_requires_sufficient_fresh_daily_history(self):
+        market = source_of("_long_term_paper_market_snapshot")
+        self.assertIn('timeframe="1d"', market)
+        self.assertIn("len(valid) < 60", market)
+        self.assertIn("now-latest[0] > 36*3600", market)
+        self.assertIn("long_term_paper_prices", market)
+
+    def test_long_term_auto_loop_is_started_and_periodic(self):
+        loop = source_of("long_term_paper_auto_loop")
+        self.assertIn("LONG_TERM_PAPER_AUTO_INTERVAL", loop)
+        startup = source_of("start_services")
+        self.assertIn("long_term_paper_auto_thread", startup)
+
 if __name__ == "__main__":
     unittest.main()
