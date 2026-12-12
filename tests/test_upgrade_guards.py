@@ -155,6 +155,7 @@ class ExchangeReliabilityTests(unittest.TestCase):
         stored = {}
         now = [1000.0]
         ns = {
+            "BGB_CONVERT_COOLDOWN_SECONDS": 21600,
             "time": types.SimpleNamespace(time=lambda: now[0]),
             "kv_get": lambda k, default=0: stored.get(k, default),
             "kv_set": lambda k, v: stored.__setitem__(k, v),
