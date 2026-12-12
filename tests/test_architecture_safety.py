@@ -187,7 +187,6 @@ class ArchitectureSafetyTests(unittest.TestCase):
     def test_thirty_percent_long_term_reserve_is_protected_from_normal_live_buys(self):
         snapshot = source_of("capital_reserve_snapshot")
         self.assertIn("LONG_TERM_RESERVE_PCT = 30.0", SOURCE)
-        self.assertIn("capital = free + max(0.0, float(exposure))", snapshot)
         self.assertIn("funded = long_term_reserve_balance()", snapshot)
         self.assertIn("capital = free + max(0.0, float(exposure)) + funded", snapshot)
         self.assertIn("shortfall = max(0.0, target - funded)", snapshot)
@@ -200,7 +199,7 @@ class ArchitectureSafetyTests(unittest.TestCase):
         self.assertIn('free = float(reserve["normal_available"])', buy)
         self.assertIn("the protected Long Term reserve could not be verified", buy)
         dashboard = source_of("long_term_dashboard_text")
-        self.assertIn("Target reserve ({LONG_TERM_RESERVE_PCT:.0f}% of free USDT)", dashboard)
+        self.assertIn("Target reserve ({LONG_TERM_RESERVE_PCT:.0f}% of total tracked capital)", dashboard)
         self.assertIn("Ledger-funded reserve:", dashboard)
 
 if __name__ == "__main__":
