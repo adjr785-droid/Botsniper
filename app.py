@@ -1025,6 +1025,9 @@ def _create_long_term_schema(c):
     c.execute("""CREATE TABLE IF NOT EXISTS long_term_positions (
         symbol TEXT PRIMARY KEY, quantity REAL NOT NULL, avg_entry REAL NOT NULL,
         invested_usdt REAL NOT NULL, opened_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'OPEN')""")
+    c.execute("""CREATE TABLE IF NOT EXISTS long_term_paper_wallet (
+        id INTEGER PRIMARY KEY CHECK(id=1), initial_usdt REAL NOT NULL,
+        free_usdt REAL NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)""")
     c.execute("""CREATE TABLE IF NOT EXISTS long_term_orders (
         order_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, side TEXT NOT NULL,
         amount REAL NOT NULL, price REAL, fee_usdt REAL DEFAULT 0, status TEXT NOT NULL,
@@ -8030,6 +8033,22 @@ def menu_callback(data, use):
 def handle_command(txt):
     global BOT_PAUSED
     raw = txt.strip(); low = raw.lower(); low = BUTTONS.get(low, low); cmd, _, arg = low.partition(" ")
+    if STATE.get("await_long_term_paper_buy") and not low.startswith("/"):
+        STATE.pop("await_long_term_paper_buy", None)
+        try:
+            parts = [x.strip() for x in raw.split("|", 1)]
+            if len(parts) != 2: raise ValueError("Send SYMBOL | TOTAL USDT DEBIT")
+            result = long_term_paper_buy(parts[0], float(parts[1]))
+            show("🧪 LONG-TERM PAPER BUY FILLED\n" + f"{result['symbol']} · {result['quantity']:.8g} · {result['price']:.8g} USDT\nVirtual debit: {result['debit_usdt']:.2f} USDT · fee: {result['fee_usdt']:.4f} USDT\nCycle: {result['cycle_no']} · order: {result['order_id']}\n\n" + long_term_dashboard_text(), long_term_menu_kb())
+        except Exception as e: show(f"⛔ Paper buy not placed: {str(e)[:180]}", long_term_menu_kb())
+        return
+    if STATE.get("await_long_term_paper_sell") and not low.startswith("/"):
+        STATE.pop("await_long_term_paper_sell", None)
+        try:
+            result = long_term_paper_sell(raw)
+            show("🧾 LONG-TERM PAPER SELL FILLED\n" + f"{result['symbol']} · {result['quantity']:.8g} · {result['price']:.8g} USDT\nNet proceeds: {result['proceeds_usdt']:.2f} USDT · realised PnL: {result['net_pnl_usdt']:+.2f} USDT\nReason: {result['reason']}\n\n" + long_term_dashboard_text(), long_term_menu_kb())
+        except Exception as e: show(f"⛔ Paper sell not placed: {str(e)[:180]}", long_term_menu_kb())
+        return
     if STATE.get("await_long_term_mark") and not low.startswith("/"):
         STATE.pop("await_long_term_mark", None)
         try:
@@ -8276,6 +8295,14 @@ def _handle_callback(data, mid, use):
     if data == "lt:mark":
         STATE["await_long_term_mark"] = time.time()
         show("🌱 MARK LONG TERM COIN\nSend: SYMBOL | chain | contract address | CoinGecko ID | DefiLlama slug | GitHub owner/repo | official disclosure URL. Unknown fields may be left blank. The official URL must be on the CoinGecko-listed project homepage. This only adds it to research; it does not buy or allocate funds.", inline([[("Cancel", "mode:longterm")]]), None, use); return
+    if data == "lt:buy":
+        STATE["await_long_term_paper_buy"] = time.time()
+        show("🧪 LONG-TERM PAPER BUY\nSend: SYMBOL | TOTAL USDT DEBIT. This spends only the separate virtual paper wallet; all five fundamental criteria must have fresh verified evidence. No exchange order is sent.", inline([[("Cancel", "mode:longterm")]]), None, use); return
+    if data == "lt:sell":
+        STATE["await_long_term_paper_sell"] = time.time()
+        show("🧾 LONG-TERM PAPER SELL\nSend the SYMBOL to close its entire simulated position. This uses a fresh public bid and sends no exchange order.", inline([[("Cancel", "mode:longterm")]]), None, use); return
+    if data == "lt:wallet":
+        show("💼 LONG-TERM VIRTUAL WALLET\n" + long_term_paper_wallet_text(), long_term_menu_kb(), None, use); return
     if data.startswith("q:"):
         action=data[2:]
         if action=="menu": query_menu(use)
@@ -9199,6 +9226,144 @@ def long_term_reserve_balance():
         return max(0.0, float(row["balance"] or 0))
     finally: c.close()
 
+# Long-Term paper capital is a separate virtual account; it is never funded from the exchange wallet.
+LONG_TERM_PAPER_START_USDT = max(10.0, _efloat("LONG_TERM_PAPER_START_USDT", "100"))
+LONG_TERM_PAPER_SLIPPAGE_PCT = max(0.0, _efloat("LONG_TERM_PAPER_SLIPPAGE_PCT", str(PAPER_SLIPPAGE_PCT)))
+LONG_TERM_PAPER_LOCK = threading.RLock()
+
+def long_term_paper_wallet():
+    now = int(time.time())
+    c = conn(True)
+    try:
+        c.execute("INSERT OR IGNORE INTO long_term_paper_wallet(id,initial_usdt,free_usdt,created_at,updated_at) VALUES(1,?,?,?,?)",
+                  (LONG_TERM_PAPER_START_USDT, LONG_TERM_PAPER_START_USDT, now, now))
+        c.commit()
+        row = c.execute("SELECT * FROM long_term_paper_wallet WHERE id=1").fetchone()
+        positions = [dict(x) for x in c.execute(
+            "SELECT symbol,quantity,avg_entry,invested_usdt,opened_at FROM long_term_positions WHERE status='OPEN' AND quantity>0")]
+        realized = float(c.execute(
+            "SELECT COALESCE(SUM(net_pnl_usdt),0) FROM long_term_cycles WHERE sell_at IS NOT NULL").fetchone()[0] or 0)
+        return {"initial_usdt": float(row["initial_usdt"]), "free_usdt": float(row["free_usdt"]),
+                "open_positions": positions, "invested_usdt": sum(float(x["invested_usdt"]) for x in positions),
+                "realized_pnl_usdt": realized, "updated_at": int(row["updated_at"])}
+    finally: c.close()
+
+def _long_term_paper_quote(symbol, side):
+    if not market_is_active_spot_usdt(symbol):
+        raise ValueError(f"{symbol} is not a confirmed active Bitget spot/USDT market")
+    ticker = REAL.fetch_ticker(symbol) or {}
+    stamp = ticker.get("timestamp")
+    if stamp is None or time.time() - float(stamp) / 1000 > 120 or float(stamp) / 1000 > time.time() + 30:
+        raise RuntimeError("Long-Term paper order blocked: market ticker is missing or stale")
+    key = "ask" if side == "buy" else "bid"
+    price = float(ticker.get(key) or 0)
+    if price <= 0: raise RuntimeError(f"Long-Term paper order blocked: live {key} quote is unavailable")
+    slip = LONG_TERM_PAPER_SLIPPAGE_PCT / 100
+    return price * (1 + slip if side == "buy" else 1 - slip)
+
+def long_term_paper_buy(symbol, total_debit_usdt):
+    """Explicit, manually requested paper buy; never calls an exchange order endpoint."""
+    sym = str(symbol or "").upper().replace("-", "/").strip()
+    if "/" not in sym: sym += "/USDT"
+    base = sym.split("/", 1)[0]
+    if base in STABLES or base == "BGB": raise ValueError("Stablecoins and BGB are excluded from Long-Term paper investment orders")
+    amount = float(total_debit_usdt)
+    if not math.isfinite(amount) or amount < MIN_ORDER_USDT:
+        raise ValueError(f"Paper buy must be at least {MIN_ORDER_USDT:.2f} USDT including simulated fees")
+    c0 = conn(True)
+    try:
+        if not c0.execute("SELECT 1 FROM long_term_coins WHERE symbol=?", (sym,)).fetchone():
+            raise ValueError(f"{sym} must be marked in Long Term before a paper buy")
+        if c0.execute("SELECT 1 FROM long_term_positions WHERE symbol=? AND status='OPEN' AND quantity>0", (sym,)).fetchone():
+            raise ValueError(f"{sym} already has an open Long-Term paper position")
+    finally: c0.close()
+    assessment = long_term_assessment(sym)
+    if not assessment.get("complete"):
+        raise RuntimeError("Paper buy blocked: all five fundamental criteria need fresh, verified, sourced evidence")
+    price = _long_term_paper_quote(sym, "buy")
+    rate = _fee_rate(sym)
+    quote_cost = amount / (1 + rate)
+    fee = amount - quote_cost
+    quantity = quote_cost / price
+    if not math.isfinite(quantity) or quantity <= 0: raise RuntimeError("Paper buy quantity is invalid")
+    now = int(time.time()); order_id = f"LTP-{time.time_ns()}"
+    with LONG_TERM_PAPER_LOCK:
+        c = conn(True)
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("INSERT OR IGNORE INTO long_term_paper_wallet(id,initial_usdt,free_usdt,created_at,updated_at) VALUES(1,?,?,?,?)",
+                      (LONG_TERM_PAPER_START_USDT, LONG_TERM_PAPER_START_USDT, now, now))
+            wallet = c.execute("SELECT free_usdt FROM long_term_paper_wallet WHERE id=1").fetchone()
+            free = float(wallet["free_usdt"])
+            if amount > free + 1e-9: raise ValueError(f"Insufficient Long-Term virtual USDT: {free:.2f} available")
+            cycle_no = int(c.execute("SELECT COALESCE(MAX(cycle_no),0)+1 FROM long_term_cycles WHERE symbol=?", (sym,)).fetchone()[0])
+            c.execute("UPDATE long_term_paper_wallet SET free_usdt=?,updated_at=? WHERE id=1", (round(free-amount, 8), now))
+            c.execute("""INSERT INTO long_term_positions(symbol,quantity,avg_entry,invested_usdt,opened_at,status)
+                         VALUES(?,?,?,?,?,'OPEN')
+                         ON CONFLICT(symbol) DO UPDATE SET quantity=excluded.quantity,avg_entry=excluded.avg_entry,
+                         invested_usdt=excluded.invested_usdt,opened_at=excluded.opened_at,status='OPEN'""",
+                      (sym, quantity, amount/quantity, amount, now))
+            c.execute("""INSERT INTO long_term_orders(order_id,symbol,side,amount,price,fee_usdt,status,created_at,updated_at)
+                         VALUES(?,?, 'buy',?,?,?,'PAPER_FILLED',?,?)""",
+                      (order_id, sym, quantity, price, fee, now, now))
+            c.execute("""INSERT INTO long_term_cycles(symbol,cycle_no,buy_at,buy_price,quantity,fees_usdt)
+                         VALUES(?,?,?,?,?,?)""", (sym, cycle_no, now, price, quantity, fee))
+            c.commit()
+        except Exception:
+            c.rollback(); raise
+        finally: c.close()
+    return {"order_id": order_id, "symbol": sym, "quantity": quantity, "price": price,
+            "debit_usdt": amount, "fee_usdt": fee, "cycle_no": cycle_no}
+
+def long_term_paper_sell(symbol, reason="Manual paper exit"):
+    """Close the complete Long-Term paper position using a fresh public bid; no live order endpoint."""
+    sym = str(symbol or "").upper().replace("-", "/").strip()
+    if "/" not in sym: sym += "/USDT"
+    price = _long_term_paper_quote(sym, "sell")
+    rate = _fee_rate(sym); now = int(time.time()); order_id = f"LTP-{time.time_ns()}"
+    with LONG_TERM_PAPER_LOCK:
+        c = conn(True)
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            pos = c.execute("SELECT * FROM long_term_positions WHERE symbol=? AND status='OPEN' AND quantity>0", (sym,)).fetchone()
+            if not pos: raise ValueError(f"No open Long-Term paper position exists for {sym}")
+            qty = float(pos["quantity"]); cost_basis = float(pos["invested_usdt"])
+            gross = qty * price; fee = gross * rate; proceeds = gross - fee
+            wallet = c.execute("SELECT free_usdt FROM long_term_paper_wallet WHERE id=1").fetchone()
+            if not wallet: raise RuntimeError("Long-Term paper wallet is not initialised")
+            c.execute("UPDATE long_term_paper_wallet SET free_usdt=?,updated_at=? WHERE id=1",
+                      (round(float(wallet["free_usdt"])+proceeds, 8), now))
+            c.execute("UPDATE long_term_positions SET quantity=0,invested_usdt=0,status='CLOSED' WHERE symbol=?", (sym,))
+            c.execute("""INSERT INTO long_term_orders(order_id,symbol,side,amount,price,fee_usdt,status,created_at,updated_at)
+                         VALUES(?,?, 'sell',?,?,?,'PAPER_FILLED',?,?)""",
+                      (order_id, sym, qty, price, fee, now, now))
+            cycle = c.execute("SELECT id,fees_usdt FROM long_term_cycles WHERE symbol=? AND sell_at IS NULL ORDER BY id DESC LIMIT 1", (sym,)).fetchone()
+            if not cycle: raise RuntimeError("Open Long-Term paper cycle is missing; sale rolled back")
+            pnl = proceeds - cost_basis
+            c.execute("""UPDATE long_term_cycles SET sell_at=?,sell_price=?,net_pnl_usdt=?,
+                         fees_usdt=?,exit_reason=? WHERE id=?""",
+                      (now, price, pnl, float(cycle["fees_usdt"] or 0)+fee, str(reason)[:160], cycle["id"]))
+            c.commit()
+        except Exception:
+            c.rollback(); raise
+        finally: c.close()
+    return {"order_id": order_id, "symbol": sym, "quantity": qty, "price": price,
+            "proceeds_usdt": proceeds, "fee_usdt": fee, "net_pnl_usdt": pnl, "reason": reason}
+
+
+def long_term_paper_wallet_text():
+    wallet = long_term_paper_wallet()
+    lines = ["💼 LONG-TERM VIRTUAL WALLET", "━━━━━━━━━━━━━━━━",
+             f"Starting virtual capital: {wallet['initial_usdt']:,.2f} USDT",
+             f"Available virtual cash: {wallet['free_usdt']:,.2f} USDT",
+             f"Open position cost: {wallet['invested_usdt']:,.2f} USDT",
+             f"Realised PnL: {wallet['realized_pnl_usdt']:+,.2f} USDT",
+             f"Open positions: {len(wallet['open_positions'])}",
+             "No real funds are held, transferred or traded."]
+    for pos in wallet["open_positions"]:
+        lines.append(f"{pos['symbol']}: {float(pos['quantity']):.8g} · cost {float(pos['invested_usdt']):.2f} USDT")
+    return "\\n".join(lines)
+
 def long_term_dashboard_text():
     c = conn(True)
     try: coins = [dict(r) for r in c.execute("SELECT * FROM long_term_coins ORDER BY marked_at DESC")]
@@ -9209,8 +9374,14 @@ def long_term_dashboard_text():
     lines = ["🌱 LONG TERM", "━━━━━━━━━━━━━━━━",
              f"Target reserve ({LONG_TERM_RESERVE_PCT:.0f}% of total tracked capital): {target:,.2f} USDT" if target is not None else "Target reserve: unavailable",
              f"Ledger-funded reserve: {funded:,.2f} USDT",
-             f"Marked coins: {len(coins)}", "Execution: LOCKED — research foundation only",
+             f"Marked coins: {len(coins)}", "Execution: PAPER SIMULATION ONLY — live execution LOCKED",
              f"Unfunded reserve shortfall: {reserve['long_term_shortfall']:,.2f} USDT" if reserve else "Reserve status unavailable — Normal live buys fail closed.", ""]
+    paper = long_term_paper_wallet()
+    lines.extend([f"Virtual paper cash: {paper['free_usdt']:,.2f} USDT",
+                  f"Paper invested cost: {paper['invested_usdt']:,.2f} USDT",
+                  f"Paper realised PnL: {paper['realized_pnl_usdt']:+,.2f} USDT",
+                  f"Paper open positions: {len(paper['open_positions'])}",
+                  "Virtual wallet is independent of the exchange and the protected reserve.", ""])
     if not coins: lines.append("No coins marked yet.")
     for row in coins:
         a = long_term_assessment(row["symbol"])
@@ -9231,6 +9402,7 @@ def long_term_dashboard_text():
 
 def long_term_menu_kb():
     return inline([[("➕ Mark coin", "lt:mark"), ("🔄 Refresh", "lt:refresh")],
+                   [("🧪 Paper Buy", "lt:buy"), ("🧾 Paper Sell", "lt:sell"), ("💼 Paper Wallet", "lt:wallet")],
                    [("⚡ Normal mode", "mode:normal"), ("🏠 Mode selector", "m:main")]])
 
 # ---------------- MAIN ENGINE ----------------
