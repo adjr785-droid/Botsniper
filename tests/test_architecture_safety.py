@@ -156,7 +156,8 @@ class ArchitectureSafetyTests(unittest.TestCase):
 
     def test_holdings_summary_uses_aggregate_coin_value_and_free_usdt_once(self):
         fn = source_of("holdings_text")
-        self.assertIn("total_live = total_usdt + coin_value", fn)
+        self.assertIn("total_live = free_usdt + coin_value", fn)
+        self.assertIn("rate = ngn_rate()", fn)
         self.assertIn('f"Coin: {coin_value:,.2f} USDT       Free: {free_usdt:,.2f} USDT"', fn)
         self.assertIn('f"Total Live Balance: {total_live:,.2f} USDT"', fn)
         self.assertIn('f"{coin:<12} {amount:.8g}"', fn)
