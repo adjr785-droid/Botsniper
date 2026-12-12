@@ -2888,11 +2888,16 @@ def exit_position(p, price, why, qty=None):
             try: watch_coin(sym, "STOPPED", f"Closed by {why}; tracking recovery", stopped=True)
             except Exception as e: log(f"watch stopped {sym}: {e}")
         remaining = max(0.0, old_qty - filled)
-        if remaining > max(1e-12, old_qty * 1e-8) and remaining * px >= 1.0:
+        if remaining > max(1e-12, old_qty * 1e-8):
+            # Keep every non-zero residual in the ledger, even below the exchange's
+            # minimum order value; dust is not proof that the position is closed.
             update_position(sym, quantity=remaining, entry_fee_usdt=max(0.0, entry_fee_total - entry_fee_alloc))
             refreshed = next((x for x in get_positions() if x["symbol"] == sym), None)
-            if refreshed and not ensure_stop(refreshed):
-                send_alert(f"🚨 PARTIAL EXIT {sym}: remaining quantity {remaining:.8g} has no verified exact exchange stop. Existing stop replacement was attempted; check Bitget immediately.", layer="alert")
+            if remaining * px >= 1.0:
+                if refreshed and not ensure_stop(refreshed):
+                    send_alert(f"🚨 PARTIAL EXIT {sym}: remaining quantity {remaining:.8g} has no verified exact exchange stop. Existing stop replacement was attempted; check Bitget immediately.", layer="alert")
+            else:
+                send_alert(f"⚠️ DUST RESIDUAL {sym}: {remaining:.8g} remains tracked (about {remaining * px:.4f} USDT), below the exchange stop/order minimum; it was not treated as closed or converted.", layer="alert")
         else:
             remove_position(sym, why)
             bgb_convert_sold_dust([sym])
