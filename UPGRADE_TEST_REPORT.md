@@ -190,3 +190,12 @@ This is a logical module layout inside one file, not a move to multiple Python f
 - Added a mocked test that verifies the trigger-history method is called with `trigger=True` and that a matching closed sell fill is reconciled.
 - GitHub Actions run `48974481988` on test commit `4b521b2601a0f317a54b04279c7f803cb304612e`: **passed**. Python 3.11 compilation and all **12** regression tests passed.
 - The test uses a mocked normalized order. A real authenticated Bitget read-only history response and field normalization remain unverified; no live endpoint was called.
+
+## 2026-12-12 — Shared request-gate and sell-minimum follow-up
+- Closed the market-initialization bypass: _sync_markets() now loads the shared engine market catalogue through _ENGINE_GATED.load_markets(); the fallback client load also uses the shared _Gated wrapper. Initial market loading therefore participates in the same process-wide request gate as normal exchange calls.
+- Added mocked regression tests proving market catalogue initialization uses the shared gate and a sell below Bitget's minimum notional is rejected before any order submission.
+- Latest branch commit: ac343ab824b40062d541b5c9c1ae8d058b93d3fa.
+- GitHub Actions on that exact commit: integrated regression run 48975560166, scanner validation 48975560231, and live-mode syntax check 48975560141 — all passed. Python 3.11 compilation and all 14 integrated regression tests passed.
+- Read-only Render metrics returned samples through 2026-12-12 10:35 UTC; the highest returned memory sample was 536,702,980 bytes at 10:25 UTC (approximately 511.8 MiB), close to the service's 512 MiB limit. The metrics response did not provide newer samples for the requested interval, so this is not a current live-memory measurement or a completed memory profile.
+- Render still points to main and the deployed commit remains ab73085190e4d7d1e14a50fc3f44713faba9e34e. PR #6 remains open and draft; no merge, deployment, authenticated Bitget request, order, cancellation or conversion was performed. The existing approximately $1.75 position remains untouched.
+- Remaining blockers: profile and reduce memory use under the deployed runtime; verify Bitget authenticated read-only clock adjustment and trigger-history field mapping; test 429 recovery and shared-gate timing under load; verify database/cooldown persistence across restart; and perform end-to-end Telegram/scanner recovery checks.
