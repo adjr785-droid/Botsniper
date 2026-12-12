@@ -397,7 +397,7 @@ class RotationExecutionSimulationTests(unittest.TestCase):
         self.ns = {
             "sqlite3": sqlite3, "DB": self.tmp.name,
             "conn": self._connect,
-            "EXEC_LOCK": threading.RLock(), "STABLES": {"USDT", "USDC", "DAI"},
+            "EXEC_LOCK": threading.RLock(), "STATE": {}, "STABLES": {"USDT", "USDC", "DAI"},
             "trading_allowed": lambda: self.trading,
             "get_positions": lambda: self.positions,
             "entry_timing": lambda *a, **k: {"price": 8.0, "rsi": 30.0, "ma5": 9.0,
