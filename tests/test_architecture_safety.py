@@ -217,6 +217,16 @@ class ArchitectureSafetyTests(unittest.TestCase):
             self.assertNotIn("market_sell(", fn)
             self.assertNotIn("exit_position(", fn)
 
+    def test_live_market_sell_never_estimates_fill_from_wallet_or_ticker(self):
+        fn = source_of("market_sell")
+        self.assertIn("px, filled, _ = fill_info(o, sym, 0.0)", fn)
+        self.assertIn("actual fill price/quantity is unverified", fn)
+        self.assertIn("cancel_orders(sym)", fn)
+        self.assertNotIn("free_after", fn)
+        self.assertNotIn("fetch_ticker", fn)
+        self.assertNotIn("Using the estimated price", fn)
+        self.assertLess(fn.index("raise RuntimeError"), fn.index("cancel_orders(sym)"))
+
     def test_rotation_review_is_advisory_not_an_execution_path(self):
         fn = source_of("auto_rotation_review_pass")
         self.assertIn("READY_REVIEW", fn)
