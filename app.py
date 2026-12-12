@@ -3613,13 +3613,13 @@ def scan_new_strategies():
     kv_, cv = f"vb_count:{today()}", 0
     try: cv = int(kv_get(kv_, 0) or 0)
     except Exception: cv = 0
-    do_b = STRATEGY_BREAKOUT and (not _daycap(cb)); do_n = STRATEGY_BOUNCE and (not _daycap(cn))
-    do_v = STRATEGY_VERDICT and (not _daycap(cv))
+    do_b = STRATEGY_BREAKOUT; do_n = STRATEGY_BOUNCE
+    do_v = STRATEGY_VERDICT
     cg = {}
     for q in plan_gens():
         try: cg[q["id"]] = int(kv_get(f"g_count:{today()}:{q['id']}", 0) or 0)
         except Exception: cg[q["id"]] = 0
-    gspecs = [q for q in plan_gens() if not _daycap(cg.get(q["id"], 0))]
+    gspecs = list(plan_gens())
     if not (do_b or do_n or do_v or gspecs): _scan_note("ns", "daily limit used"); return
     held = {p["symbol"] for p in get_positions()}
     uni = sorted([r for r in token_universe() if r[2] >= MIN_VOLUME_USDT and f"{r[0]}/USDT" not in held], key=lambda r: -r[2])[:NEWSTRAT_CANDIDATES]
