@@ -135,5 +135,24 @@ class ArchitectureSafetyTests(unittest.TestCase):
         self.assertNotIn("place_market_buy", fn)
         self.assertNotIn("market_sell", fn)
 
+
+    def test_official_disclosure_is_domain_verified_and_quote_checked(self):
+        collector = source_of("long_term_collect_public_data")
+        self.assertIn("CoinGecko-listed official homepage", collector)
+        self.assertIn("redirected outside the verified project domain", collector)
+        self.assertIn("OfficialDisclosure", collector)
+        ai = source_of("long_term_ai_assess")
+        self.assertIn("evidence_quote", ai)
+        self.assertIn("quote not in str(value)", ai)
+        self.assertIn('"buyback_burn": {"OfficialDisclosure"}', ai)
+        self.assertIn('"completed_unlock_cycle": {"OfficialDisclosure"}', ai)
+
+    def test_long_term_ai_scoring_never_submits_orders(self):
+        fn = source_of("long_term_ai_assess")
+        self.assertIn("buy_ai", fn)
+        self.assertNotIn("place_market_buy", fn)
+        self.assertNotIn("market_sell", fn)
+        self.assertNotIn("exit_position(", fn)
+
 if __name__ == "__main__":
     unittest.main()
