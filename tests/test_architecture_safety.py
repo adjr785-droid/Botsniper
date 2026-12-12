@@ -44,6 +44,21 @@ class ArchitectureSafetyTests(unittest.TestCase):
             self.assertIn("qualification_gate", fn)
             self.assertIn("final", fn)
 
+    def test_all_automatic_order_routes_use_final_shared_fail_closed_gate(self):
+        guard = source_of("automatic_buy_guard")
+        for check in ("trading_allowed()", 'STATE.get("live_stop_gate")',
+                      "market_is_active_spot_usdt", "health_scores()",
+                      "MAX_OPEN_POSITIONS", "qualification_gate",
+                      "newtok_gate", "stop_open"):
+            self.assertIn(check, guard)
+        self.assertIn("automatic_buy_guard(sym, automatic_route)", source_of("place_market_buy"))
+        self.assertIn('automatic_route="pullback"', source_of("open_trade"))
+        self.assertIn('automatic_route="momentum"', source_of("scan_and_buy_momentum"))
+        self.assertIn('automatic_route="strategy"', source_of("_open_new_kind"))
+        self.assertIn('automatic_route="auto_dca"', source_of("auto_dca_pass"))
+        self.assertIn('automatic_route="new_token" if auto else None', source_of("open_new_token"))
+        self.assertNotIn("automatic_route=", source_of("execute_manual_buy"))
+
     def test_scanner_stages_are_isolated_and_heartbeat_is_persisted(self):
         fn = source_of("_scan_cycle_bg")
         for stage in ("pullback_discovery", "momentum_discovery",
