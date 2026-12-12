@@ -2627,9 +2627,50 @@ def _record_successful_buy():
     except Exception as e:
         log(f"buy allocation counter could not be saved: {str(e)[:100]}")
 
-def place_market_buy(sym, spend, minimum_gross=None):
+def automatic_buy_guard(sym, route):
+    """Final shared fail-closed check for every bot-initiated buy; owner-directed buys do not use this gate."""
+    allowed_routes = {"pullback", "momentum", "strategy", "new_token", "auto_dca"}
+    if route not in allowed_routes:
+        raise ValueError(f"Automatic BUY blocked: unknown execution route '{route}'")
+    if not trading_allowed():
+        raise RuntimeError("Automatic BUY blocked: trading is paused, circuit breaker/daily-loss lock is active, or risk valuation is unavailable")
+    if STATE.get("live_stop_gate"):
+        raise RuntimeError("Automatic BUY blocked: a tracked position has no verified exchange stop")
+    if not market_is_active_spot_usdt(sym):
+        raise ValueError(f"Automatic BUY blocked: {sym} is not a confirmed active Bitget spot/USDT market")
+    bot_health, _, _ = health_scores()
+    if bot_health < ENTRY_HEALTH_FLOOR:
+        raise RuntimeError(f"Automatic BUY blocked: bot health {bot_health}/100 is below {ENTRY_HEALTH_FLOOR}/100")
+    positions = get_positions()
+    if route == "auto_dca":
+        pos = next((p for p in positions if p.get("symbol") == sym), None)
+        if not pos or int(pos.get("dca_done") or 0):
+            raise RuntimeError("Automatic DCA blocked: position is missing or its one DCA has already been used")
+        if stop_open(sym, float(pos.get("quantity") or 0), float(pos.get("stop_loss") or 0)) is not True:
+            raise RuntimeError("Automatic DCA blocked: existing exchange protective stop is not verified")
+    else:
+        if any(p.get("symbol") == sym for p in positions):
+            raise RuntimeError(f"Automatic BUY blocked: {sym} is already held")
+        if len(positions) >= MAX_OPEN_POSITIONS:
+            raise RuntimeError(f"Automatic BUY blocked: maximum open positions reached ({MAX_OPEN_POSITIONS})")
+        if route == "new_token":
+            listing = (_nt_load().get(sym.split("/")[0]) or {})
+            ticker = exchange.fetch_ticker(sym) or {}
+            failures = newtok_gate(sym.split("/")[0], ticker, listing)
+            if failures:
+                raise RuntimeError("Automatic new-token BUY blocked on final listing recheck: " + "; ".join(failures[:4]))
+        else:
+            ready, reason = qualification_gate(sym, route + "-gateway-final")
+            if not ready:
+                raise RuntimeError(f"Automatic BUY blocked by final six-stage qualification: {reason[:180]}")
+    return True
+
+
+def place_market_buy(sym, spend, minimum_gross=None, automatic_route=None):
     """Single buy gateway; live orders are capped at 10% aggregate open-position exposure."""
     base = sym.split("/")[0]
+    if automatic_route is not None:
+        automatic_buy_guard(sym, automatic_route)
     if not market_is_active_spot_usdt(sym):
         raise ValueError(f"{sym} is not confirmed as an active Bitget spot/USDT crypto market; buy blocked")
     if base in EXCLUDE_COINS or is_stock_token(base):
@@ -2720,7 +2761,7 @@ def open_trade(sym, chg, rsi, reason, rebuy=False):
             _cap = _rebuy_pending_for(sym)
             if _cap is not None: spend = math.floor(min(spend, _cap) * 100) / 100      # never more than the money that came out of the stop-loss
         if spend < MIN_TRADE_USDT: log("Automatic BUY blocked: risk sizing leaves less than the $5.00 fee-inclusive minimum"); return False
-        try: o = place_market_buy(sym, spend, minimum_gross=MIN_TRADE_USDT)
+        try: o = place_market_buy(sym, spend, minimum_gross=MIN_TRADE_USDT, automatic_route="pullback")
         except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
         px, filled, fee = fill_info(o, sym, spend / exchange.fetch_ticker(sym)['last'])
         qty = max(0.0, filled - fee)
@@ -3393,7 +3434,7 @@ def scan_and_buy_momentum():
                 free_now = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
                 spend = default_trade_budget(free_now, position_size_momentum(sl_pct, btc_down=btc_down), bot_reserve_room(free_now))
                 if spend < MIN_TRADE_USDT: return False
-                try: o = place_market_buy(sym, spend, minimum_gross=MIN_TRADE_USDT)
+                try: o = place_market_buy(sym, spend, minimum_gross=MIN_TRADE_USDT, automatic_route="momentum")
                 except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
                 px, filled, fee = fill_info(o, sym, spend / price)
                 qty = max(0.0, filled - fee)
@@ -3691,7 +3732,7 @@ def _open_new_kind(sym, price, sl, tp1, trail, kind, count_key, count, head, det
         free_now = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
         spend = default_trade_budget(free_now, position_size_momentum(sl_pct, btc_down=btc_down), bot_reserve_room(free_now))
         if spend < MIN_TRADE_USDT: return False
-        try: o = place_market_buy(sym, spend, minimum_gross=MIN_TRADE_USDT)
+        try: o = place_market_buy(sym, spend, minimum_gross=MIN_TRADE_USDT, automatic_route="strategy")
         except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
         px, filled, fee = fill_info(o, sym, spend / price)
         qty = max(0.0, filled - fee)
@@ -6154,7 +6195,7 @@ def auto_dca_pass():
                 if eq2 <= 0: continue
                 spend = math.floor(min(spend, _dca_risk_budget(eq2, free2, live_price, live_entry, live_qty, live_stop), bot_reserve_room(free2))*100)/100
                 if spend < MIN_TRADE_USDT: continue
-                order = place_market_buy(sym, spend, minimum_gross=MIN_TRADE_USDT)
+                order = place_market_buy(sym, spend, minimum_gross=MIN_TRADE_USDT, automatic_route="auto_dca")
                 px, filled, base_fee = fill_info(order, sym, spend/live_price)
                 add_qty = max(0.0, float(filled)-float(base_fee or 0))
                 if add_qty <= 0: raise RuntimeError("DCA fill quantity could not be verified")
@@ -8654,7 +8695,7 @@ def open_new_token(sym, spend, auto=False):
             spend = math.floor(min(float(spend), free, risk_cap, manual_reserve_room(free)) * 100) / 100
         required_gross = MIN_TRADE_USDT if auto else MIN_ORDER_USDT
         if spend < required_gross: raise ValueError("not enough USDT after risk sizing and reserve allocation cap for the applicable order minimum")
-        order = place_market_buy(sym, spend, minimum_gross=MIN_TRADE_USDT if auto else None)
+        order = place_market_buy(sym, spend, minimum_gross=MIN_TRADE_USDT if auto else None, automatic_route="new_token" if auto else None)
         px, filled, base_fee = fill_info(order, sym, spend / price)
         qty = max(0.0, float(filled) - float(base_fee or 0))
         if qty <= 0: raise RuntimeError("exchange returned no filled quantity; position not recorded")
