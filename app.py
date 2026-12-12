@@ -2629,9 +2629,13 @@ def open_trade(sym, chg, rsi, reason, rebuy=False):
         _scan_note("pb_entry", f"{sym} awaiting six-stage qualification: {qreason[:120]}")
         return False
     with EXEC_LOCK:
-        # Final execution-time check: a stale scanner result must never bypass the regime router.
-        if not rebuy and not regime_allows("pullback"):
-            _scan_note("pb_entry", f"blocked {sym}: market regime no longer permits pullback")
+        # Final execution-time checks: revalidate qualification and all strategy permissions.
+        qready,qreason=qualification_gate(sym,"pullback-final")
+        if not qready:
+            _scan_note("pb_entry", f"blocked {sym}: qualification not current ({qreason[:100]})")
+            return False
+        if not regime_allows("pullback") or not plan_allows("pullback"):
+            _scan_note("pb_entry", f"blocked {sym}: market/strategy permission changed")
             return False
         if any(p["symbol"] == sym for p in get_positions()):
             log(f"duplicate buy blocked for already tracked position {sym}"); return False
@@ -3324,8 +3328,12 @@ def scan_and_buy_momentum():
                 _scan_note("mo_buy",f"{sym} awaiting six-stage qualification: {qreason[:100]}")
                 continue
             with EXEC_LOCK:
-                # Recheck immediately before order submission in case the market regime changed.
-                if not regime_allows("momentum"): continue
+                # Revalidate qualification and permissions immediately before order submission.
+                qready,qreason=qualification_gate(sym,"momentum-final")
+                if not qready:
+                    _scan_note("mo_buy",f"blocked {sym}: qualification not current ({qreason[:100]})")
+                    continue
+                if not regime_allows("momentum") or not plan_allows("momentum"): continue
                 if not trading_allowed() or any(p["symbol"] == sym for p in get_positions()) or len(get_positions()) >= MAX_OPEN_POSITIONS: continue
                 bot_health, _, _ = health_scores()
                 if bot_health < ENTRY_HEALTH_FLOOR: continue
@@ -3654,8 +3662,8 @@ def scan_new_strategies():
     if not (STRATEGY_BREAKOUT or STRATEGY_BOUNCE or STRATEGY_VERDICT or STRATEGY_COUNCIL): return
     if time.time() - STATE.get("newstrat_last", 0) < NEWSTRAT_SCAN_SECONDS: return
     STATE["newstrat_last"] = time.time()
-    if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: _scan_note("ns", "skipped - paused / limit / max positions"); return
-    if not btc_ok(): _scan_note("ns", "skipped - BTC filter blocking"); return
+    # Discovery continues through pause, position limits and BTC safety; these only block order execution.
+    btc_clear = btc_ok()
     kb, kn = f"brk_count:{today()}", f"bnc_count:{today()}"
     try: cb = int(kv_get(kb, 0) or 0); cn = int(kv_get(kn, 0) or 0)
     except Exception: cb = cn = 0
@@ -3663,13 +3671,13 @@ def scan_new_strategies():
     try: cv = int(kv_get(kv_, 0) or 0)
     except Exception: cv = 0
     # Signal discovery is not suppressed by trading pause, market regime or daily execution caps.
-    do_b = STRATEGY_BREAKOUT and (not _daycap(cb)); do_n = STRATEGY_BOUNCE and (not _daycap(cn))
-    do_v = STRATEGY_VERDICT and (not _daycap(cv))
+    do_b = STRATEGY_BREAKOUT; do_n = STRATEGY_BOUNCE
+    do_v = STRATEGY_VERDICT
     cg = {}
     for q in plan_gens():
         try: cg[q["id"]] = int(kv_get(f"g_count:{today()}:{q['id']}", 0) or 0)
         except Exception: cg[q["id"]] = 0
-    gspecs = [q for q in plan_gens() if not _daycap(cg.get(q["id"], 0))]
+    gspecs = list(plan_gens())
     if not (do_b or do_n or do_v or gspecs): _scan_note("ns", "daily limit used"); return
     held = {p["symbol"] for p in get_positions()}
     uni = sorted([r for r in token_universe() if r[2] >= MIN_VOLUME_USDT and f"{r[0]}/USDT" not in held], key=lambda r: -r[2])[:NEWSTRAT_CANDIDATES]
@@ -3696,8 +3704,10 @@ def scan_new_strategies():
         try:
             t = exchange.fetch_ticker(sym); price = float(t.get('last') or 0)
             if price <= 0 or not _new_gate(sym, t): continue
-            if not trading_allowed() or not plan_allows("breakout" if b else "bounce" if n else "verdict" if v else "ai"): continue
-            if not regime_allows("breakout" if b else "bounce" if n else "verdict" if v else "ai"): continue
+            _kind = "breakout" if b else "bounce" if n else "verdict" if v else "ai"
+            _daily_used = _daycap(cb if b else cn if n else cv if v else cg.get(g["id"], 0))
+            if _daily_used or not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: continue
+            if not plan_allows(_kind) or not regime_allows(_kind) or not btc_clear: continue
             atr = _atr(o1h, 14)
             if not atr or atr <= 0: continue
             if b:
@@ -8688,7 +8698,7 @@ def long_term_assessment(symbol, now=None):
         row = latest.get(key)
         valid = bool(row and row.get("verified") and row.get("evidence") and row.get("source")
                      and row.get("score") is not None
-                     and (row.get("expires_at") is None or int(row["expires_at"]) > now)
+                     and row.get("expires_at") is not None and int(row["expires_at"]) > now
                      and int(row.get("observed_at") or 0) <= now)
         criteria[key] = {
             "label": LONG_TERM_CRITERION_LABELS[key],
