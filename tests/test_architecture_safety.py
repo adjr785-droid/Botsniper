@@ -217,6 +217,17 @@ class ArchitectureSafetyTests(unittest.TestCase):
             self.assertNotIn("market_sell(", fn)
             self.assertNotIn("exit_position(", fn)
 
+    def test_exit_position_retains_nonzero_dust_residual(self):
+        fn = source_of("exit_position")
+        self.assertIn("if remaining > max(1e-12, old_qty * 1e-8):", fn)
+        self.assertIn("DUST RESIDUAL", fn)
+        self.assertIn("below the exchange stop/order minimum", fn)
+        self.assertIn("update_position(sym, quantity=remaining", fn)
+        self.assertNotIn("remaining * px >= 1.0:", fn.split("else:", 1)[0])
+        self.assertLess(fn.index("update_position(sym, quantity=remaining"),
+                        fn.index("remove_position(sym, why)"))
+        self.assertIn("bgb_convert_sold_dust([sym])", fn)
+
     def test_live_market_sell_never_estimates_fill_from_wallet_or_ticker(self):
         fn = source_of("market_sell")
         self.assertIn("px, filled, _ = fill_info(o, sym, 0.0)", fn)
