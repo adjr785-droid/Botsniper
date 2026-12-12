@@ -8908,16 +8908,29 @@ def auto_rotation_execute_pass():
     with EXEC_LOCK:
         c = conn(True)
         try:
+            # An unresolved exchange leg freezes the entire rotation queue, not just its own row.
+            # A restart during submission is ambiguous; quarantine it and require manual reconciliation.
+            stale = c.execute("""SELECT id,status FROM rotation_reviews
+                                 WHERE status IN ('SELLING','BUY_SUBMITTING')""").fetchall()
+            for pending in stale:
+                c.execute("UPDATE rotation_reviews SET status='ORDER_UNCERTAIN', reason=? WHERE id=?",
+                          ("Process stopped during an exchange order; all rotation execution is paused until Bitget order history and wallet are reconciled.", int(pending["id"])))
+            if stale:
+                c.commit()
+                send_alert("🚨 ROTATION QUEUE PAUSED: an exchange order was interrupted. Reconcile Bitget orders and wallet before any further rotation.", layer="alert")
+                return
+            unresolved = c.execute("""SELECT id,status FROM rotation_reviews
+                                      WHERE status IN ('ORDER_UNCERTAIN','SELL_UNCERTAIN','SELL_PARTIAL',
+                                                       'SELL_UNCONFIRMED','BUY_UNCERTAIN',
+                                                       'BUY_BLOCKED_OLD_POSITION_OPEN')
+                                      ORDER BY reviewed_at,id LIMIT 1""").fetchone()
+            if unresolved:
+                log(f"rotation queue paused by unresolved review {unresolved['id']} ({unresolved['status']})")
+                return
             row = c.execute("""SELECT * FROM rotation_reviews
                                WHERE status IN ('READY_REVIEW','SELL_COMPLETE_BUY_PENDING')
                                ORDER BY reviewed_at,id LIMIT 1""").fetchone()
             if not row:
-                stale = c.execute("""SELECT id,status FROM rotation_reviews
-                                     WHERE status IN ('SELLING','BUY_SUBMITTING')""").fetchall()
-                for item in stale:
-                    c.execute("UPDATE rotation_reviews SET status='ORDER_UNCERTAIN', reason=? WHERE id=?",
-                              ("Process stopped during an exchange order; no automatic retry to prevent duplicate orders. Reconcile Bitget order history and wallet.", int(item["id"])))
-                if stale: c.commit()
                 return
             item = dict(row)
         finally:
