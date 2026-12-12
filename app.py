@@ -2584,9 +2584,12 @@ def capital_reserve_snapshot(balance=None):
     try:
         bal = balance if isinstance(balance, dict) else REAL.fetch_balance()
         free = max(0.0, float(((bal.get("free") or {}).get("USDT", 0)) or 0))
-        target = round(free * LONG_TERM_RESERVE_PCT / 100.0, 8)
+        exposure = portfolio_exposure_usdt()
+        if exposure is None: return None
+        capital = free + max(0.0, float(exposure))
+        target = round(capital * LONG_TERM_RESERVE_PCT / 100.0, 8)
         funded = long_term_reserve_balance()
-        return {"free_usdt": free, "long_term_target": target,
+        return {"free_usdt": free, "capital_usdt": capital, "long_term_target": target,
                 "long_term_funded": funded, "normal_available": max(0.0, free - target),
                 "reserve_pct": LONG_TERM_RESERVE_PCT}
     except Exception as e:
