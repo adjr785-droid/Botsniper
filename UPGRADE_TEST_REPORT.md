@@ -238,3 +238,12 @@ Still outstanding before production readiness: free-source adapters and source i
 - `python -m unittest discover -s tests -v`: **20 tests passed** in 1.967 seconds, including the new Holdings layout, Long-Term execution-lock and rotation advisory-only checks.
 - This validates syntax and static architecture assertions only. It does not validate database migrations against the live Render disk, Telegram rendering, API rate-limit recovery, scanner stress/recovery, Paper Mode order/fill/stop handling, or live exchange execution.
 - No Render deployment, real-money order, reserve transfer, or rotation order was performed.
+
+
+## 2026-12-12 — Phase 6: 30% Long-Term reserve protection
+- User selected **30%** for the Long-Term allocation.
+- Added `LONG_TERM_RESERVE_PCT = 30.0` and a fail-closed capital snapshot. The target is 30% of current free USDT plus verified Normal bot-tracked exposure; this keeps the target from shrinking merely because Normal converts free USDT into tracked positions.
+- Normal live buys now subtract the protected Long-Term target from free USDT before applying the existing Normal live-exposure cap. If the balance or tracked exposure cannot be verified, the buy is blocked.
+- Long-Term dashboard displays the target reserve and the separately ledger-funded reserve. **No funds have been transferred or credited to the ledger**, and Long-Term order execution remains locked; this is a protected allocation calculation, not an exchange sub-account.
+- Validation: GitHub Actions run `48990372850` passed Python compilation and **21 architecture safety tests**.
+- This does not yet validate live wallet reconciliation, paper order lifecycle, or actual reserve funding. No Render deployment or live order was made.
