@@ -8446,10 +8446,11 @@ def _scan_cycle_bg():
             ("momentum_execution", scan_and_buy_momentum),
             ("other_strategy_discovery", scan_new_strategies)
         ]
-        errors = []
+        errors = []; successes = 0
         for name, fn in stages:
             STATE.update(scan_stage=name, scan_heartbeat=time.time())
-            try: fn()
+            try:
+                fn(); successes += 1
             except Exception as e:
                 errors.append(f"{name}: {str(e)[:160]}")
                 log(f"scan stage {name} failed: {str(e)[:120]}")
@@ -8457,7 +8458,8 @@ def _scan_cycle_bg():
             finally:
                 STATE["scan_heartbeat"] = time.time()
         STATE["scan_last_error"] = "; ".join(errors)[:800]
-        STATE["scan_last_success"] = time.time() if not errors else STATE.get("scan_last_success", 0)
+        STATE["scan_health"] = "OK" if not errors else "PARTIAL" if successes else "FAILED"
+        if successes: STATE["scan_last_success"] = time.time()
         if run_id:
             c = conn(True)
             c.execute("UPDATE scanner_runs SET finished_at=?,status=?,stage=?,error=? WHERE id=?",
@@ -8935,6 +8937,9 @@ def scanner_watchdog():
         return
     STATE.pop("scan_stalled_at", None)
     last_finish = float(STATE.get("scan_finished") or STATE.get("scan_started") or 0)
+    last_success = float(STATE.get("scan_last_success") or STATE.get("scan_started") or 0)
+    if last_success and now - last_success > SCAN_WATCHDOG_SECONDS:
+        _alert_throttled("scanner_no_success", f"⚠️ SCANNER DATA STALE: no discovery stage has completed successfully for {int(now-last_success)} seconds; latest cycle status is {STATE.get('scan_health','unknown')}.", every=300)
     if STATE.get("scan_continuous", True) and (not last_finish or now - last_finish > max(SCAN_WATCHDOG_SECONDS, SCAN_SECONDS * 3)):
         lock = STATE.setdefault("scan_watchdog_lock", threading.Lock())
         if lock.acquire(False):
