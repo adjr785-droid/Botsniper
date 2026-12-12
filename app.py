@@ -8917,9 +8917,9 @@ def long_term_collect_public_data(symbol):
             if not any(x in ctype for x in ("text/html", "text/plain")):
                 raise ValueError("Official disclosure is not an HTML/text page")
             page = resp.text[:500000]
-            page = re.sub(r"(?is)<(script|style|noscript).*?>.*?</\\1>", " ", page)
+            page = re.sub(r"(?is)<(script|style|noscript).*?>.*?</\1>", " ", page)
             page = html.unescape(re.sub(r"<[^>]+>", " ", page))
-            page = re.sub(r"\\s+", " ", page).strip()[:12000]
+            page = re.sub(r"\s+", " ", page).strip()[:5000]
             if len(page) < 80: raise ValueError("Official disclosure page has insufficient readable text")
             _lt_store_raw(sym, "OfficialDisclosure", {"text": page, "url": resp.url},
                           resp.url, ttl_seconds=86400, verified=True)
