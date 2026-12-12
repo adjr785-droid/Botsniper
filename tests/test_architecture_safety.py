@@ -68,5 +68,28 @@ class ArchitectureSafetyTests(unittest.TestCase):
             self.assertNotIn("place_market_buy", fn)
             self.assertNotIn("market_sell", fn)
 
+
+    def test_mode_selector_exposes_both_environments(self):
+        self.assertIn('"mode:normal"', source_of("menu_kb"))
+        self.assertIn('"mode:longterm"', source_of("menu_kb"))
+        self.assertIn("normal_menu_kb", source_of("_handle_callback"))
+        self.assertIn("long_term_dashboard_text", source_of("_handle_callback"))
+
+    def test_long_term_dashboard_does_not_mix_normal_wallet(self):
+        show_fn = source_of("show")
+        self.assertIn('"🌱 LONG TERM"', show_fn)
+        dashboard = source_of("long_term_dashboard_text")
+        self.assertIn("long_term_reserve_balance", dashboard)
+        self.assertIn("long_term_positions", source_of("_create_long_term_schema"))
+
+    def test_automatic_buy_minimum_is_fee_inclusive_and_manual_is_separate(self):
+        gateway = source_of("place_market_buy")
+        self.assertIn("minimum_gross", gateway)
+        self.assertIn("fee-inclusive gross allocation", gateway)
+        budget = source_of("default_trade_budget")
+        self.assertIn("MIN_TRADE_USDT", budget)
+        self.assertIn("minimum_gross=MIN_TRADE_USDT", source_of("open_trade"))
+        self.assertIn("minimum_gross=MIN_TRADE_USDT if auto else None", source_of("open_new_token"))
+
 if __name__ == "__main__":
     unittest.main()
