@@ -222,3 +222,11 @@ Still outstanding before production readiness: free-source adapters and source i
 - Latest app commit after Phase 4: `b840d6dedafa45adf3a14d5cdc51a0f68bd77c19` (re-run Long Term AI assessment when a coin's source mappings are edited).
 - Latest test file SHA: `832027c939cb01e78e8bf75608bc541fb49f2da8`.
 - No workflow run/status check is visible for the current staging head; do not treat the code as syntax-tested or regression-tested.
+
+
+## 2026-12-12 — Phase 5: Holdings layout regression coverage
+- Reviewed the current staging `holdings_text()` implementation against the user's corrected format: one aggregate `Coin` value and one free-USDT figure in the summary; individual assets appear only in the lower three-line detail block (symbol/quantity, USDT value, verdict).
+- Confirmed total live balance is calculated as total USDT wallet balance plus the summed USDT value of eligible coin holdings; the summary does not repeat each asset.
+- Added static regression tests for this exact Holdings layout, for the Long-Term dashboard's explicit execution lock, and for rotation remaining advisory-only.
+- Test update commit: `cb6cba07188bde4f7cbfff52b9dbc7db80008e9a`.
+- GitHub Actions run `48990065382` was queued at the time of this report update; results are pending. No production deployment or Bitget order was made.
