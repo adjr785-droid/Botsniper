@@ -183,3 +183,10 @@ This is a logical module layout inside one file, not a move to multiple Python f
 - Shared throttling is process-local and does not coordinate multiple Render instances; deployment remains single-instance until separately verified. Rate-limit recovery timing and endpoint-weight calibration still need observation.
 - Bitget trigger-history response mapping, signed-request read-only validation, 429 recovery under load, minimum-notional tests, database/restart persistence and live Render memory profiling remain pending.
 - No live exchange API calls, order submissions, cancellations, conversions, deployment or merge were performed. The existing approximately $1.75 live position was not accessed or changed.
+
+
+### Stop-history follow-up
+- Verified the installed CCXT Bitget API surface exposes `fetch_canceled_and_closed_orders()` and documents `params.trigger=True` for spot trigger/plan order history. Updated `closed_stop_fill()` to try this supported unified method first, then retain the existing `fetch_closed_orders()` fallback; the unsupported `fetch_orders()` call remains removed.
+- Added a mocked test that verifies the trigger-history method is called with `trigger=True` and that a matching closed sell fill is reconciled.
+- GitHub Actions run `48974481988` on test commit `4b521b2601a0f317a54b04279c7f803cb304612e`: **passed**. Python 3.11 compilation and all **12** regression tests passed.
+- The test uses a mocked normalized order. A real authenticated Bitget read-only history response and field normalization remain unverified; no live endpoint was called.
