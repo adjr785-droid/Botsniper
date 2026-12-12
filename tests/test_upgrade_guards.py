@@ -132,3 +132,42 @@ class ScannerIsolationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExchangeReliabilityTests(unittest.TestCase):
+    def test_sell_quantity_below_exchange_minimum_fails_before_order(self):
+        calls = []
+        ex = types.SimpleNamespace(
+            fetch_balance=lambda: {"free": {"ABC": 10}},
+            amount_to_precision=lambda s, q: str(q),
+            market=lambda s: {"limits": {"amount": {"min": 1.0}, "cost": {"min": None}}},
+            create_market_sell_order=lambda *a: calls.append(a),
+        )
+        ns = {
+            "EXEC_LOCK": threading.RLock(), "exchange": ex,
+            "time": types.SimpleNamespace(sleep=lambda *_: None),
+        }
+        with self.assertRaisesRegex(RuntimeError, "below Bitget minimum"):
+            load_function("market_sell", ns)("ABC/USDT", 0.5)
+        self.assertEqual(calls, [])
+
+    def test_six_hour_conversion_cooldown_is_persisted(self):
+        stored = {}
+        now = [1000.0]
+        ns = {
+            "time": types.SimpleNamespace(time=lambda: now[0]),
+            "kv_get": lambda k, default=0: stored.get(k, default),
+            "kv_set": lambda k, v: stored.__setitem__(k, v),
+            "log": lambda *_: None,
+        }
+        mark = load_function("_bgb_mark_conversion_cooldown", ns)
+        left = load_function("_bgb_conversion_cooldown_left", ns)
+        self.assertTrue(mark("Bitget 13011 Can be convert 1 times every 6 hours"))
+        self.assertEqual(left(), 21600.0)
+        now[0] += 60
+        self.assertEqual(left(), 21540.0)
+        self.assertFalse(mark("generic API error"))
+
+    def test_timestamp_adjustment_is_enabled_in_exchange_options(self):
+        self.assertIn("'adjustForTimeDifference': True", SOURCE)
+        self.assertIn("_ENGINE_GATED, _UI_GATED, _SCAN_GATED", SOURCE)
