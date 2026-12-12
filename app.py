@@ -2577,6 +2577,22 @@ def _trade_allocation_key():
     """Persistent count of successful buys for the current bot day."""
     return "successful_buys:" + today()
 
+LONG_TERM_RESERVE_PCT = 30.0
+
+def capital_reserve_snapshot(balance=None):
+    """Reserve 30% of free live USDT for Long Term; keep it unavailable to Normal buys."""
+    try:
+        bal = balance if isinstance(balance, dict) else REAL.fetch_balance()
+        free = max(0.0, float(((bal.get("free") or {}).get("USDT", 0)) or 0))
+        target = round(free * LONG_TERM_RESERVE_PCT / 100.0, 8)
+        funded = long_term_reserve_balance()
+        return {"free_usdt": free, "long_term_target": target,
+                "long_term_funded": funded, "normal_available": max(0.0, free - target),
+                "reserve_pct": LONG_TERM_RESERVE_PCT}
+    except Exception as e:
+        log(f"capital reserve snapshot unavailable: {str(e)[:120]}")
+        return None
+
 def default_trade_budget(free_usdt, risk_cap, allocation_cap):
     """Allocate the full amount permitted by wallet, risk and reserve caps; 5 USDT gross is the automatic minimum."""
     try:
@@ -2612,14 +2628,17 @@ def place_market_buy(sym, spend, minimum_gross=None):
             if not LIVE_TRADING_ENABLED: raise RuntimeError("live execution is disabled by the deployment flag")
             if STATE.get("live_stop_gate"): raise RuntimeError("live buy blocked: at least one tracked position has no verified exchange stop")
             bal = exchange.fetch_balance()
-            free = float((bal.get("free") or {}).get("USDT", 0) or 0)
+            wallet_free = float((bal.get("free") or {}).get("USDT", 0) or 0)
+            reserve = capital_reserve_snapshot(bal)
+            if reserve is None: raise RuntimeError("live buy blocked: the protected Long Term reserve could not be verified")
+            free = float(reserve["normal_available"])
             exposure = portfolio_exposure_usdt()
             if exposure is None: raise RuntimeError("live buy blocked: current tracked-position exposure could not be verified")
             available_capital = free + exposure
             room = max(0.0, min(free, available_capital * LIVE_BUY_CAP_PCT / 100.0 - exposure))
             total_allocation = min(total_allocation, math.floor(room * 100) / 100)
             if total_allocation < MIN_ORDER_USDT:
-                raise ValueError(f"10% aggregate live allocation limit reached or insufficient free USDT (free ${free:.2f}, open tracked exposure ${exposure:.2f}, remaining live room ${room:.2f})")
+                raise ValueError(f"10% Normal-mode live allocation limit reached or insufficient USDT after protecting {LONG_TERM_RESERVE_PCT:.0f}% for Long Term (wallet free ${wallet_free:.2f}, protected ${reserve['long_term_target']:.2f}, Normal available ${free:.2f}, open tracked exposure ${exposure:.2f}, remaining room ${room:.2f})")
         if minimum_gross is not None and total_allocation + 1e-9 < float(minimum_gross):
             raise ValueError(f"Automatic BUY blocked: fee-inclusive gross allocation ${total_allocation:.2f} is below the ${float(minimum_gross):.2f} minimum after risk/exposure checks")
         quote = math.floor(total_allocation / (1 + _fee_rate(sym)) * 100) / 100
@@ -9179,9 +9198,14 @@ def long_term_dashboard_text():
     c = conn(True)
     try: coins = [dict(r) for r in c.execute("SELECT * FROM long_term_coins ORDER BY marked_at DESC")]
     finally: c.close()
-    lines = ["🌱 LONG TERM", "━━━━━━━━━━━━━━━━", f"Dedicated reserve: {long_term_reserve_balance():,.2f} USDT",
+    reserve = capital_reserve_snapshot()
+    target = reserve["long_term_target"] if reserve else None
+    funded = long_term_reserve_balance()
+    lines = ["🌱 LONG TERM", "━━━━━━━━━━━━━━━━",
+             f"Target reserve ({LONG_TERM_RESERVE_PCT:.0f}% of free USDT): {target:,.2f} USDT" if target is not None else "Target reserve: unavailable",
+             f"Ledger-funded reserve: {funded:,.2f} USDT",
              f"Marked coins: {len(coins)}", "Execution: LOCKED — research foundation only",
-             "Normal capital and positions are separate.", ""]
+             "Reserve is protected from Normal-mode buys; no funds have been transferred.", ""]
     if not coins: lines.append("No coins marked yet.")
     for row in coins:
         a = long_term_assessment(row["symbol"])
