@@ -215,3 +215,10 @@ Still outstanding before production readiness: free-source adapters and source i
 - Current `app.py` blob SHA: `087fa30a8f9f733e99e8425fd90f36e6ae030bbd` (approximately 9,407 lines).
 - Current test file: `tests/test_architecture_safety.py`; staging workflow: `.github/workflows/staging-architecture.yml`.
 - Draft PR #7 remains open for validation only; it is not approved for merge or deployment.
+
+
+## Latest staging revision
+- Latest app.py content SHA: `625c53222e7ca29639e0d11a9e6ab5412e05fe49`; line count: 9410.
+- Latest app commit after Phase 4: `b840d6dedafa45adf3a14d5cdc51a0f68bd77c19` (re-run Long Term AI assessment when a coin's source mappings are edited).
+- Latest test file SHA: `832027c939cb01e78e8bf75608bc541fb49f2da8`.
+- No workflow run/status check is visible for the current staging head; do not treat the code as syntax-tested or regression-tested.
