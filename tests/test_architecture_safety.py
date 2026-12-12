@@ -91,5 +91,25 @@ class ArchitectureSafetyTests(unittest.TestCase):
         self.assertIn("minimum_gross=MIN_TRADE_USDT", source_of("open_trade"))
         self.assertIn("minimum_gross=MIN_TRADE_USDT if auto else None", source_of("open_new_token"))
 
+
+    def test_rotation_review_is_eight_hour_and_does_not_execute_orders(self):
+        fn = source_of("auto_rotation_review_pass")
+        self.assertIn("8 * 60 * 60", SOURCE)
+        self.assertIn('"manual"', fn)
+        self.assertIn('"adopted"', fn)
+        self.assertIn('"BGB"', fn)
+        self.assertIn('row.get("strong")', fn)
+        self.assertIn("qualification_stages", fn)
+        self.assertNotIn("exit_position(", fn)
+        self.assertNotIn("market_sell(", fn)
+
+    def test_five_long_term_criteria_are_separate_from_rsi(self):
+        self.assertIn('"buyback_burn"', SOURCE)
+        self.assertIn('"volume"', SOURCE)
+        self.assertIn('"completed_unlock_cycle"', SOURCE)
+        self.assertIn('"utility_adoption"', SOURCE)
+        self.assertIn('"development_sustainability"', SOURCE)
+        self.assertIn("RSI is not", SOURCE)
+
 if __name__ == "__main__":
     unittest.main()
