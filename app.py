@@ -2629,7 +2629,7 @@ def _record_successful_buy():
 
 def automatic_buy_guard(sym, route):
     """Final shared fail-closed check for every bot-initiated buy; owner-directed buys do not use this gate."""
-    allowed_routes = {"pullback", "momentum", "strategy", "new_token", "auto_dca"}
+    allowed_routes = {"pullback", "momentum", "strategy", "new_token", "auto_dca", "rotation"}
     if route not in allowed_routes:
         raise ValueError(f"Automatic BUY blocked: unknown execution route '{route}'")
     if not trading_allowed():
@@ -6386,6 +6386,8 @@ def _watch_dca_loop():
         except Exception as e: log(f"auto rebuy pass: {str(e)[:120]}")
         try: auto_rotation_review_pass()
         except Exception as e: log(f"8-hour rotation review: {str(e)[:120]}")
+        try: auto_rotation_execute_pass()
+        except Exception as e: log(f"rotation execution pass: {str(e)[:120]}")
         next_tick += 60.0
         threading.Event().wait(max(0.0, next_tick - time.monotonic()))
 
@@ -8837,6 +8839,162 @@ def auto_rotation_review_pass(force=False):
         except Exception as e:
             log(f"rotation review {sym}: {str(e)[:120]}")
     return eligible
+
+def _rotation_set_status(review_id, status, reason=None):
+    c = conn(True)
+    try:
+        if reason is None:
+            c.execute("UPDATE rotation_reviews SET status=? WHERE id=?", (status, int(review_id)))
+        else:
+            c.execute("UPDATE rotation_reviews SET status=?, reason=? WHERE id=?",
+                      (status, str(reason)[:500], int(review_id)))
+        c.commit()
+    finally:
+        c.close()
+
+
+def _rotation_buy_replacement(sym):
+    """Open the replacement with normal risk, reserve, qualification and protective-stop controls."""
+    ready, reason = qualification_gate(sym, "rotation-execution")
+    if not ready:
+        raise RuntimeError(f"replacement six-stage BUY verdict is no longer valid: {reason}")
+    fresh = qualification_stages(sym, force=True)
+    if not fresh.get("passed") or not fresh.get("strong"):
+        raise RuntimeError("replacement no longer qualifies as STRONG BUY on fresh six-stage data")
+    price = float(fresh.get("price") or 0)
+    raw_stop = float(fresh.get("stop") or 0)
+    if price <= 0 or raw_stop <= 0 or raw_stop >= price:
+        raise RuntimeError("replacement price/stop data is invalid")
+    stop = min(raw_stop, price * (1 - DCA_MIN_STOP_PCT / 100.0))
+    stop_pct = (price - stop) / price * 100.0
+    if not math.isfinite(stop_pct) or not (0 < stop_pct <= 8.0):
+        raise RuntimeError(f"replacement stop distance {stop_pct:.2f}% is outside the approved 0-8% range")
+    automatic_buy_guard(sym, "rotation")
+    with EXEC_LOCK:
+        ready, reason = qualification_gate(sym, "rotation-final")
+        if not ready:
+            raise RuntimeError(f"replacement qualification expired before order: {reason}")
+        fresh = qualification_stages(sym, force=True)
+        if not fresh.get("passed") or not fresh.get("strong"):
+            raise RuntimeError("replacement lost STRONG BUY qualification before order")
+        price = float(fresh.get("price") or 0)
+        raw_stop = float(fresh.get("stop") or 0)
+        if price <= 0 or raw_stop <= 0 or raw_stop >= price:
+            raise RuntimeError("replacement final price/stop data is invalid")
+        stop = min(raw_stop, price * (1 - DCA_MIN_STOP_PCT / 100.0))
+        stop_pct = (price - stop) / price * 100.0
+        bal = exchange.fetch_balance() or {}
+        free = float((bal.get("free") or {}).get("USDT", 0) or 0)
+        budget = risk_position_budget(equity(), free, stop_pct, INITIAL_ENTRY_RISK_PCT)
+        spend = default_trade_budget(free, budget, bot_reserve_room(free))
+        if spend < MIN_TRADE_USDT:
+            raise RuntimeError("rotation replacement blocked: risk, reserve or fee-inclusive $5 minimum leaves insufficient allocation")
+        order = place_market_buy(sym, spend, minimum_gross=MIN_TRADE_USDT, automatic_route="rotation")
+        px, filled, base_fee = fill_info(order, sym, spend / price)
+        qty = max(0.0, float(filled) - float(base_fee or 0))
+        if px <= 0 or qty <= 0:
+            raise RuntimeError("replacement order submitted but fill/quantity could not be verified; reconcile exchange before retry")
+        entry_fee, fee_est = order_fee_usdt(order, sym, px, filled, with_meta=True)
+        live_stop = px * (1 - stop_pct / 100.0)
+        add_position(sym, px, qty, live_stop, trail_pct=TRAIL_PCT, kind="rotation",
+                     entry_fee_usdt=entry_fee, entry_fee_estimated=fee_est)
+        pos = next((p for p in get_positions() if p.get("symbol") == sym), None)
+        stop_ok = bool(pos and ensure_stop(pos))
+        if not stop_ok:
+            if not PAPER["on"]:
+                STATE["live_stop_gate"] = True
+            send_alert(f"🚨 ROTATION BUY {sym} filled, but its exchange stop is NOT verified. New automatic buys are locked; check Bitget immediately.", layer="alert")
+            raise RuntimeError("replacement filled but protective exchange stop is not verified")
+        send_alert(f"🔄 ROTATION BUY: {sym}\nSpent {_spent(order, spend):.2f} USDT (fee included) @ {px:.8g}\nStop {live_stop:.8g} verified; trail {TRAIL_PCT:g}%.", layer="alert")
+        return True
+
+
+def auto_rotation_execute_pass():
+    """Execute one reviewed rotation at a time; uncertain order legs are never blindly repeated."""
+    if not trading_allowed():
+        return
+    with EXEC_LOCK:
+        c = conn(True)
+        try:
+            row = c.execute("""SELECT * FROM rotation_reviews
+                               WHERE status IN ('READY_REVIEW','SELL_COMPLETE_BUY_PENDING')
+                               ORDER BY reviewed_at,id LIMIT 1""").fetchone()
+            if not row:
+                stale = c.execute("""SELECT id,status FROM rotation_reviews
+                                     WHERE status IN ('SELLING','BUY_SUBMITTING')""").fetchall()
+                for item in stale:
+                    c.execute("UPDATE rotation_reviews SET status='ORDER_UNCERTAIN', reason=? WHERE id=?",
+                              ("Process stopped during an exchange order; no automatic retry to prevent duplicate orders. Reconcile Bitget order history and wallet.", int(item["id"])))
+                if stale: c.commit()
+                return
+            item = dict(row)
+        finally:
+            c.close()
+
+        review_id = int(item["id"])
+        held_sym = str(item.get("held_symbol") or "")
+        replacement = str(item.get("replacement_symbol") or "")
+        held_base = held_sym.split("/")[0].upper()
+        new_base = replacement.split("/")[0].upper()
+        if (not held_sym or not replacement or held_base in STABLES or held_base == "BGB"
+                or new_base in STABLES or new_base == "BGB" or held_sym == replacement):
+            _rotation_set_status(review_id, "SKIPPED_INVALID", "Invalid rotation pair or protected BGB/stablecoin")
+            return
+
+        if item["status"] == "READY_REVIEW":
+            held = next((p for p in get_positions() if p.get("symbol") == held_sym), None)
+            if not held or str(held.get("kind") or "pullback").lower() in ("manual", "adopted"):
+                _rotation_set_status(review_id, "SKIPPED_NOT_BOT_MANAGED", "Held position is missing or owner-managed")
+                return
+            if any(p.get("symbol") == replacement for p in get_positions()):
+                _rotation_set_status(review_id, "SKIPPED_REPLACEMENT_HELD", "Replacement is already held")
+                return
+            try:
+                timing = entry_timing(held_sym, None, force=True)
+                if any(timing.get(k) is None for k in ("price", "rsi", "ma5", "ma10", "change24")):
+                    raise RuntimeError("held coin data is incomplete")
+                verdict = str(coin_verdict(timing, timing.get("change24"))[0] or "").upper()
+                if verdict not in ("WATCH", "SELL", "STRONG SELL"):
+                    _rotation_set_status(review_id, "SKIPPED_HELD_RECOVERED", f"Held coin no longer below BUY; current verdict {verdict or 'UNKNOWN'}")
+                    return
+                ready, why = qualification_gate(replacement, "rotation-pre-sell")
+                fresh = qualification_stages(replacement, force=True)
+                if not ready or not fresh.get("passed") or not fresh.get("strong"):
+                    _rotation_set_status(review_id, "SKIPPED_REPLACEMENT_WEAK", "Replacement failed fresh STRONG BUY revalidation: " + str(why)[:250])
+                    return
+                if not trading_allowed() or STATE.get("live_stop_gate"):
+                    _rotation_set_status(review_id, "SKIPPED_SAFETY_LOCK", "Trading permission or verified-stop safety lock changed")
+                    return
+                _rotation_set_status(review_id, "SELLING", "Final checks passed; sell leg is being submitted")
+                exit_position(held, float(timing["price"]), "AUTO ROTATION")
+                still_held = next((p for p in get_positions() if p.get("symbol") == held_sym), None)
+                if still_held:
+                    status = "SELL_PARTIAL" if float(still_held.get("quantity") or 0) < float(held.get("quantity") or 0) else "SELL_UNCONFIRMED"
+                    _rotation_set_status(review_id, status, "Sell did not fully close the old position; replacement was not bought. Verify the remaining quantity and stop.")
+                    send_alert(f"⚠️ ROTATION HALTED: {held_sym} was not fully closed; {replacement} was NOT bought. Check the remaining position and exchange stop.", layer="alert")
+                    return
+                _rotation_set_status(review_id, "SELL_COMPLETE_BUY_PENDING", "Old position closed; replacement buy awaits final revalidation")
+                item["status"] = "SELL_COMPLETE_BUY_PENDING"
+            except Exception as e:
+                _rotation_set_status(review_id, "SELL_UNCERTAIN", "Sell leg failed or could not be confirmed: " + str(e)[:350])
+                send_alert(f"🚨 ROTATION SELL UNCERTAIN: {held_sym}; {replacement} was NOT bought. Reconcile Bitget before retrying.", layer="alert")
+                return
+
+        if item["status"] == "SELL_COMPLETE_BUY_PENDING":
+            if any(p.get("symbol") == held_sym for p in get_positions()):
+                _rotation_set_status(review_id, "BUY_BLOCKED_OLD_POSITION_OPEN", "Old position is still present; replacement buy blocked")
+                return
+            if any(p.get("symbol") == replacement for p in get_positions()):
+                _rotation_set_status(review_id, "COMPLETED_ALREADY_HELD", "Replacement is already tracked; no duplicate buy sent")
+                return
+            _rotation_set_status(review_id, "BUY_SUBMITTING", "Replacement order submission started")
+            try:
+                _rotation_buy_replacement(replacement)
+                _rotation_set_status(review_id, "COMPLETED", "Old position closed and replacement bought with verified protective stop")
+            except Exception as e:
+                _rotation_set_status(review_id, "BUY_UNCERTAIN", "Replacement buy failed or fill/stop could not be fully confirmed: " + str(e)[:350])
+                send_alert(f"🚨 ROTATION BUY NOT CONFIRMED: {replacement}. Old holding {held_sym} is closed; no blind retry will occur. Reconcile Bitget and wallet before resuming.", layer="alert")
+
 
 LONG_TERM_DATA_REFRESH_SECONDS = max(3600, _eint("LONG_TERM_DATA_REFRESH_SECONDS", str(6 * 3600)))
 
