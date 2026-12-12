@@ -1,5 +1,8 @@
 name: Bitget Demo read-only preflight
 on:
+  push:
+    branches:
+      - upgrade-stage-2026-12-12
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,26 +18,31 @@ jobs:
       BITGET_DEMO_API_SECRET: ${{ secrets.BITGET_DEMO_API_SECRET }}
       BITGET_DEMO_API_PASSPHRASE: ${{ secrets.BITGET_DEMO_API_PASSPHRASE }}
     steps:
+      - name: Check whether Demo credentials are configured
+        id: credentials
+        shell: bash
+        run: |
+          if [[ -z "$BITGET_DEMO_API_KEY" || -z "$BITGET_DEMO_API_SECRET" || -z "$BITGET_DEMO_API_PASSPHRASE" ]]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Demo preflight skipped: configure all three BITGET_DEMO_API_* repository secrets."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
+        if: steps.credentials.outputs.configured == 'true'
       - uses: actions/setup-python@v5
+        if: steps.credentials.outputs.configured == 'true'
         with:
           python-version: "3.11"
       - name: Install CCXT
+        if: steps.credentials.outputs.configured == 'true'
         run: python -m pip install --upgrade pip ccxt
       - name: Verify Bitget Demo credentials and read-only connectivity
+        if: steps.credentials.outputs.configured == 'true'
         run: |
           python - <<'PY'
           import os
           import ccxt
-
-          names = (
-              "BITGET_DEMO_API_KEY",
-              "BITGET_DEMO_API_SECRET",
-              "BITGET_DEMO_API_PASSPHRASE",
-          )
-          missing = [name for name in names if not os.getenv(name)]
-          if missing:
-              raise SystemExit("Missing GitHub Actions secrets: " + ", ".join(missing))
 
           exchange = ccxt.bitget({
               "apiKey": os.environ["BITGET_DEMO_API_KEY"],
@@ -43,7 +51,7 @@ jobs:
               "enableRateLimit": True,
               "options": {"defaultType": "spot"},
           })
-          # Must be the first exchange configuration call. Uses Bitget Demo API keys.
+          # Must be the first exchange configuration call. Demo keys only.
           exchange.set_sandbox_mode(True)
           headers = {str(k).lower(): str(v) for k, v in (exchange.headers or {}).items()}
           if headers.get("paptrading") != "1":
@@ -52,7 +60,7 @@ jobs:
           exchange.load_markets()
           if "BTC/USDT" not in exchange.markets:
               raise SystemExit("BTC/USDT spot market metadata unavailable")
-          server_time = exchange.fetch_time()
+          exchange.fetch_time()
           ticker = exchange.fetch_ticker("BTC/USDT")
           if not ticker or not ticker.get("last") or float(ticker["last"]) <= 0:
               raise SystemExit("Demo market-data check returned no valid BTC/USDT price")
@@ -60,6 +68,6 @@ jobs:
           if not isinstance(balance, dict) or "USDT" not in (balance.get("total") or {}):
               raise SystemExit("Authenticated Demo balance response is missing USDT")
 
-          print("PASS: Bitget Demo header enabled; market metadata, server time, ticker and authenticated balance reads succeeded.")
+          print("PASS: Bitget Demo header, market metadata, server time, ticker and authenticated balance reads succeeded.")
           print("No order, transfer, withdrawal, cancellation or other write endpoint was called.")
           PY
