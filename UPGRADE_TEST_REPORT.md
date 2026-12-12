@@ -298,3 +298,10 @@ Still outstanding before production readiness: free-source adapters and source i
 - Holdings now calls the existing `ngn_rate()` helper for the exchange-rate display rather than reading a potentially stale cache value directly. The existing per-coin quantity, USDT value and verdict rows are preserved.
 - An initial test run exposed an outdated assertion expecting total USDT (including locked funds); the assertion was corrected to match the user's specified free-USDT definition. Final CI run `48992971718` (run #59) passed Python compilation and **36 architecture safety tests**.
 - This does not change trading decisions, balances, orders or exchange funds. No Render deployment or live order was performed.
+
+
+## 2026-12-12 — Phase 12: shared final automatic-buy safety gate
+- Added one final fail-closed gate at the single buy gateway for every bot-initiated buy route: pullback/re-buy, momentum, breakout/bounce/verdict/generated strategies, automatic DCA and automatic new-token entries. Owner-directed manual buys do not opt into this gate and retain their separate manual checks.
+- The shared gate rechecks trading lock state, the verified-stop emergency lock, active Bitget spot market, bot health, duplicate/maximum-position limits and the applicable route-specific qualification. Six-stage routes revalidate their BUY verdict at the gateway; new-token entries rerun listing wait/volume/spread/run-up/daily-limit checks against a fresh ticker; automatic DCA rechecks the existing position, one-DCA limit and verified exchange stop.
+- Existing strategy filters, risk sizing, reserve protection, $5 fee-inclusive automatic minimum and manual-buy rules remain in place. No order was submitted and no Render deployment was made.
+- Added a static regression test covering all automatic order routes and confirming manual execution does not opt into the automatic gate. CI validation is pending.
