@@ -185,8 +185,14 @@ def _sync_markets(ex):
         with _MARKET_SYNC_LOCK:
             if ex.markets: return
             try:
-                if _ENGINE_EX.markets: ex.set_markets(list(_ENGINE_EX.markets.values()))
-                else: ex.load_markets()
+                if _ENGINE_EX.markets:
+                    ex.set_markets(list(_ENGINE_EX.markets.values()))
+                else:
+                    # Load the shared engine market catalogue through the same
+                    # process-wide gate used by scanner, UI and engine requests.
+                    _ENGINE_GATED.load_markets()
+                    if _ENGINE_EX.markets: ex.set_markets(list(_ENGINE_EX.markets.values()))
+                    elif not ex.markets: _Gated(ex).load_markets()
             except Exception as e: log(f"markets sync err {e}")
 
 class _RealRouter:
