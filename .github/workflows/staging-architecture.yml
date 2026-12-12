@@ -1,0 +1,20 @@
+name: Staging architecture validation
+on:
+  push:
+    branches:
+      - upgrade-stage-2026-12-12
+  pull_request:
+    branches:
+      - upgrade-stage-2026-12-12
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile application
+        run: python -m py_compile app.py
+      - name: Run architecture safety regression checks
+        run: python -m unittest discover -s tests -v
