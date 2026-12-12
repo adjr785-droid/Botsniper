@@ -3858,7 +3858,7 @@ def bgb_convert_eligible():
     for row in rows:
         if not isinstance(row, dict): continue
         coin = str(row.get("coin") or "").upper()
-        if not coin or coin == "BGB": continue
+        if not coin or coin == "BGB" or coin in STABLES: continue  # stablecoins and BGB are never dust-conversion inputs
         if coin in active:
             skipped.append(coin); continue  # do not invalidate an open bot-managed position or its protective stop
         try: available = float(row.get("available") or 0)
@@ -3924,6 +3924,24 @@ def _bgb_conversion_record(order_id):
             return str(record.get("status") or "").lower() or None
     return None
 
+def _bgb_refresh_wallet():
+    """Refresh live balance cache and holdings inventory after Bitget confirms a conversion."""
+    try:
+        bal = REAL.fetch_balance() or {}
+        free = float((bal.get("free") or {}).get("USDT", 0) or 0)
+        total_usdt = float((bal.get("total") or {}).get("USDT", free) or 0)
+        coin_value = sum(amount * price for _, _, amount, price in held_coins(bal))
+        total = total_usdt + coin_value
+        rate = _NGN.get("r")
+        _LB["s"] = f"💰 ${total:,.2f}" + (f" (₦{total * rate:,.0f})" if rate else "") + f" · Cash ${free:,.2f}"
+        _LB["t"] = time.time()
+        _live_inventory_poll()
+        return True
+    except Exception as refresh_error:
+        log(f"BGB conversion confirmed; wallet refresh pending: {str(refresh_error)[:140]}")
+        return False
+
+
 def bgb_convert_sold_dust(coins):
     """In Live Mode, convert only Bitget-eligible dust belonging to coins just sold."""
     if PAPER.get("on") or not coins:
@@ -3934,6 +3952,7 @@ def bgb_convert_sold_dust(coins):
     try:
         eligible, _ = bgb_convert_eligible()
         selected = [x for x in eligible if x.get("coin") in requested]
+        did_confirm = False
         for item in selected:
             coin = item["coin"]
             try:
@@ -3957,12 +3976,15 @@ def bgb_convert_sold_dust(coins):
                     log(f"automatic BGB dust conversion history pending for {coin} order {order_id}: {history_error}")
                     continue
                 if status == "success":
+                    did_confirm = True
                     send_alert(f"🪙 Automatically converted sold-coin dust: {coin} → BGB.", layer="alert")
                 else:
                     log(f"automatic BGB dust conversion for {coin} order {order_id} not yet confirmed: {status or 'pending'}")
             except Exception as coin_error:
                 log(f"automatic BGB dust conversion failed for {coin}: {coin_error}")
             time.sleep(0.12)
+        if did_confirm:
+            _bgb_refresh_wallet()
     except Exception as e:
         log(f"automatic BGB dust eligibility check failed: {e}")
 
@@ -4016,6 +4038,7 @@ def bgb_dust_convert(mid=None):
                     failed.append(f"{coin}: {str(coin_error)[:140]}")
                 time.sleep(0.12)
         STATE.pop("bgb_dust_pending", None)
+        wallet_refreshed = _bgb_refresh_wallet() if confirmed else None
         lines = ["🪙 BGB CONVERSION RESULTS"]
         if confirmed: lines.append("✅ Confirmed successful: " + ", ".join(confirmed))
         if pending_orders: lines.append("⏳ Accepted / awaiting confirmation: " + "; ".join(pending_orders))
@@ -4023,6 +4046,8 @@ def bgb_dust_convert(mid=None):
         if not confirmed and not pending_orders and not failed:
             lines.append("No conversion was confirmed by Bitget.")
         lines.append("Only assets with a successful Bitget conversion-history status are reported as successful. Check Bitget history before retrying pending orders.")
+        if confirmed:
+            lines.append("🔄 Live wallet and Holdings inventory refreshed." if wallet_refreshed else "⚠️ Conversion confirmed; wallet refresh is pending. Refresh Holdings shortly.")
         show("\n".join(lines), inline([[ ("💼 Holdings", "pf:r"), ("🪙 Refresh dust list", "a:dust") ], [ ("🛠 Tools", "m:tool") ]]), None, mid)
     except Exception as e:
         show("❌ BGB conversion could not be completed: " + str(e)[:400] + "\nNo success is assumed; check Bitget conversion history before retrying.", inline([[ ("🔄 Refresh eligible list", "a:dust"), ("🛠 Tools", "m:tool") ]]), None, mid)
