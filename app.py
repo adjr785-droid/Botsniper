@@ -2097,19 +2097,11 @@ def market_sell(sym, qty, with_fee=False, with_meta=False):
             return (None, 0.0, 0.0, True) if (with_fee and with_meta) else ((None, 0.0, 0.0) if with_fee else (None, 0.0))
         # If order placement/fill lookup fails, the original exchange-side protection is untouched.
         o = exchange.create_market_sell_order(sym, q)
-        # Never infer a sell fill from the remaining wallet balance; that fallback is buy-only.
+        # A wallet decrement cannot prove the executed price or exact fill. Keep the existing
+        # exchange stop and tracked position until Bitget reports the actual order/trade fill.
         px, filled, _ = fill_info(o, sym, 0.0)
         if not px or not filled or float(px) <= 0 or float(filled) <= 0:
-            time.sleep(1.5)       # the order may still have gone through: check the wallet before assuming it failed
-            try: free_after = float(exchange.fetch_balance()['free'].get(coin, 0) or 0)
-            except Exception: free_after = None
-            if free_after is None or free_after > max(0.0, free - q) + q * 0.05:
-                raise RuntimeError(f"{sym} market sell was submitted but its fill could not be verified; existing stop left in place")
-            try: px = float(o.get('average') or o.get('price') or 0) or float((exchange.fetch_ticker(sym) or {}).get('last') or 0)
-            except Exception: px = 0.0
-            if px <= 0: raise RuntimeError(f"{sym} market sell left the wallet but no price could be determined; existing stop left in place")
-            filled = q
-            send_alert(f"⚠️ {sym}: sell left the wallet but Bitget did not return the fill. Using the estimated price {px:.8g}; check the exact fill in Bitget.", layer="alert")
+            raise RuntimeError(f"{sym} market sell was submitted but its actual fill price/quantity is unverified; existing stop and tracked position are retained for reconciliation")
         # The old stop may now cover more than the remaining wallet balance. Remove only after the sale is real.
         cancel_orders(sym)
         fee, estimated = order_fee_usdt(o, sym, px, filled, with_meta=True) if with_fee else (0.0, False)
