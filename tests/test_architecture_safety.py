@@ -408,6 +408,34 @@ if __name__ == "__main__":
     unittest.main()
 
 
+    def test_wallet_ownership_mismatch_blocks_position_market_exit(self):
+        fn = source_of("exit_position")
+        self.assertIn('exchange.fetch_balance().get("total")', fn)
+        self.assertIn("position_balance_consistent(p, totals)", fn)
+        self.assertLess(fn.index("position_balance_consistent"), fn.index("market_sell("))
+        self.assertIn("No market sell submitted", fn)
+
+    def test_position_reconciliation_never_rewrites_or_deletes_from_aggregate_wallet_balance(self):
+        fn = source_of("_reconcile_balances_locked")
+        self.assertIn("position_balance_consistent(p, totals)", fn)
+        self.assertIn("ownership/balance mismatch", fn)
+        self.assertNotIn("update_position(", fn)
+        self.assertNotIn("remove_position(", fn)
+        self.assertNotIn("cancel_orders(", fn)
+
+    def test_position_manager_pauses_on_unreadable_or_mismatched_wallet_balance(self):
+        fn = source_of("_manage_positions_locked")
+        self.assertIn("wallet balance is unreadable", fn)
+        self.assertIn("position_balance_consistent(p, totals)", fn)
+        self.assertIn("Automated market exits are paused", fn)
+        self.assertLess(fn.index("position_balance_consistent"), fn.index("_safety_exit(p, sym, price)"))
+
+    def test_position_balance_consistency_uses_finite_values_and_small_tolerance(self):
+        fn = source_of("position_balance_consistent")
+        for token in ("math.isfinite", "QTY_DRIFT_PCT", "tracked <= 0", "held < 0"):
+            self.assertIn(token, fn)
+
+
 class RotationExecutionSimulationTests(unittest.TestCase):
     """Run the real rotation state-machine functions against isolated SQLite and mocked exchange legs."""
 
