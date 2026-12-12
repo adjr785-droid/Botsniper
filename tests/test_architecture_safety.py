@@ -436,6 +436,16 @@ if __name__ == "__main__":
             self.assertIn(token, fn)
 
 
+    def test_exchange_stop_replacement_checks_wallet_ownership_before_any_order_write(self):
+        fn = source_of("_replace_stop_safely_locked")
+        self.assertIn('exchange.fetch_balance().get("total")', fn)
+        self.assertIn("QTY_DRIFT_PCT", fn)
+        self.assertIn("wallet quantity could not be verified", fn)
+        self.assertLess(fn.index("exchange.fetch_balance"), fn.index("place_stop("))
+        self.assertLess(fn.index("wallet_qty"), fn.index("place_stop("))
+        self.assertIn("existing exchange orders will not be cancelled or resized", fn)
+
+
 class RotationExecutionSimulationTests(unittest.TestCase):
     """Run the real rotation state-machine functions against isolated SQLite and mocked exchange legs."""
 
