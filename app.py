@@ -75,6 +75,8 @@ RSI_MIN, RSI_MAX = 42.0, 68.0
 MAX_EXTENSION_PCT = 3.5
 LOOP_SECONDS = 20
 SCAN_SECONDS = max(30, _eint("SCAN_SECONDS", "60"))
+SCAN_WATCHDOG_SECONDS = max(10, _eint("SCAN_WATCHDOG_SECONDS", "30"))
+SCAN_STALE_SECONDS = max(180, _eint("SCAN_STALE_SECONDS", "600"))
 HOURLY_BALANCE = os.getenv("HOURLY_BALANCE", "1") == "1"
 BTC_RSI_MIN = 45.0
 BTC_DROP_1H_PCT = 1.5
@@ -203,7 +205,7 @@ app = Flask(__name__)
 BOT_PAUSED = False
 PENDING = {"action": None, "t": 0}
 STATE = {"gates": [], "audit_open": {}, "hb_engine": time.time(), "hb_tg": time.time(),
-         "chat": [], "btc_blocked": None, "errors": [], "rl": [], "breaker": False, "daily_equity_alert": False, "scan_running": False, "scan_started": 0, "scan_finished": 0,
+         "chat": [], "btc_blocked": None, "errors": [], "rl": [], "breaker": False, "daily_equity_alert": False, "scan_running": False, "scan_started": 0, "scan_finished": 0, "scan_heartbeat": 0, "scan_stage": "idle", "scan_stale": False, "scan_next_at": 0, "scan_thread": None, "scan_cycle_errors": [],
          "best": None, "last_stop_check": 0, "chat_mode": False,
          "momentum": [], "momentum_last_scan": 0, "market_regime": None}
 LOCK = threading.RLock()
@@ -3018,10 +3020,11 @@ def regime_allows(kind):
 
 def scan_and_buy():
     if not STRATEGY_PULLBACK: _scan_note("pb", "OFF"); return False
-    if not regime_allows("pullback"): _scan_note("pb", "paused by market-regime selector"); return False
-    if not plan_allows("pullback"): _scan_note("pb", "OFF today - AI vote"); return False
     npos = len(get_positions())
-    auto_allowed = trading_allowed() and npos < MAX_OPEN_POSITIONS
+    # Discovery continues during regime, AI-plan, pause and position-limit blocks; only order execution is held.
+    regime_ok = regime_allows("pullback")
+    plan_ok = plan_allows("pullback")
+    auto_allowed = trading_allowed() and npos < MAX_OPEN_POSITIONS and regime_ok and plan_ok
     btc_clear = btc_ok()   # BTC down only blocks BUYING: the scan below keeps running so Gates and the scanner monitor stay fresh
     tickers = exchange.fetch_tickers(); cands = []
     held = {p['symbol'] for p in get_positions()}; top15 = top15_marketcap_symbols(); topset = top_token_set()
@@ -3227,7 +3230,6 @@ def momentum_scan():
     if not STRATEGY_MOMENTUM: return
     if time.time() - STATE.get("momentum_last_scan", 0) < MOMENTUM_SCAN_SECONDS: return
     STATE["momentum_last_scan"] = time.time()
-    if not trading_allowed(): _scan_note("mo", "screen skipped - paused / daily loss limit"); return
     try:
         STATE["momentum"] = momentum_screener()
         _scan_note("mo", f"screened {(STATE.get('monitor') or {}).get('scored', 0)} of {STATE['scanstat']['mo']['universe']} coins in {STATE['scanstat']['mo']['secs']:.1f}s ({STATE['scanstat']['mo']['workers']} workers) · {sum(1 for r in STATE['momentum'] if _is_buy_advice(r))} buy-advice")
@@ -3445,7 +3447,10 @@ def trend_check(sym, x):
     return "UNCLEAR", f"AI consensus not achieved; {passes}/{len(valid)} passed 7/10; scores {scores}", len(valid)
 
 def gate_auto(kind, sym, info=""):
-    """Automatic strategies are bot-owned; only critically low bot health below 15% holds entries."""
+    """Automatic strategies are bot-owned; critical health or a stale scanner holds entries."""
+    if STATE.get("scan_stale"):
+        _scan_note("scanner", f"automatic entry held: scanner heartbeat stale during {STATE.get('scan_stage', 'unknown')}")
+        return False
     try:
         bot_score, _, _ = health_scores()
     except Exception as e:
@@ -3572,7 +3577,7 @@ def _open_new_kind(sym, price, sl, tp1, trail, kind, count_key, count, head, det
         if not regime_allows(kind):
             _scan_note("ns_entry", f"blocked {sym}: {kind} not permitted by current market regime")
             return False
-        if not trading_allowed() or any(p["symbol"] == sym for p in get_positions()) or len(get_positions()) >= MAX_OPEN_POSITIONS: return False
+        if STATE.get("scan_stale") or not trading_allowed() or any(p["symbol"] == sym for p in get_positions()) or len(get_positions()) >= MAX_OPEN_POSITIONS: return False
         bot_health, _, _ = health_scores()
         if bot_health < ENTRY_HEALTH_FLOOR: return False
         free_now = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
@@ -3602,21 +3607,19 @@ def scan_new_strategies():
     if not (STRATEGY_BREAKOUT or STRATEGY_BOUNCE or STRATEGY_VERDICT or STRATEGY_COUNCIL): return
     if time.time() - STATE.get("newstrat_last", 0) < NEWSTRAT_SCAN_SECONDS: return
     STATE["newstrat_last"] = time.time()
-    if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: _scan_note("ns", "skipped - paused / limit / max positions"); return
-    if not btc_ok(): _scan_note("ns", "skipped - BTC filter blocking"); return
     kb, kn = f"brk_count:{today()}", f"bnc_count:{today()}"
     try: cb = int(kv_get(kb, 0) or 0); cn = int(kv_get(kn, 0) or 0)
     except Exception: cb = cn = 0
     kv_, cv = f"vb_count:{today()}", 0
     try: cv = int(kv_get(kv_, 0) or 0)
     except Exception: cv = 0
-    do_b = STRATEGY_BREAKOUT and plan_allows("breakout") and regime_allows("breakout") and (not _daycap(cb)); do_n = STRATEGY_BOUNCE and plan_allows("bounce") and regime_allows("bounce") and (not _daycap(cn))
-    do_v = STRATEGY_VERDICT and plan_allows("verdict") and regime_allows("verdict") and (not _daycap(cv))
+    do_b = STRATEGY_BREAKOUT and (not _daycap(cb)); do_n = STRATEGY_BOUNCE and (not _daycap(cn))
+    do_v = STRATEGY_VERDICT and (not _daycap(cv))
     cg = {}
     for q in plan_gens():
         try: cg[q["id"]] = int(kv_get(f"g_count:{today()}:{q['id']}", 0) or 0)
         except Exception: cg[q["id"]] = 0
-    gspecs = [q for q in plan_gens() if regime_allows("ai") and not _daycap(cg.get(q["id"], 0))]
+    gspecs = [q for q in plan_gens() if not _daycap(cg.get(q["id"], 0))]
     if not (do_b or do_n or do_v or gspecs): _scan_note("ns", "daily limit used"); return
     held = {p["symbol"] for p in get_positions()}
     uni = sorted([r for r in token_universe() if r[2] >= MIN_VOLUME_USDT and f"{r[0]}/USDT" not in held], key=lambda r: -r[2])[:NEWSTRAT_CANDIDATES]
@@ -3663,6 +3666,9 @@ def scan_new_strategies():
                 sl = min(n["low"] - 0.3 * atr, price - 1.0 * atr); tp1 = max(n["ma10"], price + 1.5 * (price - sl)); trail = 1.5
                 kind, ck, cnt, head = "bounce", kn, cn, "↩️ BOUNCE BUY"
                 detail = f"Oversold dip (1h RSI {n['rsi']:.0f}) inside a daily uptrend, first green candle"
+            # Re-apply every execution permission only after a signal has been discovered.
+            if not trading_allowed() or len(get_positions()) >= MAX_OPEN_POSITIONS: continue
+            if not btc_ok() or not plan_allows(kind) or not regime_allows(kind): continue
             sl_pct = (price - sl) / price * 100
             if sl_pct < 0.6 or sl_pct > MOMENTUM_MAX_STOP_PCT: continue
             if (tp1 - price) / price * 100 / sl_pct < 1.2: continue
@@ -5372,7 +5378,9 @@ def health_text():
     except Exception as e: L.append(f"Database 🔴 {str(e)[:50]}")
     L.append(f"Trading {'PAUSED' if BOT_PAUSED else 'active'} · breaker {'🛑 TRIPPED' if STATE['breaker'] else 'ok'} · errors {len(STATE['errors'])}/{BREAKER_ERRORS} · rate-limit {len(STATE['rl'])}/h")
     scan_age = int(now - STATE.get("scan_started", now)) if STATE.get("scan_running") else None
-    L.append("Scanner " + (f"🟡 running {scan_age}s" if scan_age is not None else (f"🟢 last finished {int(now - STATE['scan_finished'])}s ago" if STATE.get("scan_finished") else "⚪ waiting for first cycle")))
+    scan_stage = STATE.get("scan_stage", "idle")
+    scan_state = "🔴 STALLED" if STATE.get("scan_stale") else ("🟡 running" if scan_age is not None else ("🟢 last finished" if STATE.get("scan_finished") else "⚪ waiting"))
+    L.append(f"Scanner {scan_state} · {scan_stage}" + (f" · {scan_age}s" if scan_age is not None else (f" · {int(now - STATE['scan_finished'])}s ago" if STATE.get("scan_finished") else "")))
     L.append("")
     L.append("AI HEALTH (any one working AI can serve buy advice)")
     bs = STATE.get("buy_served")
@@ -8328,31 +8336,94 @@ def analyze_coin(sym):
             f"Price ${t.get('last', 0):.6g} | 24h {t.get('percentage', 0):+.1f}% | RSI {rsi if rsi is not None else 'N/A'}")
 
 # ---------------- BACKGROUND SCAN CYCLE ----------------
-def _scan_cycle_bg():
-    """Keep slow market-universe scans off the position-management heartbeat."""
-    _L.ctx = "scan"  # route every scanner request through the shared rate-limited scan client
+def _scan_stage(name, fn):
+    """Run one discovery/execution stage in isolation so one failure cannot suppress later stages."""
+    STATE["scan_stage"] = name
+    STATE["scan_heartbeat"] = time.time()
     try:
-        # Refresh BTC state and the broad-market regime before any automatic strategy can enter.
-        try: btc_ok()
-        except Exception as e: log(f"regime BTC refresh: {str(e)[:80]}")
-        update_market_regime()
-        scan_and_buy()
-        momentum_scan()
-        scan_and_buy_momentum()
-        scan_new_strategies()
+        return fn()
     except Exception as e:
-        log(f"scan cycle error: {e}"); note_error("scan_cycle", e)
+        msg = f"{name}: {str(e)[:160]}"
+        STATE.setdefault("scan_cycle_errors", []).append(msg)
+        STATE["scan_last_error"] = msg
+        log(f"scan stage {msg}")
+        try: note_error("scan_" + name, e)
+        except Exception as _e: _swallow(_e)
+        return None
     finally:
+        STATE["scan_heartbeat"] = time.time()
+
+def _scan_cycle_bg():
+    """One isolated scan cycle; scheduling and stall supervision live in scan_supervisor()."""
+    _L.ctx = "scan"
+    STATE["scan_heartbeat"] = time.time()
+    STATE["scan_stage"] = "market_refresh"
+    try:
+        _scan_stage("btc_refresh", btc_ok)
+        _scan_stage("market_regime", update_market_regime)
+        _scan_stage("pullback", scan_and_buy)
+        _scan_stage("momentum_discovery", momentum_scan)
+        _scan_stage("momentum_entry", scan_and_buy_momentum)
+        _scan_stage("new_strategies", scan_new_strategies)
+    except Exception as e:
+        msg = f"cycle: {str(e)[:160]}"
+        STATE.setdefault("scan_cycle_errors", []).append(msg)
+        STATE["scan_last_error"] = msg
+        log(f"scan cycle error: {e}")
+        try: note_error("scan_cycle", e)
+        except Exception as _e: _swallow(_e)
+    finally:
+        STATE["scan_stage"] = "idle"
+        STATE["scan_heartbeat"] = time.time()
         STATE["scan_running"] = False
         STATE["scan_finished"] = time.time()
+        STATE["scan_next_at"] = STATE["scan_finished"] + SCAN_SECONDS
+        STATE["scan_stale"] = False
         _L.ctx = None
-        # Continuous discovery uses its own configurable interval; the engine's
-        # position/stop heartbeat remains independent and overlap is prevented.
-        if STATE.get("scan_continuous", True):
-            time.sleep(SCAN_SECONDS)
-            if not STATE.get("scan_running"):
-                STATE["scan_running"] = True; STATE["scan_started"] = time.time()
-                threading.Thread(target=_scan_cycle_bg, daemon=True).start()
+
+def scan_supervisor():
+    """Schedule one scanner at a time, detect dead/stalled workers, and fail closed on stale scans."""
+    while True:
+        try:
+            now = time.time()
+            if not STATE.get("scan_continuous", False):
+                time.sleep(SCAN_WATCHDOG_SECONDS)
+                continue
+            worker = STATE.get("scan_thread")
+            if STATE.get("scan_running"):
+                if worker is not None and not worker.is_alive():
+                    STATE["scan_running"] = False
+                    STATE["scan_finished"] = now
+                    STATE["scan_next_at"] = now + SCAN_WATCHDOG_SECONDS
+                    STATE["scan_stage"] = "worker_died"
+                    STATE["scan_heartbeat"] = now
+                    msg = "scanner worker exited without completing its cycle"
+                    STATE["scan_last_error"] = msg
+                    log(msg)
+                    try: note_error("scan_worker", msg)
+                    except Exception as _e: _swallow(_e)
+                elif now - float(STATE.get("scan_heartbeat") or STATE.get("scan_started") or now) > SCAN_STALE_SECONDS:
+                    STATE["scan_stale"] = True
+                    last_alert = float(STATE.get("scan_stale_alert_at", 0) or 0)
+                    if now - last_alert >= 3600:
+                        STATE["scan_stale_alert_at"] = now
+                        age = int(now - float(STATE.get("scan_heartbeat") or STATE.get("scan_started") or now))
+                        msg = f"Scanner stalled in {STATE.get('scan_stage', 'unknown')} for {age}s; automatic entries are held. No overlapping scanner was started."
+                        log(msg)
+                        send_alert("🛑 " + msg, layer="alert")
+            elif now >= float(STATE.get("scan_next_at", 0) or 0):
+                STATE["scan_running"] = True
+                STATE["scan_started"] = now
+                STATE["scan_heartbeat"] = now
+                STATE["scan_stage"] = "starting"
+                STATE["scan_stale"] = False
+                STATE["scan_cycle_errors"] = []
+                worker = threading.Thread(target=_scan_cycle_bg, name="scanner-cycle", daemon=True)
+                STATE["scan_thread"] = worker
+                worker.start()
+        except Exception as e:
+            log(f"scanner supervisor error: {str(e)[:120]}")
+        time.sleep(SCAN_WATCHDOG_SECONDS)
 
 # ---------------- NEW TOKENS (their own rules) ----------------
 # Every minute the bot compares Bitget's spot USDT list with the list it already knew. New tokens get informational alerts; if you
@@ -8607,18 +8678,14 @@ def run_bot():
                     last_health_check = time.time(); threading.Thread(target=health_watchdog, daemon=True).start()
                 if AUDIT_SECONDS and time.time() - last_audit >= AUDIT_SECONDS:
                     last_audit = time.time(); audit_and_heal()
-            # Never let a slow scanner delay the next 20-second position/stop-management cycle.
-            if not STATE.get("scan_chain_started"):
-                STATE["scan_chain_started"] = True
-                STATE["scan_running"] = True; STATE["scan_started"] = time.time()
-                threading.Thread(target=_scan_cycle_bg, daemon=True).start()
+            # The independent scan_supervisor schedules scans; this loop remains dedicated to positions and stops.
         except Exception as e: log(f"Loop Error: {e}")
         time.sleep(LOOP_SECONDS)
 
 def supervisor():
-    th = {"engine": threading.Thread(target=run_bot, daemon=True), "telegram": threading.Thread(target=listen_telegram, daemon=True)}
+    th = {"engine": threading.Thread(target=run_bot, daemon=True), "telegram": threading.Thread(target=listen_telegram, daemon=True), "scanner": threading.Thread(target=scan_supervisor, daemon=True)}
     for t in th.values(): t.start()
-    fn = {"engine": run_bot, "telegram": listen_telegram}
+    fn = {"engine": run_bot, "telegram": listen_telegram, "scanner": scan_supervisor}
     while True:
         time.sleep(30)
         for name in list(th):
