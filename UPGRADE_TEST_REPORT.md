@@ -198,3 +198,20 @@ Still outstanding before production readiness: free-source adapters and source i
 - Audit every remaining automatic order route (including new listings) against the central entry and $5 fee-inclusive gross minimum requirements.
 - Run syntax, static regression, unit, Telegram rendering, database migration, Paper Mode end-to-end, source-rate-limit, scanner stall/recovery and Render memory/load tests.
 - Resolve CI execution/visibility before any production deployment. Draft PR #7 remains review-only and must not be merged.
+
+
+## 2026-12-12 — Phase 4 implementation: official disclosures and evidence-constrained AI scoring
+- Extended the Long Term mark flow with an optional official disclosure URL. The collector accepts it only over HTTPS and only when its host (including redirects) matches the homepage listed by the exact CoinGecko asset record; it extracts readable HTML/text and stores a one-day source snapshot.
+- Added a free public Blockscout contract-data adapter for supported networks (Ethereum, Optimism, Arbitrum, Base and Polygon), validating both contract address and token symbol before accepting the observation.
+- Added a Long Term AI scoring pass using the existing AI failover service. The model may score only from fresh, verified source records, must cite an exact source-field reference and an exact quote contained in that field, and is restricted by criterion/source: buyback/burn and completed unlock require OfficialDisclosure; volume uses Bitget/CoinGecko; utility/adoption uses DefiLlama/CoinGecko; development/sustainability uses GitHub/CoinGecko.
+- If the official disclosure does not explicitly evidence buyback/burn or completed unlock, those criteria remain incomplete; the model is instructed not to infer them from supply movements or unrelated signals. RSI is explicitly excluded from fundamental scoring.
+- Long Term scoring remains research-only. The proposed score bands are displayed as PROVISIONAL, and no score triggers an order. The dashboard and mark/refresh flow remain separated from Normal wallet balance and capital.
+- App commits: `60df4729e925e32db8d2d54b57ee84714a67bac0`, `211be2abde1333d082350f3385d51248449366b3`.
+- Test commit: `106c482c652bbcbe3ade65cb5a396eca00994a11`.
+- Validation status unchanged: GitHub Actions and commit-status lookups return no checks; compilation and tests remain unverified. No production deployment or live Bitget order has been made.
+
+## Updated staging snapshot
+- Staging branch: `upgrade-stage-2026-12-12`.
+- Current `app.py` blob SHA: `087fa30a8f9f733e99e8425fd90f36e6ae030bbd` (approximately 9,407 lines).
+- Current test file: `tests/test_architecture_safety.py`; staging workflow: `.github/workflows/staging-architecture.yml`.
+- Draft PR #7 remains open for validation only; it is not approved for merge or deployment.
