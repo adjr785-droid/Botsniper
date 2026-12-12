@@ -283,3 +283,11 @@ Still outstanding before production readiness: free-source adapters and source i
 - A review of the first CI attempt found a test referencing a non-existent startup function; the test was corrected to inspect the actual `run_bot` startup. Validation run `48992192027` completed the compile and test steps successfully: **34 tests passed**.
 - These are architecture/source regression tests; they do not constitute a live exchange integration test, profitability backtest, or proof of simulated fill accuracy. The strategy remains experimental Paper Mode only; live Long-Term execution is locked.
 - No Render deployment, real order, real-fund transfer or reserve funding was performed.
+
+
+## 2026-12-12 — Phase 10: Independent Long-Term paper position protection
+- Corrected an important lifecycle issue: an already-open Long-Term paper position is now managed from a fresh Bitget ticker independently of the five fundamental scores and the 60-day candle-history requirement. Missing fundamental evidence or incomplete daily history therefore does not, by itself, suppress the paper stop-loss, take-profit or trailing-protection check.
+- The exit path still fails closed if the spot market is not confirmed active or the live ticker is missing, invalid, future-dated or older than 120 seconds. The actual simulated sale independently obtains a fresh bid quote.
+- New entries still require complete five-criterion evidence and the full daily-history/technical entry conditions; this change does not relax entry approval.
+- CI run `48992737988` (run #54) passed Python compilation and **35 architecture safety tests**. The run was triggered by the test commit after the source update, so it includes the revised exit tests and source.
+- No Render deployment, live exchange order, real-fund transfer or reserve funding was performed.
