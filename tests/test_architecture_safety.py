@@ -471,6 +471,20 @@ class RotationExecutionSimulationTests(unittest.TestCase):
         self.assertEqual(self._status(rid), "COMPLETED")
         self.assertEqual(self.events[:2], [("sell", "OLD/USDT"), ("buy", "NEW/USDT")])
 
+    def test_incomplete_held_market_data_skips_without_freezing_rotation_queue(self):
+        rid = self._review()
+        self.ns["entry_timing"] = lambda *a, **k: {"price": None}
+        self.ns["auto_rotation_execute_pass"]()
+        self.assertEqual(self._status(rid), "SKIPPED_INCOMPLETE_DATA")
+        self.assertFalse(any(e[0] in ("sell", "buy") for e in self.events))
+
+    def test_recovered_held_coin_skips_rotation_before_any_order(self):
+        rid = self._review()
+        self.ns["coin_verdict"] = lambda *a, **k: ("BUY", "recovered")
+        self.ns["auto_rotation_execute_pass"]()
+        self.assertEqual(self._status(rid), "SKIPPED_HELD_RECOVERED")
+        self.assertFalse(any(e[0] in ("sell", "buy") for e in self.events))
+
     def test_partial_sell_never_submits_replacement_buy(self):
         self.sell_mode = "partial"
         rid = self._review()
