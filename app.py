@@ -2558,16 +2558,12 @@ def _trade_allocation_key():
     return "successful_buys:" + today()
 
 def default_trade_budget(free_usdt, risk_cap, allocation_cap):
-    """First default buy is 5 USDT; later default buys may use the remaining wallet.
-    Existing risk, reserve, exposure, fee and exchange-minimum limits remain binding.
-    """
+    """Allocate the full amount permitted by wallet, risk and reserve caps; 5 USDT gross is the automatic minimum."""
     try:
         free = max(0.0, float(free_usdt))
         cap = max(0.0, min(float(risk_cap), float(allocation_cap), free))
-        count = int(kv_get(_trade_allocation_key(), 0) or 0)
-        requested = DEFAULT_TRADE_USDT if count <= 0 else free
-        amount = math.floor(min(requested, cap) * 100) / 100
-        return amount if amount >= MIN_ORDER_USDT else 0.0
+        amount = math.floor(cap * 100) / 100
+        return amount if amount >= MIN_TRADE_USDT else 0.0
     except Exception as e:
         log(f"default trade allocation failed closed: {str(e)[:100]}")
         return 0.0
@@ -2579,7 +2575,7 @@ def _record_successful_buy():
     except Exception as e:
         log(f"buy allocation counter could not be saved: {str(e)[:100]}")
 
-def place_market_buy(sym, spend):
+def place_market_buy(sym, spend, minimum_gross=None):
     """Single buy gateway; live orders are capped at 10% aggregate open-position exposure."""
     base = sym.split("/")[0]
     if not market_is_active_spot_usdt(sym):
@@ -2604,6 +2600,8 @@ def place_market_buy(sym, spend):
             total_allocation = min(total_allocation, math.floor(room * 100) / 100)
             if total_allocation < MIN_ORDER_USDT:
                 raise ValueError(f"10% aggregate live allocation limit reached or insufficient free USDT (free ${free:.2f}, open tracked exposure ${exposure:.2f}, remaining live room ${room:.2f})")
+        if minimum_gross is not None and total_allocation + 1e-9 < float(minimum_gross):
+            raise ValueError(f"Automatic BUY blocked: fee-inclusive gross allocation ${total_allocation:.2f} is below the ${float(minimum_gross):.2f} minimum after risk/exposure checks")
         quote = math.floor(total_allocation / (1 + _fee_rate(sym)) * 100) / 100
         if quote < MIN_ORDER_USDT:
             raise ValueError(f"Total allocation ${total_allocation:.2f} is too small to cover the Bitget minimum order ${MIN_ORDER_USDT:.2f} plus fees")
@@ -2666,8 +2664,8 @@ def open_trade(sym, chg, rsi, reason, rebuy=False):
         if rebuy:
             _cap = _rebuy_pending_for(sym)
             if _cap is not None: spend = math.floor(min(spend, _cap) * 100) / 100      # never more than the money that came out of the stop-loss
-        if spend < MIN_ORDER_USDT: log("Not enough USDT after risk sizing and protected-reserve allocation"); return False
-        try: o = place_market_buy(sym, spend)
+        if spend < MIN_TRADE_USDT: log("Automatic BUY blocked: risk sizing leaves less than the $5.00 fee-inclusive minimum"); return False
+        try: o = place_market_buy(sym, spend, minimum_gross=MIN_TRADE_USDT)
         except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
         px, filled, fee = fill_info(o, sym, spend / exchange.fetch_ticker(sym)['last'])
         qty = max(0.0, filled - fee)
@@ -3339,8 +3337,8 @@ def scan_and_buy_momentum():
                 if bot_health < ENTRY_HEALTH_FLOOR: continue
                 free_now = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
                 spend = default_trade_budget(free_now, position_size_momentum(sl_pct, btc_down=btc_down), bot_reserve_room(free_now))
-                if spend < MIN_ORDER_USDT: return False
-                try: o = place_market_buy(sym, spend)
+                if spend < MIN_TRADE_USDT: return False
+                try: o = place_market_buy(sym, spend, minimum_gross=MIN_TRADE_USDT)
                 except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
                 px, filled, fee = fill_info(o, sym, spend / price)
                 qty = max(0.0, filled - fee)
@@ -3637,8 +3635,8 @@ def _open_new_kind(sym, price, sl, tp1, trail, kind, count_key, count, head, det
         if bot_health < ENTRY_HEALTH_FLOOR: return False
         free_now = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
         spend = default_trade_budget(free_now, position_size_momentum(sl_pct, btc_down=btc_down), bot_reserve_room(free_now))
-        if spend < MIN_ORDER_USDT: return False
-        try: o = place_market_buy(sym, spend)
+        if spend < MIN_TRADE_USDT: return False
+        try: o = place_market_buy(sym, spend, minimum_gross=MIN_TRADE_USDT)
         except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
         px, filled, fee = fill_info(o, sym, spend / price)
         qty = max(0.0, filled - fee)
@@ -6100,8 +6098,8 @@ def auto_dca_pass():
                 eq2 = equity(); free2 = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
                 if eq2 <= 0: continue
                 spend = math.floor(min(spend, _dca_risk_budget(eq2, free2, live_price, live_entry, live_qty, live_stop), bot_reserve_room(free2))*100)/100
-                if spend < MIN_ORDER_USDT: continue
-                order = place_market_buy(sym, spend)
+                if spend < MIN_TRADE_USDT: continue
+                order = place_market_buy(sym, spend, minimum_gross=MIN_TRADE_USDT)
                 px, filled, base_fee = fill_info(order, sym, spend/live_price)
                 add_qty = max(0.0, float(filled)-float(base_fee or 0))
                 if add_qty <= 0: raise RuntimeError("DCA fill quantity could not be verified")
@@ -8555,8 +8553,9 @@ def open_new_token(sym, spend, auto=False):
         else:
             # A manually entered new-token amount is a ceiling; risk limits and the protected 20% reserve apply.
             spend = math.floor(min(float(spend), free, risk_cap, manual_reserve_room(free)) * 100) / 100
-        if spend < MIN_ORDER_USDT: raise ValueError(f"not enough USDT after risk sizing and reserve allocation cap (free ${free:.2f}, manual room ${manual_reserve_room(free):.2f}, need at least ${MIN_ORDER_USDT:.2f})")
-        order = place_market_buy(sym, spend)
+        required_gross = MIN_TRADE_USDT if auto else MIN_ORDER_USDT
+        if spend < required_gross: raise ValueError("not enough USDT after risk sizing and reserve allocation cap for the applicable order minimum")
+        order = place_market_buy(sym, spend, minimum_gross=MIN_TRADE_USDT if auto else None)
         px, filled, base_fee = fill_info(order, sym, spend / price)
         qty = max(0.0, float(filled) - float(base_fee or 0))
         if qty <= 0: raise RuntimeError("exchange returned no filled quantity; position not recorded")
