@@ -7672,7 +7672,7 @@ def query_verdict(mid=None):
             price_text = _px(float(price)) if price is not None and float(price) > 0 else "N/A"
             rsi_text = f"{float(rv):.1f}" if rv is not None else "N/A"
             blocks.append(
-                f"🪙 {b} · 24H {float(pct or 0):+.2f}% · Price {price_text} · RSI {rsi_text} · {verdict}\\n"
+                f"🪙 {b} · 24H {float(pct or 0):+.2f}% · Price {price_text} · RSI {rsi_text} · {verdict}\n"
                 f"{str(why or '')[:160]}"
             )
         txt=(f"🧭 VERDICT · {len(classified)} coins\n"
