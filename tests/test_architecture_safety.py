@@ -187,7 +187,8 @@ class ArchitectureSafetyTests(unittest.TestCase):
     def test_thirty_percent_long_term_reserve_is_protected_from_normal_live_buys(self):
         snapshot = source_of("capital_reserve_snapshot")
         self.assertIn("LONG_TERM_RESERVE_PCT = 30.0", SOURCE)
-        self.assertIn("target = round(free * LONG_TERM_RESERVE_PCT / 100.0, 8)", snapshot)
+        self.assertIn("capital = free + max(0.0, float(exposure))", snapshot)
+        self.assertIn("target = round(capital * LONG_TERM_RESERVE_PCT / 100.0, 8)", snapshot)
         self.assertIn('"normal_available": max(0.0, free - target)', snapshot)
         buy = source_of("place_market_buy")
         self.assertIn("reserve = capital_reserve_snapshot(bal)", buy)
