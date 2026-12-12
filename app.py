@@ -2868,9 +2868,34 @@ def _verify_stops_locked():
         if failed: _alert_throttled("live-stop-gate", "🚨 LIVE BUY LOCK: exchange stop not verified for " + ", ".join(failed[:8]) + ". New live buys remain blocked.", every=300)
 
 # ---------------- MANAGE OPEN POSITIONS ----------------
+def position_balance_consistent(p, totals):
+    """Fail closed when the fungible wallet balance cannot be reconciled to this tracked position."""
+    try:
+        sym = str(p.get("symbol") or "")
+        coin = sym.split("/")[0].split(":")[0].upper()
+        tracked = float(p.get("quantity") or 0)
+        held = float((totals or {}).get(coin, 0) or 0)
+        if not math.isfinite(tracked) or not math.isfinite(held) or tracked <= 0 or held < 0:
+            return False, held, "invalid tracked or wallet quantity"
+        tolerance = max(1e-12, tracked * QTY_DRIFT_PCT / 100.0)
+        if abs(held - tracked) > tolerance:
+            return False, held, f"wallet {held:.10g} vs tracked {tracked:.10g} (>{QTY_DRIFT_PCT:g}% tolerance)"
+        return True, held, ""
+    except Exception as e:
+        return False, 0.0, f"balance check failed: {str(e)[:100]}"
+
 def exit_position(p, price, why, qty=None):
     with EXEC_LOCK:
         sym = p['symbol']; q = qty if qty else p['quantity']
+        try:
+            totals = exchange.fetch_balance().get("total")
+        except Exception as e:
+            send_alert(f"🚨 EXIT BLOCKED {sym}: wallet balance could not be verified; tracked position and existing stop remain unchanged. {str(e)[:100]}", layer="alert")
+            return
+        consistent, held, mismatch = position_balance_consistent(p, totals)
+        if not consistent:
+            send_alert(f"🚨 EXIT BLOCKED {sym}: ownership/balance mismatch; wallet {held:.8g}, tracked {float(p.get('quantity') or 0):.8g}. No market sell submitted; existing stop remains in place. {mismatch}", layer="alert")
+            return
         px, filled, exit_fee, fee_estimated = market_sell(sym, q, with_fee=True, with_meta=True)
         if px is None or filled <= 0:
             send_alert(f"⚠️ SELL NOT CONFIRMED for {sym}; position remains tracked.", layer="alert"); return
@@ -2983,6 +3008,16 @@ def _manage_positions_locked():
             if not math.isfinite(trail_pct) or trail_pct <= 0: trail_pct = TRAIL_PCT
 
             wallet_qty = float(totals.get(coin, 0) or 0) if totals is not None else None
+            if wallet_qty is None:
+                _alert_throttled("balance-unreadable:" + sym,
+                    f"🚨 POSITION MANAGEMENT PAUSED {sym}: wallet balance is unreadable; no market exit will be submitted and the existing exchange stop is left untouched.", every=300)
+                continue
+            if wallet_qty > 0:
+                consistent, _, mismatch = position_balance_consistent(p, totals)
+                if not consistent:
+                    _alert_throttled("ownership-mismatch:" + sym,
+                        f"🚨 OWNERSHIP/BALANCE MISMATCH {sym}: {mismatch}. Automated market exits are paused for this coin; no wallet quantity will be absorbed into the bot position. Check Bitget and reconcile ownership manually.", every=300)
+                    continue
             if wallet_qty is not None and wallet_qty > 0 and wallet_qty * price < 1.0:
                 # A positive sub-$1 wallet balance is still-held dust, not evidence that a stop filled.
                 # Keep it tracked and avoid repeated market-sell attempts below the exchange minimum.
@@ -4881,12 +4916,14 @@ def _reconcile_balances_locked(fixed, problems):
         try: price = exchange.fetch_ticker(sym)['last']
         except Exception: problems.append(f"no price for {sym}"); continue
         held = float(totals.get(coin, 0) or 0)
-        if held * price < 1.0:
-            cancel_orders(sym); remove_position(sym, "reconcile: not in account"); fixed.append(f"{coin}: not in the account, removed from tracking")
-        elif abs(held - p['quantity']) > p['quantity'] * QTY_DRIFT_PCT / 100:
-            old_qty = float(p['quantity'] or 0); fee = float(p.get('entry_fee_usdt') or 0)
-            fee_left = fee * min(1.0, held / old_qty) if old_qty > 0 else 0.0
-            update_position(sym, quantity=held, entry_fee_usdt=fee_left); fixed.append(f"{coin}: quantity {p['quantity']:.6g} -> {held:.6g} to match the account")
+        consistent, _, mismatch = position_balance_consistent(p, totals)
+        if not consistent:
+            # Spot balances are fungible: total wallet quantity cannot identify which
+            # units belong to the bot versus a manual/adopted holding. Never rewrite
+            # or delete the tracked position from this aggregate balance.
+            problems.append(f"{coin}: ownership/balance mismatch ({mismatch}); tracking and exchange orders left unchanged pending verified reconciliation")
+        elif held * price < 1.0:
+            problems.append(f"{coin}: tracked balance is below $1; position retained pending stop/fill verification")
     tracked = {p['symbol'].split('/')[0].split(':')[0].upper() for p in get_positions()}
     try: loose = [(c, a * px) for sym, c, a, px in held_coins(bal) if c.upper() not in tracked]
     except Exception as e: problems.append(f"untracked check failed: {str(e)[:60]}"); return
