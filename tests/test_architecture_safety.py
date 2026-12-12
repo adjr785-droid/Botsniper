@@ -184,5 +184,18 @@ class ArchitectureSafetyTests(unittest.TestCase):
         self.assertNotIn("market_sell(", fn)
         self.assertNotIn("exit_position(", fn)
 
+    def test_thirty_percent_long_term_reserve_is_protected_from_normal_live_buys(self):
+        snapshot = source_of("capital_reserve_snapshot")
+        self.assertIn("LONG_TERM_RESERVE_PCT = 30.0", SOURCE)
+        self.assertIn("target = round(free * LONG_TERM_RESERVE_PCT / 100.0, 8)", snapshot)
+        self.assertIn('"normal_available": max(0.0, free - target)', snapshot)
+        buy = source_of("place_market_buy")
+        self.assertIn("reserve = capital_reserve_snapshot(bal)", buy)
+        self.assertIn('free = float(reserve["normal_available"])', buy)
+        self.assertIn("the protected Long Term reserve could not be verified", buy)
+        dashboard = source_of("long_term_dashboard_text")
+        self.assertIn("Target reserve ({LONG_TERM_RESERVE_PCT:.0f}% of free USDT)", dashboard)
+        self.assertIn("Ledger-funded reserve:", dashboard)
+
 if __name__ == "__main__":
     unittest.main()
