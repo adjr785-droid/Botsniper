@@ -1029,6 +1029,11 @@ def _create_long_term_schema(c):
         id INTEGER PRIMARY KEY AUTOINCREMENT, started_at INTEGER NOT NULL,
         finished_at INTEGER, status TEXT NOT NULL, stage TEXT DEFAULT '',
         symbols_seen INTEGER DEFAULT 0, error TEXT DEFAULT '')""")
+    c.execute("""CREATE TABLE IF NOT EXISTS rotation_reviews (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, reviewed_at INTEGER NOT NULL,
+        held_symbol TEXT NOT NULL, held_verdict TEXT NOT NULL,
+        replacement_symbol TEXT NOT NULL, replacement_score REAL,
+        status TEXT NOT NULL, reason TEXT NOT NULL)""")
 
 def init_db():
     c = conn()
@@ -6288,6 +6293,8 @@ def _watch_dca_loop():
         except Exception as e: log(f"automatic DCA pass: {str(e)[:120]}")
         try: auto_rebuy_pass()
         except Exception as e: log(f"auto rebuy pass: {str(e)[:120]}")
+        try: auto_rotation_review_pass()
+        except Exception as e: log(f"8-hour rotation review: {str(e)[:120]}")
         next_tick += 60.0
         threading.Event().wait(max(0.0, next_tick - time.monotonic()))
 
@@ -8646,6 +8653,57 @@ def newtok_screen(mid=None):
     kb = [[(b, f"sq:{b}") for b, _ in rows]] if rows else []
     kb.append([("⚙️ New-token rules", "cg:newtok"), ("🌐 Market", "m:market")])
     show(newtok_text(), inline(kb), None, mid)
+
+ROTATION_REVIEW_INTERVAL_SECONDS = 8 * 60 * 60
+
+def auto_rotation_review_pass(force=False):
+    """Eight-hour eligibility review only. It never sells or buys; execution stays locked until integrated tests pass."""
+    now = time.time()
+    last = float(kv_get("auto_rotation_review_at", 0) or 0)
+    if not force and now - last < ROTATION_REVIEW_INTERVAL_SECONDS: return []
+    kv_set("auto_rotation_review_at", now)
+    positions = get_positions()
+    held_symbols = {p.get("symbol") for p in positions if p.get("symbol")}
+    qualification = _qual_load()
+    replacements = []
+    for sym, row in qualification.items():
+        try:
+            base = str(sym).split("/")[0].upper()
+            if base == "BGB" or base in STABLES or sym in held_symbols: continue
+            if row.get("status") != "BUY" or not bool(row.get("strong")): continue
+            ready, reason = qualification_gate(sym, "rotation-review")
+            if not ready: continue
+            fresh = qualification_stages(sym, force=True)
+            if not fresh.get("passed") or not fresh.get("strong"): continue
+            replacements.append((sym, float(row.get("net_pct") or 0), float(row.get("rr") or 0)))
+        except Exception as e:
+            log(f"rotation candidate {sym}: {str(e)[:100]}")
+    replacements.sort(key=lambda x: (x[1], x[2]), reverse=True)
+    if not replacements: return []
+    replacement, score, rr = replacements[0]
+    eligible = []
+    for pos in positions:
+        sym = str(pos.get("symbol") or "")
+        base = sym.split("/")[0].upper()
+        kind = str(pos.get("kind") or "pullback").lower()
+        if not sym or base == "BGB" or base in STABLES or kind in ("manual", "adopted"): continue
+        try:
+            timing = entry_timing(sym, None, force=True)
+            if any(timing.get(k) is None for k in ("price", "rsi", "ma5", "ma10", "change24")): continue
+            held_verdict = str(coin_verdict(timing, timing.get("change24"))[0]).upper()
+            if held_verdict in ("BUY", "STRONG BUY"): continue
+            reason = f"{sym} deteriorated to {held_verdict}; replacement {replacement} passed six stages and STRONG qualification"
+            c = conn(True)
+            c.execute("""INSERT INTO rotation_reviews(reviewed_at,held_symbol,held_verdict,
+                         replacement_symbol,replacement_score,status,reason)
+                         VALUES(?,?,?,?,?,'READY_REVIEW',?)""",
+                      (int(now), sym, held_verdict, replacement, score, reason))
+            c.commit(); c.close()
+            eligible.append((sym, replacement, held_verdict))
+            send_alert(f"🔄 8-HOUR ROTATION CANDIDATE: {sym} → {replacement}\nHeld verdict: {held_verdict} · replacement: STRONG BUY (six-stage qualification revalidated).\nNo order submitted: rotation execution remains locked until the complete integrated test suite passes and is reviewed.", layer="alert")
+        except Exception as e:
+            log(f"rotation review {sym}: {str(e)[:120]}")
+    return eligible
 
 # ---------------- LONG TERM MODE: isolated research and reserve foundation ----------------
 LONG_TERM_CRITERIA = (
