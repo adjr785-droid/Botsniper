@@ -2827,7 +2827,7 @@ def _stop_cmp_price(sym, price):
 def closed_stop_fill(p):
     """Retrieve actual Bitget trigger-sell fill and fees; use a disclosed stop-price estimate only if history is unavailable."""
     sym = p['symbol']; candidates = []
-    for method in ("fetch_closed_orders",):
+    for method in ("fetch_canceled_and_closed_orders", "fetch_closed_orders"):
         fn = getattr(exchange, method, None)
         if not fn: continue
         try:
