@@ -4408,100 +4408,54 @@ def lock_protected_reserve():
 
 
 def holdings_text():
-    # Read-only real Bitget wallet; Paper positions remain strictly separate.
+    """Compact live-wallet overview; detailed indicators remain available through individual coin search."""
     try: bal = REAL.fetch_balance()
     except Exception as e: return f"❌ Could not read the live Bitget account: {str(e)[:120]}"
     free = float((bal.get('free') or {}).get('USDT', 0) or 0)
     total_usdt = float((bal.get('total') or {}).get('USDT', free) or 0)
-    lines = [f"💼 HOLDINGS · {_market_sentiment_label()}", "━━━━━━━━━━"]; coins_val = 0.0
-    pos = {}  # Never match virtual Paper entries/stops against real wallet assets.
     coins = held_coins(bal, min_value=1.0)
-    # Resolve CoinGecko IDs once before concurrent per-coin technical lookups.
-    try: _market_cap_map([(coin, 0, 0, price) for sym, coin, amount, price in coins])
-    except Exception as _e: log(f"holdings CoinGecko ID warmup: {str(_e)[:70]}")
-    # Keep sub-$1 assets in the total wallet valuation, but do not itemize them in Holdings.
     dust_value = sum(amount * price for _, _, amount, price in held_coins(bal, min_value=0.0) if amount * price < 1.0)
-    with CtxPool(max_workers=min(8, max(1, len(coins)))) as ex:
-        verdicts = list(ex.map(lambda c: position_advice(c[0]), coins)) if coins else []
-        technicals = list(ex.map(lambda c: (holdings_technical_metrics(c[0], "1h"), holdings_technical_metrics(c[0], "4h")), coins)) if coins else []
-        extremes = list(ex.map(lambda c: ath_atl(c[0]), coins)) if coins else []
-    for (sym, coin, amount, price), (v, _advice_rsi), (technical, technical_4h), (ath, atl) in zip(coins, verdicts, technicals, extremes):
-        val = amount * price; coins_val += val; p = pos.get(sym)
-        if p:
-            pnl = (price - p['entry_price']) * amount
-            tag = " 🚀" if p.get('kind') == 'momentum' else ""
-            top = f"{'🟢' if price >= p['entry_price'] else '🔴'} {coin}{tag} · Live total ${val:,.2f} ({(price/p['entry_price']-1)*100:+.2f}%, {pnl:+.2f} USDT)"
-            ent, stp = f"{p['entry_price']:.6g}", f"{p['stop_loss']:.6g}"
-            sl_value = float(p.get("stop_loss") or 0.0)
-            dca_px = float(p['entry_price']) * (1 - DCA_TRIGGER_PCT / 100.0)
-            dca_dist = max(0.0, (price - dca_px) / price * 100.0) if price > 0 else 0.0
-            sl_dist = max(0.0, (price - sl_value) / price * 100.0) if price > 0 and sl_value > 0 else 0.0
-            if int(p.get("dca_done") or 0):
-                dca_state = "USED — one DCA maximum this holding cycle"
-            elif sl_value > float(p['entry_price']) * (1 - DCA_MIN_STOP_PCT / 100.0):
-                dca_state = f"UNAVAILABLE — stop must be at least {DCA_MIN_STOP_PCT:g}% below entry"
-            elif price <= dca_px:
-                dca_state = f"TRIGGER REACHED at {dca_px:.8g} — awaiting safety and funds checks"
-            else:
-                dca_state = f"{dca_dist:.2f}% price distance to trigger {dca_px:.8g}"
-            # Show both trigger distances as separate, unambiguous position indicators.
-            dca_line = f"DCA indicator: {dca_state}"
-            stop_line = f"STOP-LOSS indicator: {sl_dist:.2f}% price distance to {stp}"
-        else:
-            top, ent, stp = f"🔎 {coin} · Live total ${val:,.2f} (read-only monitored; entry unknown)", "—", "—"
-            dca_line = "DCA indicator: not an open bot-managed position"
-            stop_line = "STOP-LOSS indicator: not an open bot-managed position"
-        rsi = technical.get("rsi"); rsi_text = f"{rsi:.0f}" if rsi is not None else "N/A"
-        try:
-            _ticker = tickers_cached().get(sym) or {}
-            _change = _ticker.get("percentage")
-            change_text = f"{float(_change):+.2f}%" if _change is not None else "N/A"
-        except Exception:
-            change_text = "N/A"
-        ma5 = technical.get("ma5"); ma10 = technical.get("ma10")
-        ma_text = f"MA5 {ma5:.6g} | MA10 {ma10:.6g}" if ma5 is not None and ma10 is not None else "MA5/MA10 unavailable after external-source checks"
-        rsi4 = technical_4h.get("rsi"); ma5_4 = technical_4h.get("ma5"); ma10_4 = technical_4h.get("ma10")
-        tech4_text = (f"4H RSI {rsi4:.0f} | MA5 {ma5_4:.6g} | MA10 {ma10_4:.6g}"
-                      if rsi4 is not None and ma5_4 is not None and ma10_4 is not None
-                      else "4H indicators unavailable after external-source checks")
-        ath_text = f"ATH ${ath:.8g}" if ath is not None else "ATH unavailable (Bitget/CoinGecko checks failed)"
-        atl_text = f"ATL ${atl:.8g}" if atl is not None else "ATL unavailable (Bitget/CoinGecko checks failed)"
-        tech_source = technical.get("source") or "source unavailable"
-        tech_time = technical.get("timestamp") or "timestamp unavailable"
-        ath_meta = _ATHATL_META.get(sym) or {}
-        ath_source = ath_meta.get("source") or "source unavailable"
-        ath_time = ath_meta.get("timestamp") or "timestamp unavailable"
-        quality = _holding_quality(technical, v)
-        verdict_icon = "🟢" if str(v).upper().startswith("BUY") else "🔴" if str(v).upper().startswith("SELL") else "⚪"
-        lines += [f"{coin:<12}{change_text:>9}",
-                  f"{'RSI':<12}{rsi_text:>9}",
-                  f"{'Verdict':<12}{verdict_icon} {v:>7}",
-                  f"Price: ${price:,.2f} | Quality: {quality}",
-                  top, f"Entry: {ent}", f"Stop: {stp}", f"Qty: {amount:.8g}", dca_line, stop_line,
-                  f"Price: ${price:,.2f} | {ma_text}",
-                  tech4_text,
-                  f"Technical source: 1H {tech_source} · candle {tech_time}",
-                  f"Technical source: 4H {technical_4h.get('source') or 'unavailable'} · candle {technical_4h.get('timestamp') or 'unavailable'}",
-                  f"Market view: {v} | {ath_text} | {atl_text}",
-                  f"ATH/ATL source: {ath_source} · checked {ath_time}", ""]
-    coins_val += dust_value
-    try:
-        sk = [f"{c} {float(a_):.6g}" for c, a_ in (bal.get('total') or {}).items() if a_ and float(a_) > 0 and is_stock_token(c)]
-    except Exception: sk = []
-    if sk: lines += ["⚠️ Stock tokens in the account (ignored by the bot): " + ", ".join(sk[:6]), ""]
-    # Daily PnL and NGN conversion are loaded below.
-    if not coins: lines.append("No coin Held")
-    d = daily_row(); r = ngn_rate()
+    coins_val = sum(amount * price for _, _, amount, price in coins) + dust_value
     total_spot = total_usdt + coins_val
-    summary = [f"USDT: ${total_usdt:,.2f} total · ${free:,.2f} free",
-               f"Total live spot balance: ${total_spot:,.2f}{_ngn(total_spot, r)}", f"Coins: ${coins_val:,.2f}"]
-    if PAPER["on"]: summary.append(f"Paper-mode PnL (separate virtual account): {d['pnl']:+,.2f} USDT")
-    else: summary.append(f"Today's PnL: {d['pnl']:+,.2f} USDT")
-    if PAPER["on"]: summary.append("📝 Paper trading remains separate · live monitoring is read-only")
+    d = daily_row(); rate = ngn_rate()
+    lines = [
+        f"💰 TOTAL LIVE SPOT BALANCE: ${total_spot:,.2f}{_ngn(total_spot, rate)}",
+        f"💼 HOLDINGS · {_market_sentiment_label()}",
+        "COIN       24H      VALUE      QUALITY / VERDICT",
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    ]
+    if coins:
+        with CtxPool(max_workers=min(8, len(coins))) as pool:
+            verdicts = list(pool.map(lambda c: position_advice(c[0]), coins))
+        try: ticker_map = tickers_cached()
+        except Exception as e:
+            log(f"holdings ticker summary: {str(e)[:70]}"); ticker_map = {}
+        for (sym, coin, amount, price), (verdict, _advice_rsi) in zip(coins, verdicts):
+            value = amount * price
+            ticker = ticker_map.get(sym) or {}
+            change = ticker.get("percentage")
+            change_text = f"{float(change):+.1f}%" if change is not None else "N/A"
+            quality = "Strong" if str(verdict).upper().startswith("BUY") else "Weak" if str(verdict).upper().startswith("SELL") else "Good"
+            icon = "🟢" if str(verdict).upper().startswith("BUY") else "🔴" if str(verdict).upper().startswith("SELL") else "⚪"
+            lines.append(f"{coin:<10} {change_text:>7}  ${value:>8,.2f}  {quality} · {icon} {verdict}")
+    else:
+        lines.append("No eligible coin holdings above $1.")
+    lines += [
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+        f"USDT: ${total_usdt:,.2f} total · ${free:,.2f} free",
+        f"Other coins: ${coins_val:,.2f}",
+        f"Today's PnL: {d['pnl']:+,.2f} USDT" if not PAPER["on"] else f"Paper PnL (separate): {d['pnl']:+,.2f} USDT",
+        "Detailed RSI, MA5/MA10, ATH/ATL and entry/stop data: use individual coin search."
+    ]
+    if PAPER["on"]: lines.append("📝 Paper trading is separate · live wallet view is read-only")
     monitor_at = STATE.get("live_inventory_at")
-    summary.append("Wallet monitor: " + (f"updated {int(time.time() - monitor_at)}s ago" if monitor_at else "waiting for first successful live check"))
-    summary += ([f"Rate: $1 = ₦{r:,.0f}"] if r else [])
-    return "\n".join(lines[:2] + summary + ["━━━━━━━━━━"] + lines[2:] + ["____________"])
+    if monitor_at: lines.append(f"Wallet monitor updated {int(time.time() - monitor_at)}s ago")
+    if rate: lines.append(f"Rate: $1 = ₦{rate:,.0f}")
+    try:
+        stocks = [f"{c} {float(a):.6g}" for c, a in (bal.get('total') or {}).items() if a and float(a) > 0 and is_stock_token(c)]
+        if stocks: lines.append("⚠️ Stock tokens ignored by bot: " + ", ".join(stocks[:6]))
+    except Exception as e: log(f"holdings stock-token summary: {str(e)[:70]}")
+    return "\n".join(lines)
 _ENTRY_TIMING_CACHE = {}
 
 def entry_timing(sym, ticker=None, force=False):
