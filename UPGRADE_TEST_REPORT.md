@@ -170,3 +170,16 @@ This is a logical module layout inside one file, not a move to multiple Python f
 - These are deterministic mocked/unit checks only. Scanner stall/recovery under real worker conditions, Telegram end-to-end rendering, database/restart tests, Render memory profiling and Bitget authenticated read-only checks remain pending.
 - No deployment was triggered; no live order was submitted or modified. The existing $1.75 live position was not accessed or changed.
 - Still outstanding: automatic 8-hour rotation, separate Long-Term mode/reserve/ledger, full Paper Mode execution and reconciliation tests, and root-cause profiling of Render memory growth/OOM.
+
+
+## 2026-12-12 — Bitget reliability hardening (staging)
+- Applied a single process-wide request gate across the trading, Telegram and scanner CCXT clients; 429/rate-limit responses increase the shared delay rather than allowing three independent client queues to multiply request pressure.
+- Enabled CCXT `adjustForTimeDifference` for Bitget signed-request timestamp handling. This is configuration-level mitigation; authenticated read-only validation and actual clock-drift measurement remain pending.
+- Removed the unsupported `fetch_orders()` call from closed stop-history reconciliation. When `fetch_closed_orders()` cannot supply a confirmed trigger fill, the existing disclosed stop-price estimate remains; the dedicated Bitget spot plan-history endpoint still requires a verified response-field mapping before it is used for realized-fill accounting.
+- Added a persisted six-hour cooldown after Bitget conversion-limit error 13011, shared by automatic sold-dust conversion and the manual conversion confirmation path.
+- Added fail-closed sell validation against market minimum quantity and minimum notional after precision rounding. The bot never rounds a sell quantity upward; if the amount is below exchange limits, no sell order is submitted and the tracked position/stop remain unchanged.
+- Added mocked regression coverage for minimum-quantity rejection, persisted six-hour cooldown, and timestamp-adjustment configuration.
+- GitHub Actions run `48974391871` on final staged commit `26d528947bf4146aa9dac54003be85f18ea64050`: **passed**. Python 3.11 compilation and all **11** regression tests passed. An earlier intermediate run failed because the cooldown test fixture omitted a constant; the fixture was corrected and the final run passed.
+- Shared throttling is process-local and does not coordinate multiple Render instances; deployment remains single-instance until separately verified. Rate-limit recovery timing and endpoint-weight calibration still need observation.
+- Bitget trigger-history response mapping, signed-request read-only validation, 429 recovery under load, minimum-notional tests, database/restart persistence and live Render memory profiling remain pending.
+- No live exchange API calls, order submissions, cancellations, conversions, deployment or merge were performed. The existing approximately $1.75 live position was not accessed or changed.
