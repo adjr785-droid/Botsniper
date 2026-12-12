@@ -146,3 +146,14 @@ This is a logical module layout inside one file, not a move to multiple Python f
 - No trading or wallet-management logic was intentionally changed; live balance remains read-only and verdicts continue to come from the existing `position_advice()` function.
 - Staging commit: `67b9fc3c7a9de08c1ee6546b395395594edcb393`.
 - Validation and Telegram rendering checks remain pending; no deployment or Bitget order test was performed.
+
+
+## 2026-12-12 — Scanner resilience upgrade (staging)
+- Added a dedicated scanner supervisor, independent of the position/stop-management loop, to schedule scan cycles and monitor worker liveness.
+- Added stage-level exception isolation and heartbeat/stage reporting so a failed market refresh or strategy stage does not prevent later scan stages from running.
+- Added stale-scanner detection; when a scan is stalled, automatic entries fail closed and the supervisor does not start an overlapping worker that could duplicate orders.
+- Pullback, momentum, breakout, bounce, verdict and generated-strategy discovery now continues through trading pauses, position limits, market-regime blocks and AI-plan blocks; those permissions remain enforced at the execution stage.
+- Health output now identifies the active scanner stage and reports a stalled scanner.
+- Existing position-management loop remains independent; no order sizing, stops, exits, wallet accounting, buttons or manual trade controls were intentionally changed.
+- Staging branch: `scanner-resilience-2026-12-12`.
+- Source compile, regression, scanner-stall/recovery, Paper Mode and Bitget read-only tests: **pending**. No real-money order test or live deployment of this scanner upgrade was performed.
