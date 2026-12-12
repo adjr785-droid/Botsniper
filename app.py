@@ -641,7 +641,7 @@ def _sweep_strays(older_than=120):
     return _del_many(stray) if stray else 0
 
 def _clear_expired_output():
-    """Clear the persistent command-output screen after 2 minutes without deleting the permanent Menu keyboard."""
+    """Delete the command-output message after 2 minutes; keep the permanent bottom Menu keyboard."""
     try: sent_at = float(kv_get("disp_last_at", "0") or 0)
     except (TypeError, ValueError): sent_at = 0
     if not sent_at or time.time() - sent_at < 120: return False
@@ -651,23 +651,22 @@ def _clear_expired_output():
         except (TypeError, ValueError): sent_at = 0
         if not sent_at or time.time() - sent_at < 120: return False
         mid = kv_get("disp_mid")
-        cleared = "⌛ This output was automatically cleared after 24 hours.\nUse Menu to request a fresh output."
-        kb = with_exit(nav_kb())
         if str(mid or "").isdigit():
-            r = tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": int(mid), "text": cleared, "reply_markup": kb}, quiet=True)
-            desc = str((r or {}).get("description", "")).lower()
-            if not (r or {}).get("ok") and "not modified" not in desc:
-                if not any(x in desc for x in ("message to edit not found", "message_id_invalid")):
+            r = tg_api("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": int(mid)}, quiet=True)
+            if not (r or {}).get("ok"):
+                desc = str((r or {}).get("description", "")).lower()
+                if not any(x in desc for x in ("message to delete not found", "message_id_invalid")):
                     return False
-        STATE["disp_last"] = {"text": cleared, "kb": kb, "mode": None}
-        STATE["out_cur"] = (cleared, kb, None)
+        kv_set("disp_mid", "")
+        STATE["disp_last"] = {"text": "", "kb": None, "mode": None}
+        STATE["out_cur"] = None
         STATE["pg"] = None
         kv_set("disp_last_at", "0")
         return True
 
 def _stray_loop():
     while True:
-        time.sleep(30)
+        time.sleep(10)
         try:
             _sweep_strays()
             _clear_expired_output()
@@ -925,7 +924,7 @@ def show(text, kb=None, mode=None, mid=None, page=None):
         elif page is None: STATE["pg"] = None
     elif page is None: STATE["pg"] = None
     STATE["disp_last"] = {"text": text, "kb": kb, "mode": mode}
-    kv_set("disp_last_at", str(int(time.time())))  # reset the 24-hour output-clear clock on every fresh result
+    kv_set("disp_last_at", str(int(time.time())))  # reset the 2-minute output-clear clock on every fresh result
     _display_write(text, kb, mode, mid)
     janitor()
 
