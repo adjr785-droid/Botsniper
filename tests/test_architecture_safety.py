@@ -1,0 +1,72 @@
+"""Static safety regression checks for the staged Botsniper architecture."""
+import ast
+import pathlib
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SOURCE = (ROOT / "app.py").read_text(encoding="utf-8")
+TREE = ast.parse(SOURCE)
+FUNCTIONS = {
+    node.name: node for node in ast.walk(TREE)
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+}
+
+def source_of(name):
+    node = FUNCTIONS[name]
+    return ast.get_source_segment(SOURCE, node)
+
+class ArchitectureSafetyTests(unittest.TestCase):
+    def test_long_term_storage_is_separate_from_normal_positions(self):
+        schema = source_of("_create_long_term_schema")
+        for table in ("long_term_coins", "long_term_observations",
+                      "long_term_reserve_ledger", "long_term_positions",
+                      "long_term_orders", "long_term_cycles", "data_source_health"):
+            self.assertIn(table, schema)
+        self.assertNotIn("CREATE TABLE IF NOT EXISTS positions", schema)
+
+    def test_long_term_assessment_requires_verified_fresh_sourced_evidence(self):
+        fn = source_of("long_term_assessment")
+        self.assertIn("verified", fn)
+        self.assertIn("source", fn)
+        self.assertIn("expires_at", fn)
+        self.assertIn("is not None", fn)
+        self.assertIn('"INCOMPLETE"', fn)
+
+    def test_verdict_gate_fails_closed_on_missing_or_failed_data(self):
+        fn = source_of("verdict_block")
+        self.assertIn('"DATA UNAVAILABLE"', fn)
+        self.assertIn("except Exception", fn)
+        self.assertNotIn("except Exception as e: return None", fn)
+
+    def test_all_automatic_strategy_paths_revalidate_six_stage_gate(self):
+        for name in ("open_trade", "_open_new_kind"):
+            fn = source_of(name)
+            self.assertIn("qualification_gate", fn)
+            self.assertIn("final", fn)
+
+    def test_scanner_stages_are_isolated_and_heartbeat_is_persisted(self):
+        fn = source_of("_scan_cycle_bg")
+        for stage in ("pullback_discovery", "momentum_discovery",
+                      "other_strategy_discovery"):
+            self.assertIn(stage, fn)
+        self.assertIn("for name, fn in stages", fn)
+        self.assertIn("except Exception as e", fn)
+        self.assertIn("scan_heartbeat", fn)
+        self.assertIn("scanner_runs", fn)
+
+    def test_scanner_watchdog_has_stall_alert_and_recovery(self):
+        fn = source_of("scanner_watchdog")
+        self.assertIn("SCAN_WATCHDOG_SECONDS", fn)
+        self.assertIn("SCAN_RESTART_GRACE_SECONDS", fn)
+        self.assertIn("os._exit(1)", fn)
+        self.assertIn("_scan_cycle_bg", fn)
+
+    def test_long_term_helpers_do_not_submit_orders(self):
+        for name in ("long_term_mark_coin", "long_term_record_observation",
+                     "long_term_assessment", "long_term_dashboard_text"):
+            fn = source_of(name)
+            self.assertNotIn("place_market_buy", fn)
+            self.assertNotIn("market_sell", fn)
+
+if __name__ == "__main__":
+    unittest.main()
