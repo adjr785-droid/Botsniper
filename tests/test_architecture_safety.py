@@ -376,3 +376,132 @@ class ArchitectureSafetyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RotationExecutionSimulationTests(unittest.TestCase):
+    """Run the real rotation state-machine functions against isolated SQLite and mocked exchange legs."""
+
+    def setUp(self):
+        import sqlite3
+        import tempfile
+        import threading
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        self.positions = [{"symbol": "OLD/USDT", "quantity": 2.0, "kind": "pullback",
+                           "entry_price": 10.0, "stop_loss": 9.0}]
+        self.events = []
+        self.buy_mode = "ok"
+        self.sell_mode = "full"
+        self.strong = True
+        self.trading = True
+        self.ns = {
+            "sqlite3": sqlite3, "DB": self.tmp.name,
+            "conn": lambda live=False: sqlite3.connect(self.tmp.name),
+            "EXEC_LOCK": threading.RLock(), "STABLES": {"USDT", "USDC", "DAI"},
+            "trading_allowed": lambda: self.trading,
+            "get_positions": lambda: self.positions,
+            "entry_timing": lambda *a, **k: {"price": 8.0, "rsi": 30.0, "ma5": 9.0,
+                                               "ma10": 9.5, "change24": -5.0},
+            "coin_verdict": lambda *a, **k: ("SELL", "simulated deterioration"),
+            "qualification_gate": lambda *a, **k: (True, "ok"),
+            "qualification_stages": lambda *a, **k: {"passed": True, "strong": self.strong},
+            "exit_position": self._sell,
+            "send_alert": lambda msg, **kw: self.events.append(("alert", msg)),
+            "log": lambda *a, **kw: None,
+            "_rotation_buy_replacement": self._buy,
+        }
+        tree = ast.parse(SOURCE)
+        wanted = {"_rotation_set_status", "auto_rotation_execute_pass"}
+        module = ast.Module(body=[n for n in tree.body
+                                  if isinstance(n, ast.FunctionDef) and n.name in wanted],
+                            type_ignores=[])
+        exec(compile(module, "<rotation-simulation>", "exec"), self.ns)
+        db = sqlite3.connect(self.tmp.name)
+        db.execute("""CREATE TABLE rotation_reviews (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, reviewed_at INTEGER NOT NULL,
+            held_symbol TEXT NOT NULL, held_verdict TEXT NOT NULL,
+            replacement_symbol TEXT NOT NULL, replacement_score REAL,
+            status TEXT NOT NULL, reason TEXT NOT NULL)""")
+        db.commit()
+        db.close()
+
+    def tearDown(self):
+        import os
+        try: os.unlink(self.tmp.name)
+        except OSError: pass
+
+    def _review(self, status="READY_REVIEW", held="OLD/USDT", replacement="NEW/USDT"):
+        db = self.ns["sqlite3"].connect(self.tmp.name)
+        cur = db.execute("""INSERT INTO rotation_reviews
+            (reviewed_at,held_symbol,held_verdict,replacement_symbol,replacement_score,status,reason)
+            VALUES(1,?,?,?,?,?,?)""", (held, "SELL", replacement, 90.0, status, "test"))
+        rid = cur.lastrowid
+        db.commit()
+        db.close()
+        return rid
+
+    def _status(self, rid):
+        db = self.ns["sqlite3"].connect(self.tmp.name)
+        row = db.execute("SELECT status FROM rotation_reviews WHERE id=?", (rid,)).fetchone()
+        db.close()
+        return row[0]
+
+    def _sell(self, position, price, reason, qty=None):
+        self.events.append(("sell", position["symbol"]))
+        if self.sell_mode == "full":
+            self.positions[:] = [p for p in self.positions if p["symbol"] != position["symbol"]]
+        elif self.sell_mode == "partial":
+            position["quantity"] = 1.0
+
+    def _buy(self, symbol):
+        self.events.append(("buy", symbol))
+        if self.buy_mode == "raise":
+            raise RuntimeError("simulated ambiguous buy response")
+        self.positions.append({"symbol": symbol, "quantity": 1.0, "kind": "rotation"})
+
+    def test_successful_rotation_runs_sell_then_one_replacement_buy(self):
+        rid = self._review()
+        self.ns["auto_rotation_execute_pass"]()
+        self.assertEqual(self._status(rid), "COMPLETED")
+        self.assertEqual(self.events[:2], [("sell", "OLD/USDT"), ("buy", "NEW/USDT")])
+
+    def test_partial_sell_never_submits_replacement_buy(self):
+        self.sell_mode = "partial"
+        rid = self._review()
+        self.ns["auto_rotation_execute_pass"]()
+        self.assertEqual(self._status(rid), "SELL_PARTIAL")
+        self.assertFalse(any(e[0] == "buy" for e in self.events))
+
+    def test_failed_strong_buy_revalidation_keeps_old_position(self):
+        self.strong = False
+        rid = self._review()
+        self.ns["auto_rotation_execute_pass"]()
+        self.assertEqual(self._status(rid), "SKIPPED_REPLACEMENT_WEAK")
+        self.assertTrue(any(p["symbol"] == "OLD/USDT" for p in self.positions))
+        self.assertFalse(any(e[0] == "sell" for e in self.events))
+
+    def test_interrupted_order_is_quarantined_without_retry(self):
+        rid = self._review(status="BUY_SUBMITTING")
+        self.ns["auto_rotation_execute_pass"]()
+        self.assertEqual(self._status(rid), "ORDER_UNCERTAIN")
+        self.ns["auto_rotation_execute_pass"]()
+        self.assertFalse(any(e[0] in ("sell", "buy") for e in self.events))
+
+    def test_uncertain_replacement_buy_is_not_resubmitted(self):
+        self.buy_mode = "raise"
+        rid = self._review(status="SELL_COMPLETE_BUY_PENDING")
+        self.positions.clear()
+        self.ns["auto_rotation_execute_pass"]()
+        self.assertEqual(self._status(rid), "BUY_UNCERTAIN")
+        self.ns["auto_rotation_execute_pass"]()
+        self.assertEqual(sum(1 for e in self.events if e[0] == "buy"), 1)
+
+    def test_bgb_and_owner_managed_positions_are_excluded(self):
+        rid = self._review(held="BGB/USDT", replacement="NEW/USDT")
+        self.ns["auto_rotation_execute_pass"]()
+        self.assertEqual(self._status(rid), "SKIPPED_INVALID")
+        rid2 = self._review(held="OLD/USDT", replacement="NEW2/USDT")
+        self.positions[0]["kind"] = "manual"
+        self.ns["auto_rotation_execute_pass"]()
+        self.assertEqual(self._status(rid2), "SKIPPED_NOT_BOT_MANAGED")
+        self.assertFalse(any(e[0] in ("sell", "buy") for e in self.events))
