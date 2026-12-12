@@ -1001,8 +1001,18 @@ def _create_long_term_schema(c):
     """Create isolated Long Term research, reserve, position and audit tables; never shares Normal positions."""
     c.execute("""CREATE TABLE IF NOT EXISTS long_term_coins (
         symbol TEXT PRIMARY KEY, base TEXT NOT NULL, chain TEXT DEFAULT '',
-        contract_address TEXT DEFAULT '', marked_at INTEGER NOT NULL,
-        status TEXT NOT NULL DEFAULT 'MARKED', notes TEXT DEFAULT '')""")
+        contract_address TEXT DEFAULT '', coingecko_id TEXT DEFAULT '',
+        defillama_slug TEXT DEFAULT '', github_repo TEXT DEFAULT '',
+        marked_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'MARKED', notes TEXT DEFAULT '')""")
+    for col, typ in (("coingecko_id", "TEXT DEFAULT ''"), ("defillama_slug", "TEXT DEFAULT ''"), ("github_repo", "TEXT DEFAULT ''")):
+        try: c.execute(f"ALTER TABLE long_term_coins ADD COLUMN {col} {typ}")
+        except Exception as _e: _swallow(_e)
+    c.execute("""CREATE TABLE IF NOT EXISTS long_term_raw_data (
+        symbol TEXT NOT NULL, source TEXT NOT NULL, field TEXT NOT NULL,
+        value_json TEXT, source_url TEXT DEFAULT '', observed_at INTEGER NOT NULL,
+        expires_at INTEGER, verified INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(symbol,source,field,observed_at))""")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_lt_raw_symbol_source ON long_term_raw_data(symbol,source,observed_at)")
     c.execute("""CREATE TABLE IF NOT EXISTS long_term_observations (
         id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, criterion TEXT NOT NULL,
         score REAL, evidence TEXT NOT NULL, source TEXT NOT NULL, source_url TEXT DEFAULT '',
@@ -7994,7 +8004,10 @@ def handle_command(txt):
     if STATE.get("await_long_term_mark") and not low.startswith("/"):
         STATE.pop("await_long_term_mark", None)
         try:
-            symbol = long_term_mark_coin(raw)
+            parts = [x.strip() for x in raw.split("|")]
+            parts += [""] * (6 - len(parts))
+            symbol = long_term_mark_coin(parts[0], chain=parts[1], contract_address=parts[2],
+                                         coingecko_id=parts[3], defillama_slug=parts[4], github_repo=parts[5])
             show(f"✅ {symbol} added to the Long Term research list. No order was placed and no funds were allocated.\n\n" + long_term_dashboard_text(), long_term_menu_kb())
         except Exception as e:
             show(f"❌ Could not mark coin: {str(e)[:160]}", long_term_menu_kb())
@@ -8222,7 +8235,7 @@ def _handle_callback(data, mid, use):
         show(long_term_dashboard_text(), long_term_menu_kb(), None, use); return
     if data == "lt:mark":
         STATE["await_long_term_mark"] = time.time()
-        show("🌱 MARK LONG TERM COIN\nSend the Bitget spot symbol (for example: SOL or SOL/USDT). This only adds it to the research list; it does not buy or allocate funds.", inline([[("Cancel", "mode:longterm")]]), None, use); return
+        show("🌱 MARK LONG TERM COIN\nSend: SYMBOL | chain | contract address | CoinGecko ID | DefiLlama slug | GitHub owner/repo. Unknown fields may be left blank. Example: SOL | solana | | solana | solana | solana-labs/solana. This only adds it to research; it does not buy or allocate funds.", inline([[("Cancel", "mode:longterm")]]), None, use); return
     if data.startswith("q:"):
         action=data[2:]
         if action=="menu": query_menu(use)
@@ -8707,6 +8720,148 @@ def auto_rotation_review_pass(force=False):
             log(f"rotation review {sym}: {str(e)[:120]}")
     return eligible
 
+LONG_TERM_DATA_REFRESH_SECONDS = max(3600, _eint("LONG_TERM_DATA_REFRESH_SECONDS", str(6 * 3600)))
+
+def _lt_source_health(source, ok, error=""):
+    c = conn(True)
+    try:
+        if ok:
+            c.execute("""INSERT INTO data_source_health(source,status,last_success,last_error,failures)
+                         VALUES(?,'OK',?,'',0) ON CONFLICT(source) DO UPDATE SET
+                         status='OK',last_success=excluded.last_success,last_error='',failures=0""",
+                      (source, int(time.time())))
+        else:
+            c.execute("""INSERT INTO data_source_health(source,status,last_error,failures)
+                         VALUES(?,'ERROR',?,1) ON CONFLICT(source) DO UPDATE SET
+                         status='ERROR',last_error=excluded.last_error,failures=data_source_health.failures+1""",
+                      (source, str(error)[:300]))
+        c.commit()
+    finally: c.close()
+
+def _lt_store_raw(symbol, source, fields, source_url, ttl_seconds=21600, verified=False):
+    observed = int(time.time()); expiry = observed + int(ttl_seconds)
+    c = conn(True)
+    try:
+        for field, value in fields.items():
+            c.execute("""INSERT OR REPLACE INTO long_term_raw_data
+                         (symbol,source,field,value_json,source_url,observed_at,expires_at,verified)
+                         VALUES(?,?,?,?,?,?,?,?)""",
+                      (symbol, source, str(field), json.dumps(value, ensure_ascii=False, default=str),
+                       str(source_url)[:500], observed, expiry, int(bool(verified))))
+        c.commit()
+    finally: c.close()
+
+def long_term_collect_public_data(symbol):
+    """Collect public facts only; collection never assigns fundamental scores or authorises trades."""
+    sym = str(symbol or "").upper().replace("-", "/").strip()
+    if "/" not in sym: sym += "/USDT"
+    c = conn(True)
+    try:
+        row = c.execute("SELECT * FROM long_term_coins WHERE symbol=?", (sym,)).fetchone()
+        if not row: raise ValueError(f"{sym} is not marked in Long Term")
+        meta = dict(row)
+    finally: c.close()
+    collected = []
+    # Bitget public market observations: market timing/liquidity, not fundamental potential.
+    try:
+        ticker = exchange.fetch_ticker(sym) or {}
+        price = float(ticker.get("last") or 0)
+        volume = float(ticker.get("quoteVolume") or 0)
+        if price <= 0 or volume <= 0: raise ValueError("Bitget price/24h volume missing")
+        book = exchange.fetch_order_book(sym, limit=20) or {}
+        bid = float((book.get("bids") or [[0]])[0][0] or 0)
+        ask = float((book.get("asks") or [[0]])[0][0] or 0)
+        if bid <= 0 or ask <= 0 or ask < bid: raise ValueError("Bitget order book unavailable or invalid")
+        spread = (ask - bid) / ask * 100
+        _lt_store_raw(sym, "Bitget", {"price_usdt": price, "quote_volume_24h_usdt": volume,
+                     "best_bid": bid, "best_ask": ask, "spread_pct": spread},
+                     "https://www.bitget.com/api-doc/common/market", ttl_seconds=300, verified=True)
+        _lt_source_health("Bitget", True); collected.append("Bitget")
+    except Exception as e:
+        _lt_source_health("Bitget", False, e); log(f"Long Term Bitget data {sym}: {str(e)[:100]}")
+    # CoinGecko free public API. An exact CoinGecko ID is required; ticker-only guesses are prohibited.
+    cg_id = str(meta.get("coingecko_id") or "").strip()
+    if cg_id:
+        try:
+            if not cg_ready(): raise RuntimeError("CoinGecko rate-limit cooldown active")
+            url = f"https://api.coingecko.com/api/v3/coins/{cg_id}"
+            resp = requests.get(url, params={"localization":"false","tickers":"false","market_data":"true",
+                "community_data":"true","developer_data":"true","sparkline":"false"}, timeout=15)
+            if resp.status_code == 429: cg_hit(resp); raise RuntimeError("CoinGecko 429 rate limit")
+            resp.raise_for_status(); data = resp.json()
+            md = data.get("market_data") or {}; community = data.get("community_data") or {}; dev = data.get("developer_data") or {}
+            fields = {
+                "name": data.get("name"), "symbol": data.get("symbol"),
+                "market_cap_usd": (md.get("market_cap") or {}).get("usd"),
+                "total_volume_usd": (md.get("total_volume") or {}).get("usd"),
+                "circulating_supply": md.get("circulating_supply"), "total_supply": md.get("total_supply"),
+                "max_supply": md.get("max_supply"), "fully_diluted_valuation_usd": (md.get("fully_diluted_valuation") or {}).get("usd"),
+                "twitter_followers": community.get("twitter_followers"), "reddit_subscribers": community.get("reddit_subscribers"),
+                "github_stars": dev.get("stars"), "github_forks": dev.get("forks"),
+                "commits_4_weeks": dev.get("commit_count_4_weeks"), "last_updated": data.get("last_updated")
+            }
+            if str(fields["symbol"] or "").upper() != sym.split("/")[0]: raise ValueError("CoinGecko symbol does not match the marked asset")
+            _lt_store_raw(sym, "CoinGecko", fields, url, ttl_seconds=86400, verified=True)
+            _lt_source_health("CoinGecko", True); collected.append("CoinGecko")
+        except Exception as e:
+            _lt_source_health("CoinGecko", False, e); log(f"Long Term CoinGecko {sym}: {str(e)[:100]}")
+    else:
+        _lt_source_health("CoinGecko", False, "Exact CoinGecko ID not mapped; ticker-only matching is not accepted")
+    # DefiLlama public protocol endpoint; only an explicit slug is accepted.
+    llama = str(meta.get("defillama_slug") or "").strip()
+    if llama:
+        try:
+            url = f"https://api.llama.fi/protocol/{llama}"
+            resp = requests.get(url, timeout=15); resp.raise_for_status(); data = resp.json()
+            tvl = data.get("tvl") or []
+            latest_tvl = tvl[-1] if tvl else {}
+            fields = {"name": data.get("name"), "symbol": data.get("symbol"), "category": data.get("category"),
+                      "chains": data.get("chains"), "current_tvl_usd": latest_tvl.get("totalLiquidityUSD"),
+                      "tvl_observed_at": latest_tvl.get("date"), "url": data.get("url")}
+            _lt_store_raw(sym, "DefiLlama", fields, url, ttl_seconds=86400, verified=True)
+            _lt_source_health("DefiLlama", True); collected.append("DefiLlama")
+        except Exception as e:
+            _lt_source_health("DefiLlama", False, e); log(f"Long Term DefiLlama {sym}: {str(e)[:100]}")
+    else:
+        _lt_source_health("DefiLlama", False, "DefiLlama protocol slug not mapped")
+    # GitHub public API; only an explicit owner/repository mapping is accepted.
+    repo = str(meta.get("github_repo") or "").strip()
+    if repo:
+        try:
+            url = f"https://api.github.com/repos/{repo}"
+            resp = requests.get(url, headers={"Accept":"application/vnd.github+json"}, timeout=15)
+            resp.raise_for_status(); data = resp.json()
+            commits_url = f"https://api.github.com/repos/{repo}/commits?per_page=1"
+            cr = requests.get(commits_url, headers={"Accept":"application/vnd.github+json"}, timeout=15)
+            cr.raise_for_status(); commits = cr.json() or []
+            latest_commit = ((commits[0].get("commit") or {}).get("committer") or {}).get("date") if commits else None
+            fields = {"full_name": data.get("full_name"), "description": data.get("description"),
+                      "stars": data.get("stargazers_count"), "forks": data.get("forks_count"),
+                      "open_issues": data.get("open_issues_count"), "archived": data.get("archived"),
+                      "pushed_at": data.get("pushed_at"), "latest_commit_at": latest_commit}
+            _lt_store_raw(sym, "GitHub", fields, url, ttl_seconds=86400, verified=True)
+            _lt_source_health("GitHub", True); collected.append("GitHub")
+        except Exception as e:
+            _lt_source_health("GitHub", False, e); log(f"Long Term GitHub {sym}: {str(e)[:100]}")
+    else:
+        _lt_source_health("GitHub", False, "Official GitHub repository not mapped")
+    return collected
+
+def long_term_collect_loop():
+    """Low-frequency public-data refresh; no source data directly creates a BUY score."""
+    time.sleep(45)
+    while True:
+        try:
+            c = conn(True)
+            rows = [r["symbol"] for r in c.execute("SELECT symbol FROM long_term_coins ORDER BY marked_at")]
+            c.close()
+            for sym in rows:
+                try: long_term_collect_public_data(sym)
+                except Exception as e: log(f"Long Term collector {sym}: {str(e)[:100]}")
+                time.sleep(3)
+        except Exception as e: log(f"Long Term collector loop: {str(e)[:120]}")
+        threading.Event().wait(LONG_TERM_DATA_REFRESH_SECONDS)
+
 # ---------------- LONG TERM MODE: isolated research and reserve foundation ----------------
 LONG_TERM_CRITERIA = (
     "buyback_burn", "volume", "completed_unlock_cycle",
@@ -8724,7 +8879,7 @@ LONG_TERM_SCORE_BANDS = (
     (35, "WEAK"), (20, "CRITICAL"), (0, "POTENTIAL LOST")
 )
 
-def long_term_mark_coin(symbol, chain="", contract_address="", notes=""):
+def long_term_mark_coin(symbol, chain="", contract_address="", notes="", coingecko_id="", defillama_slug="", github_repo=""):
     """Mark a Long Term research candidate only; this never places an order or allocates funds."""
     sym = str(symbol or "").upper().replace("-", "/").strip()
     if not sym: raise ValueError("A coin symbol is required")
@@ -8733,12 +8888,18 @@ def long_term_mark_coin(symbol, chain="", contract_address="", notes=""):
     if base in STABLES: raise ValueError("Stablecoins cannot be marked as Long Term investment candidates")
     c = conn(True)
     try:
-        c.execute("""INSERT INTO long_term_coins(symbol,base,chain,contract_address,marked_at,status,notes)
-                     VALUES(?,?,?,?,?,'MARKED',?)
+        slug = str(defillama_slug or "").strip().lower()
+        repo = str(github_repo or "").strip()
+        if slug and not re.fullmatch(r"[a-z0-9-]+", slug): raise ValueError("DefiLlama slug contains invalid characters")
+        if repo and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo): raise ValueError("GitHub repository must be owner/repo")
+        c.execute("""INSERT INTO long_term_coins
+                     (symbol,base,chain,contract_address,coingecko_id,defillama_slug,github_repo,marked_at,status,notes)
+                     VALUES(?,?,?,?,?,?,?,?,'MARKED',?)
                      ON CONFLICT(symbol) DO UPDATE SET chain=excluded.chain,
-                     contract_address=excluded.contract_address,notes=excluded.notes""",
+                     contract_address=excluded.contract_address,coingecko_id=excluded.coingecko_id,
+                     defillama_slug=excluded.defillama_slug,github_repo=excluded.github_repo,notes=excluded.notes""",
                   (sym, base, str(chain or "").strip(), str(contract_address or "").strip(),
-                   int(time.time()), str(notes or "")[:500]))
+                   str(coingecko_id or "").strip().lower(), slug, repo, int(time.time()), str(notes or "")[:500]))
         c.commit()
     finally: c.close()
     return sym
@@ -8881,6 +9042,8 @@ def run_bot():
         STATE["qualification_thread"] = threading.Thread(target=_qualification_loop, daemon=True); STATE["qualification_thread"].start()
     if not (STATE.get("watch_dca_thread") and STATE["watch_dca_thread"].is_alive()):
         STATE["watch_dca_thread"] = threading.Thread(target=_watch_dca_loop, daemon=True); STATE["watch_dca_thread"].start()
+    if not (STATE.get("long_term_collector_thread") and STATE["long_term_collector_thread"].is_alive()):
+        STATE["long_term_collector_thread"] = threading.Thread(target=long_term_collect_loop, daemon=True); STATE["long_term_collector_thread"].start()
     if not (STATE.get("live_inventory_thread") and STATE["live_inventory_thread"].is_alive()):
         STATE["live_inventory_thread"] = threading.Thread(target=_live_inventory_loop, daemon=True); STATE["live_inventory_thread"].start()
     if STATE.get("boot_recent", 0) >= 3 or STATE.get("boot_why", "").startswith("it was killed"):
