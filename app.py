@@ -692,7 +692,11 @@ def tg_api(method, body, quiet=False, _retry=True):
     if not TG_TOKEN: return {}
     try:
         body = _phone_safe_telegram(body)
-        try: r = _tg_http().post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=10)
+        if method == "sendMessage" and not str((body or {}).get("text") or "").strip():
+            log("TG sendMessage suppressed: empty message body")
+            return {"ok": False, "description": "empty message suppressed"}
+        timeout = 5 if method == "answerCallbackQuery" else 10
+        try: r = _tg_http().post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=body, timeout=timeout)
         except Exception:
             if _retry and method in ("editMessageText", "deleteMessage", "answerCallbackQuery"):
                 time.sleep(0.4); return tg_api(method, body, quiet, False)       # V84: one quick retry so a network blip does not lose the screen update
@@ -854,6 +858,7 @@ def _raw_display(text, kb, mode, mid=None):
     """Low-level write of the Output layer; inline keyboards never exceed 20 buttons."""
     kb = _cap_keyboard(kb, 20)
     if not mid: mid = kv_get("disp_mid")
+    text = str(text or "").strip() or "📋 Ready. Use the Menu button below."
     body = {"chat_id": TG_CHAT_ID, "text": text[:4000]}
     if kb: body["reply_markup"] = kb
     if mode: body["parse_mode"] = mode
@@ -2522,7 +2527,7 @@ def _trade_allocation_key():
     """Persistent count of successful buys for the current bot day."""
     return "successful_buys:" + today()
 
-def default_trade_budget(free_usdt, risk_cap, allocation_cap):
+def default_trade_budget(free_usdt, risk_cap, allocation_cap, minimum=MIN_ORDER_USDT):
     """First default buy is 5 USDT; later default buys may use the remaining wallet.
     Existing risk, reserve, exposure, fee and exchange-minimum limits remain binding.
     """
@@ -2532,7 +2537,8 @@ def default_trade_budget(free_usdt, risk_cap, allocation_cap):
         count = int(kv_get(_trade_allocation_key(), 0) or 0)
         requested = DEFAULT_TRADE_USDT if count <= 0 else free
         amount = math.floor(min(requested, cap) * 100) / 100
-        return amount if amount >= MIN_ORDER_USDT else 0.0
+        floor = max(0.0, float(minimum))
+        return amount if amount >= floor else 0.0
     except Exception as e:
         log(f"default trade allocation failed closed: {str(e)[:100]}")
         return 0.0
@@ -2589,15 +2595,17 @@ def place_market_buy(sym, spend):
 def open_trade(sym, chg, rsi, reason, rebuy=False):
     try: _pre_candles = exchange.fetch_ohlcv(sym, "1h", limit=55) or []      # public data: read before the order lock so buttons never wait for it
     except Exception: _pre_candles = None
-    if not rebuy:
+    try:
         qready,qreason=qualification_gate(sym,"pullback")
-        if not qready:
-            _scan_note("pb_entry", f"{sym} awaiting six-stage qualification: {qreason[:120]}")
-            return False
+    except Exception as e:
+        qready,qreason=False,f"qualification check failed: {str(e)[:100]}"
+    if not qready:
+        _scan_note("pb_entry", f"{sym} awaiting six-stage qualification: {qreason[:120]}")
+        return False
     with EXEC_LOCK:
-        # Final execution-time check: a stale scanner result must never bypass the regime router.
-        if not rebuy and not regime_allows("pullback"):
-            _scan_note("pb_entry", f"blocked {sym}: market regime no longer permits pullback")
+        # Final execution-time checks apply equally to first entries and re-entries.
+        if STATE.get("scan_stale") or not regime_allows("pullback"):
+            _scan_note("pb_entry", f"blocked {sym}: scanner stale or market regime no longer permits pullback")
             return False
         if any(p["symbol"] == sym for p in get_positions()):
             log(f"duplicate buy blocked for already tracked position {sym}"); return False
@@ -2624,11 +2632,11 @@ def open_trade(sym, chg, rsi, reason, rebuy=False):
         try: free = float(exchange.fetch_balance().get("free", {}).get("USDT", 0) or 0)
         except Exception as e: log(f"pullback sizing balance unavailable: {e}"); return False
         risk_budget = risk_position_budget(equity(), free, sl_pct, INITIAL_ENTRY_RISK_PCT)
-        spend = default_trade_budget(free, risk_budget, bot_reserve_room(free))
+        spend = default_trade_budget(free, risk_budget, bot_reserve_room(free), MIN_TRADE_USDT)
         if rebuy:
             _cap = _rebuy_pending_for(sym)
             if _cap is not None: spend = math.floor(min(spend, _cap) * 100) / 100      # never more than the money that came out of the stop-loss
-        if spend < MIN_ORDER_USDT: log("Not enough USDT after risk sizing and protected-reserve allocation"); return False
+        if spend < MIN_TRADE_USDT: log("Automatic buy held: risk sizing leaves less than the $5.00 gross minimum including fees"); return False
         try: o = place_market_buy(sym, spend)
         except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
         px, filled, fee = fill_info(o, sym, spend / exchange.fetch_ticker(sym)['last'])
@@ -3299,8 +3307,8 @@ def scan_and_buy_momentum():
                 bot_health, _, _ = health_scores()
                 if bot_health < ENTRY_HEALTH_FLOOR: continue
                 free_now = float((exchange.fetch_balance().get("free") or {}).get("USDT", 0) or 0)
-                spend = default_trade_budget(free_now, position_size_momentum(sl_pct, btc_down=btc_down), bot_reserve_room(free_now))
-                if spend < MIN_ORDER_USDT: return False
+                spend = default_trade_budget(free_now, position_size_momentum(sl_pct, btc_down=btc_down), bot_reserve_room(free_now), MIN_TRADE_USDT)
+                if spend < MIN_TRADE_USDT: return False
                 try: o = place_market_buy(sym, spend)
                 except UntradableError as e: send_alert(f"🚫 SKIPPED {sym}: {e}", layer="alert"); return False
                 px, filled, fee = fill_info(o, sym, spend / price)
@@ -3518,8 +3526,13 @@ def verdict_flag(x, c24):
 def verdict_block(sym, t=None):
     if not VERDICT_BLOCK: return None
     try:
-        x = entry_timing(sym, t); return verdict_flag(x, x.get("change24"))
-    except Exception: return None
+        x = entry_timing(sym, t)
+        if not isinstance(x, dict) or not x:
+            return "VERDICT DATA UNAVAILABLE"
+        return verdict_flag(x, x.get("change24"))
+    except Exception as e:
+        log(f"verdict gate failed closed for {sym}: {str(e)[:100]}")
+        return "VERDICT DATA UNAVAILABLE"
 
 def verdict_exit_pass():
     """Sell automatic positions whose verdict turned SELL / FALLING KNIFE / OVERBOUGHT. Manual positions are yours: never sold by this."""
@@ -3571,6 +3584,14 @@ def _bounce_signal(o1h, sym):
     return {"rsi": rsi, "low": min(float(x[3]) for x in o1h[-7:-1]), "ma10": sum(closes[-10:]) / 10}
 
 def _open_new_kind(sym, price, sl, tp1, trail, kind, count_key, count, head, detail):
+    # Every automatic strategy uses the same six-stage qualification and 30-minute Paper Mode.
+    try:
+        qready, qreason = qualification_gate(sym, kind)
+    except Exception as e:
+        qready, qreason = False, f"qualification check failed: {str(e)[:100]}"
+    if not qready:
+        _scan_note("qualification", f"{sym} {kind} entry held: {qreason[:120]}")
+        return False
     # Keep the DCA trigger (-4%) safely ahead of the exchange stop (at least -6%).
     sl = min(float(sl), float(price) * (1 - DCA_MIN_STOP_PCT / 100.0))
     sl_pct = (price - sl) / price * 100; tp_pct = (tp1 - price) / price * 100
@@ -8226,6 +8247,43 @@ def _handle_callback(data, mid, use):
 def _bg(fn, *a):
     t = threading.Thread(target=fn, args=a, daemon=True); t.start(); return t
 
+# Serialize Telegram actions through one bounded worker. A newer pending action
+# replaces an older queued action; the action already running is allowed to finish.
+_TG_TASK_QUEUE = queue.Queue(maxsize=1)
+_TG_TASK_LOCK = threading.Lock()
+_TG_TASK_THREAD = None
+
+def _tg_task_worker():
+    while True:
+        fn, args = _TG_TASK_QUEUE.get()
+        try:
+            fn(*args)
+        except Exception as e:
+            log(f"Telegram task dispatcher error: {e}")
+        finally:
+            _TG_TASK_QUEUE.task_done()
+
+def _queue_tg_task(fn, *args):
+    global _TG_TASK_THREAD
+    with _TG_TASK_LOCK:
+        if _TG_TASK_THREAD is None or not _TG_TASK_THREAD.is_alive():
+            _TG_TASK_THREAD = threading.Thread(target=_tg_task_worker, daemon=True, name="telegram-action-worker")
+            _TG_TASK_THREAD.start()
+    try:
+        _TG_TASK_QUEUE.put_nowait((fn, args))
+    except queue.Full:
+        try:
+            _TG_TASK_QUEUE.get_nowait()
+            _TG_TASK_QUEUE.task_done()
+        except queue.Empty:
+            pass
+        try:
+            _TG_TASK_QUEUE.put_nowait((fn, args))
+        except queue.Full:
+            log("Telegram action queue busy; newest action could not be queued")
+            return False
+    return True
+
 def _slow_note(what, t0):
     d = time.time() - t0
     if d >= 4.0: log(f"SLOW {what}: {d:.1f}s")
@@ -8308,18 +8366,18 @@ def listen_telegram():
                     chat_id = str(cb_message.get("chat", {}).get("id", ""))
                     sender_id = str((cb.get("from") or {}).get("id", ""))
                     if chat_id == TG_CHAT_ID and _telegram_sender_allowed(sender_id):
-                        # Acknowledge the tap before starting exchange/AI work so Telegram does not leave the button spinning.
-                        _bg(tg_api, "answerCallbackQuery", {"callback_query_id": cb["id"]}, True)
+                        # Acknowledge immediately, then serialize the action on the single UI worker.
+                        tg_api("answerCallbackQuery", {"callback_query_id": cb["id"]}, quiet=True)
                         request_gen = _new_ui_generation()
                         log(f"Telegram button received: {str(cb.get('data', ''))[:48]}")
-                        threading.Thread(target=_run_cb_bg, args=(cb.get("data", ""), cb_message.get("message_id"), None, request_gen), daemon=True).start()
+                        _queue_tg_task(_run_cb_bg, cb.get("data", ""), cb_message.get("message_id"), None, request_gen)
                     continue
                 m = upd.get("message") or {}
                 if str(m.get("chat", {}).get("id", "")) != TG_CHAT_ID: continue
                 if not _telegram_sender_allowed((m.get("from") or {}).get("id")): continue
                 if m.get("text"):
                     request_gen = _new_ui_generation()
-                    threading.Thread(target=_run_cmd_bg, args=(m["text"], m.get("message_id"), request_gen), daemon=True).start()
+                    _queue_tg_task(_run_cmd_bg, m["text"], m.get("message_id"), request_gen)
         except Exception as e:
             log(f"TG Listener ERR: {_redact_secrets(e)}"); time.sleep(5)
 
@@ -8512,7 +8570,7 @@ def open_new_token(sym, spend, auto=False):
         eq = equity()
         risk_cap = risk_position_budget(eq, free, NEW_STOP_PCT, INITIAL_ENTRY_RISK_PCT)
         if auto:
-            spend = default_trade_budget(free, risk_cap, bot_reserve_room(free))
+            spend = default_trade_budget(free, risk_cap, bot_reserve_room(free), MIN_TRADE_USDT)
         else:
             # A manually entered new-token amount is a ceiling; risk limits and the protected 20% reserve apply.
             spend = math.floor(min(float(spend), free, risk_cap, manual_reserve_room(free)) * 100) / 100
