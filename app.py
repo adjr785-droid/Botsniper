@@ -9291,6 +9291,8 @@ def long_term_paper_buy(symbol, total_debit_usdt):
         c = conn(True)
         try:
             c.execute("BEGIN IMMEDIATE")
+            if c.execute("SELECT 1 FROM long_term_positions WHERE symbol=? AND status='OPEN' AND quantity>0", (sym,)).fetchone():
+                raise ValueError(f"{sym} already has an open Long-Term paper position")
             c.execute("INSERT OR IGNORE INTO long_term_paper_wallet(id,initial_usdt,free_usdt,created_at,updated_at) VALUES(1,?,?,?,?)",
                       (LONG_TERM_PAPER_START_USDT, LONG_TERM_PAPER_START_USDT, now, now))
             wallet = c.execute("SELECT free_usdt FROM long_term_paper_wallet WHERE id=1").fetchone()
