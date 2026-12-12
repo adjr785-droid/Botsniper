@@ -1,0 +1,111 @@
+import ast
+import math
+import threading
+import time
+import types
+import unittest
+from pathlib import Path
+
+APP = Path(__file__).resolve().parents[1] / "app.py"
+SOURCE = APP.read_text(encoding="utf-8")
+TREE = ast.parse(SOURCE)
+
+def load_function(name, namespace):
+    node = next(n for n in TREE.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name)
+    module = ast.Module(body=[node], type_ignores=[])
+    exec(compile(module, str(APP), "exec"), namespace)
+    return namespace[name]
+
+class EntrySafetyTests(unittest.TestCase):
+    def test_verdict_data_error_fails_closed(self):
+        ns = {
+            "VERDICT_BLOCK": True,
+            "entry_timing": lambda *a, **k: (_ for _ in ()).throw(RuntimeError("feed down")),
+            "log": lambda *_: None,
+        }
+        self.assertEqual(load_function("verdict_block", ns)("ABC/USDT"), "VERDICT DATA UNAVAILABLE")
+
+    def test_new_strategy_gate_blocks_unavailable_verdict(self):
+        ns = {
+            "is_untradable": lambda s: False,
+            "top_token_set": lambda: {"ABC"},
+            "MIN_VOLUME_USDT": 500_000,
+            "GATE_MAX_SPREAD_PCT": 0.5,
+            "cooldown_left": lambda s: 0,
+            "verdict_block": lambda *a: "VERDICT DATA UNAVAILABLE",
+        }
+        ticker = {"quoteVolume": 900_000, "bid": 1.0, "ask": 1.001}
+        self.assertFalse(load_function("_new_gate", ns)("ABC/USDT", ticker))
+
+    def test_default_budget_enforces_caller_minimum(self):
+        ns = {
+            "MIN_ORDER_USDT": 1.02,
+            "math": math,
+            "kv_get": lambda *a: 1,
+            "_trade_allocation_key": lambda: "buys",
+            "log": lambda *_: None,
+        }
+        budget = load_function("default_trade_budget", ns)
+        self.assertEqual(budget(4.99, 10, 10, 5.0), 0.0)
+        self.assertEqual(budget(5.00, 10, 10, 5.0), 5.0)
+        self.assertEqual(budget(1.75, 10, 10, 1.02), 1.75)
+
+    def test_new_strategy_entry_requires_six_stage_pass(self):
+        notes = []
+        ns = {
+            "qualification_gate": lambda *a: (False, "Paper Mode still running"),
+            "_scan_note": lambda *a: notes.append(a),
+        }
+        fn = load_function("_open_new_kind", ns)
+        self.assertFalse(fn("ABC/USDT", 1.0, 0.94, 1.12, 2.0, "breakout", "k", 0, "BUY", "test"))
+        self.assertTrue(notes)
+
+    def test_rebuy_cannot_bypass_six_stage_gate(self):
+        notes = []
+        ns = {
+            "exchange": types.SimpleNamespace(fetch_ohlcv=lambda *a, **k: []),
+            "qualification_gate": lambda *a: (False, "six-stage test pending"),
+            "_scan_note": lambda *a: notes.append(a),
+        }
+        self.assertFalse(load_function("open_trade", ns)("ABC/USDT", 1, 50, "test", rebuy=True))
+        self.assertTrue(notes)
+
+    def test_automatic_new_token_requires_six_stage_pass(self):
+        ns = {
+            "qualification_gate": lambda *a: (False, "six-stage test pending"),
+        }
+        fn = load_function("open_new_token", ns)
+        with self.assertRaisesRegex(ValueError, "six-stage qualification"):
+            fn("ABC/USDT", 5.0, auto=True)
+
+class ScannerIsolationTests(unittest.TestCase):
+    def test_one_failed_stage_does_not_skip_later_stages(self):
+        calls = []
+        state = {
+            "scan_heartbeat": 0, "scan_stage": "idle", "scan_regime_error": False,
+            "scan_cycle_errors": [], "scan_running": True, "scan_finished": 0,
+            "scan_next_at": 0, "scan_stale": False,
+        }
+        ns = {
+            "STATE": state,
+            "_L": types.SimpleNamespace(ctx=None),
+            "time": types.SimpleNamespace(time=lambda: 1000.0),
+            "log": lambda *_: None,
+            "note_error": lambda *_: None,
+            "_swallow": lambda *_: None,
+            "btc_ok": lambda: calls.append("btc"),
+            "update_market_regime": lambda: calls.append("regime"),
+            "scan_and_buy": lambda: (_ for _ in ()).throw(RuntimeError("pullback failed")),
+            "momentum_scan": lambda: calls.append("momentum_discovery"),
+            "scan_and_buy_momentum": lambda: calls.append("momentum_entry"),
+            "scan_new_strategies": lambda: calls.append("new_strategies"),
+            "SCAN_SECONDS": 60,
+        }
+        load_function("_scan_stage", ns)
+        load_function("_scan_cycle_bg", ns)()
+        self.assertEqual(calls, ["btc", "regime", "momentum_discovery", "momentum_entry", "new_strategies"])
+        self.assertFalse(state["scan_running"])
+        self.assertEqual(state["scan_stage"], "idle")
+
+if __name__ == "__main__":
+    unittest.main()
