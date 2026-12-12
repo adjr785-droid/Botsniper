@@ -9167,6 +9167,18 @@ def _long_term_paper_market_snapshot(symbol):
             "ma50":ma50,"low30":low30,"high90":high90,"candle_at":latest[0],
             "quote_volume":latest[5]}
 
+def _long_term_paper_live_price(symbol):
+    """Fresh live mark for managing an existing paper position; independent of long daily history."""
+    if not market_is_active_spot_usdt(symbol):
+        raise ValueError("Market is not an active Bitget spot/USDT pair")
+    ticker=REAL.fetch_ticker(symbol) or {}
+    stamp=ticker.get("timestamp"); now=time.time()
+    if stamp is None or now-float(stamp)/1000>120 or float(stamp)/1000>now+30:
+        raise RuntimeError("Fresh ticker unavailable; paper position management held")
+    price=float(ticker.get("last") or 0)
+    if not math.isfinite(price) or price<=0: raise RuntimeError("Live ticker price invalid")
+    return price
+
 def _long_term_paper_entry_signal(snapshot, assessment):
     if not assessment.get("complete") or float(assessment.get("score") or 0) < LONG_TERM_PAPER_MIN_SCORE:
         return False, "Fundamental score incomplete or below paper threshold"
@@ -9179,16 +9191,17 @@ def _long_term_paper_entry_signal(snapshot, assessment):
 
 def _long_term_paper_auto_position(symbol, now=None):
     now=int(now or time.time())
-    snapshot=_long_term_paper_market_snapshot(symbol)
     c=conn(True)
     try:
         state=c.execute("SELECT * FROM long_term_paper_state WHERE symbol=?",(symbol,)).fetchone()
         pos=c.execute("SELECT * FROM long_term_positions WHERE symbol=? AND status='OPEN' AND quantity>0",(symbol,)).fetchone()
     finally:c.close()
+    # Manage existing paper risk from a fresh live ticker; do not require 60 daily candles or a fundamental score to exit.
     if pos:
-        peak=max(float(state["peak_price"] or 0) if state else 0,float(snapshot["price"]))
-        entry=float(pos["avg_entry"]); change=(snapshot["price"]/entry-1)*100 if entry else 0
-        drawdown=(snapshot["price"]/peak-1)*100 if peak else 0
+        live_price=_long_term_paper_live_price(symbol)
+        peak=max(float(state["peak_price"] or 0) if state else 0,live_price)
+        entry=float(pos["avg_entry"]); change=(live_price/entry-1)*100 if entry else 0
+        drawdown=(live_price/peak-1)*100 if peak else 0
         reason=None
         if change <= -LONG_TERM_PAPER_STOP_PCT: reason="Paper hard stop"
         elif change >= LONG_TERM_PAPER_TAKE_PROFIT_PCT: reason="Paper take-profit target"
@@ -9207,15 +9220,12 @@ def _long_term_paper_auto_position(symbol, now=None):
             finally:c.close()
             return {"symbol":symbol,"action":"SELL","reason":reason,"result":result}
         return {"symbol":symbol,"action":"HOLD","reason":"Position retained; exit thresholds not reached"}
-    c=conn(True)
-    try:
-        state=c.execute("SELECT * FROM long_term_paper_state WHERE symbol=?",(symbol,)).fetchone()
-    finally:c.close()
     if state and now-int(state["last_exit_at"] or 0)<LONG_TERM_PAPER_REENTRY_COOLDOWN:
         return {"symbol":symbol,"action":"WAIT","reason":"Re-entry cooldown active"}
     assessment=long_term_assessment(symbol,now)
     if not assessment.get("complete") or float(assessment.get("score") or 0)<LONG_TERM_PAPER_MIN_SCORE:
         return {"symbol":symbol,"action":"HOLD","reason":"Fundamental data incomplete or below paper threshold"}
+    snapshot=_long_term_paper_market_snapshot(symbol)
     signal,reason=_long_term_paper_entry_signal(snapshot,assessment)
     if not signal:return {"symbol":symbol,"action":"WAIT","reason":reason}
     wallet=long_term_paper_wallet()
