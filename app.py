@@ -8842,6 +8842,33 @@ def long_term_collect_public_data(symbol):
             _lt_source_health(sym, "DefiLlama", False, e); log(f"Long Term DefiLlama {sym}: {str(e)[:100]}")
     else:
         _lt_source_health(sym, "DefiLlama", False, "DefiLlama protocol slug not mapped")
+    # Public Blockscout instances provide contract-level supply/holder/transfer evidence on supported chains.
+    contract = str(meta.get("contract_address") or "").strip()
+    chain = str(meta.get("chain") or "").strip().lower()
+    explorer_hosts = {
+        "ethereum":"https://eth.blockscout.com", "eth":"https://eth.blockscout.com",
+        "optimism":"https://optimism.blockscout.com", "arbitrum":"https://arbitrum.blockscout.com",
+        "base":"https://base.blockscout.com", "polygon":"https://polygon.blockscout.com"
+    }
+    if contract and chain in explorer_hosts:
+        try:
+            url = explorer_hosts[chain] + f"/api/v2/tokens/{contract}"
+            resp = requests.get(url, timeout=15); resp.raise_for_status(); data = resp.json()
+            if str(data.get("address_hash") or "").lower() != contract.lower():
+                raise ValueError("Blockscout contract address does not match the marked asset")
+            if str(data.get("symbol") or "").upper() != sym.split("/")[0]:
+                raise ValueError("Blockscout token symbol does not match the marked asset")
+            fields = {"name": data.get("name"), "symbol": data.get("symbol"),
+                      "contract_address": data.get("address_hash"), "decimals": data.get("decimals"),
+                      "total_supply": data.get("total_supply"), "holders": data.get("holders"),
+                      "transfers_count": data.get("transfers_count"), "exchange_rate_usd": data.get("exchange_rate")}
+            _lt_store_raw(sym, "Blockscout", fields, url, ttl_seconds=86400, verified=True)
+            _lt_source_health(sym, "Blockscout", True); collected.append("Blockscout")
+        except Exception as e:
+            _lt_source_health(sym, "Blockscout", False, e); log(f"Long Term Blockscout {sym}: {str(e)[:100]}")
+    else:
+        _lt_source_health(sym, "Blockscout", False,
+                          "Contract/chain mapping missing or no free Blockscout adapter for this chain")
     # GitHub public API; only an explicit owner/repository mapping is accepted.
     repo = str(meta.get("github_repo") or "").strip()
     if repo:
@@ -9000,6 +9027,13 @@ def long_term_dashboard_text():
         a = long_term_assessment(row["symbol"])
         score = f'{a["score"]:.1f}/100 · {a["status"]}' if a["complete"] else "INCOMPLETE DATA · NO BUY"
         lines.append(f'{row["base"]}: {score}')
+        c = conn(True)
+        try: sources = [dict(x) for x in c.execute(
+            "SELECT source,status,last_success,last_error FROM long_term_source_health WHERE symbol=? ORDER BY source",
+            (row["symbol"],))]
+        finally: c.close()
+        if sources:
+            lines.append("  Sources: " + " · ".join(f'{x["source"]} {x["status"]}' for x in sources))
         if a["complete"]:
             for key in LONG_TERM_CRITERIA:
                 item=a["criteria"][key]
