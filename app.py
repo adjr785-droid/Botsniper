@@ -9141,6 +9141,12 @@ def _long_term_paper_market_snapshot(symbol):
     if len(valid) < 60: raise RuntimeError("Fewer than 60 valid daily candles; paper entry/exit held")
     latest = valid[-1]
     if now-latest[0] > 36*3600: raise RuntimeError("Latest daily candle is stale")
+    ticker=REAL.fetch_ticker(symbol) or {}
+    stamp=ticker.get("timestamp")
+    if stamp is None or now-float(stamp)/1000>120 or float(stamp)/1000>now+30:
+        raise RuntimeError("Live ticker is missing or stale; automated paper action blocked")
+    live_price=float(ticker.get("last") or 0)
+    if not math.isfinite(live_price) or live_price<=0: raise RuntimeError("Live ticker price is invalid")
     cdb=conn(True)
     try:
         cdb.executemany("""INSERT OR REPLACE INTO long_term_paper_prices
@@ -9157,7 +9163,7 @@ def _long_term_paper_market_snapshot(symbol):
     rsi=100.0 if avg_loss==0 else 100-(100/(1+avg_gain/avg_loss))
     ma5=sum(closes[-5:])/5; ma20=sum(closes[-20:])/20; ma50=sum(closes[-50:])/50
     low30=min(lows[-30:]); high90=max(x[2] for x in valid[-90:])
-    return {"price":latest[4],"previous":closes[-2],"rsi":rsi,"ma5":ma5,"ma20":ma20,
+    return {"price":live_price,"daily_close":latest[4],"previous":closes[-2],"rsi":rsi,"ma5":ma5,"ma20":ma20,
             "ma50":ma50,"low30":low30,"high90":high90,"candle_at":latest[0],
             "quote_volume":latest[5]}
 
@@ -9173,9 +9179,6 @@ def _long_term_paper_entry_signal(snapshot, assessment):
 
 def _long_term_paper_auto_position(symbol, now=None):
     now=int(now or time.time())
-    assessment=long_term_assessment(symbol,now)
-    if not assessment.get("complete") or float(assessment.get("score") or 0)<LONG_TERM_PAPER_MIN_SCORE:
-        return {"symbol":symbol,"action":"HOLD","reason":"Fundamental data incomplete or below paper threshold"}
     snapshot=_long_term_paper_market_snapshot(symbol)
     c=conn(True)
     try:
@@ -9210,6 +9213,9 @@ def _long_term_paper_auto_position(symbol, now=None):
     finally:c.close()
     if state and now-int(state["last_exit_at"] or 0)<LONG_TERM_PAPER_REENTRY_COOLDOWN:
         return {"symbol":symbol,"action":"WAIT","reason":"Re-entry cooldown active"}
+    assessment=long_term_assessment(symbol,now)
+    if not assessment.get("complete") or float(assessment.get("score") or 0)<LONG_TERM_PAPER_MIN_SCORE:
+        return {"symbol":symbol,"action":"HOLD","reason":"Fundamental data incomplete or below paper threshold"}
     signal,reason=_long_term_paper_entry_signal(snapshot,assessment)
     if not signal:return {"symbol":symbol,"action":"WAIT","reason":reason}
     wallet=long_term_paper_wallet()
