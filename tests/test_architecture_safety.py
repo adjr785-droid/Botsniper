@@ -111,5 +111,29 @@ class ArchitectureSafetyTests(unittest.TestCase):
         self.assertIn('"development_sustainability"', SOURCE)
         self.assertNotIn("rsi", source_of("long_term_assessment").lower())
 
+
+    def test_long_term_collectors_use_free_sources_and_require_explicit_mappings(self):
+        fn = source_of("long_term_collect_public_data")
+        for source in ("api.coingecko.com", "api.llama.fi", "api.github.com", "blockscout.com"):
+            self.assertIn(source, fn)
+        self.assertIn("coingecko_id", fn)
+        self.assertIn("defillama_slug", fn)
+        self.assertIn("github_repo", fn)
+        self.assertIn("contract_address", fn)
+        self.assertIn("symbol does not match", fn)
+        self.assertNotIn("long_term_record_observation(", fn)
+
+    def test_long_term_observations_cannot_become_verified_without_url(self):
+        fn = source_of("long_term_record_observation")
+        self.assertIn("if verified and not", fn)
+        self.assertIn("expires_at", source_of("long_term_assessment"))
+        self.assertIn("row.get(\"verified\")", source_of("long_term_assessment"))
+
+    def test_long_term_refresh_is_research_only(self):
+        fn = source_of("long_term_refresh_all")
+        self.assertIn("long_term_collect_public_data", fn)
+        self.assertNotIn("place_market_buy", fn)
+        self.assertNotIn("market_sell", fn)
+
 if __name__ == "__main__":
     unittest.main()
