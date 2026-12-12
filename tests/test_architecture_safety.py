@@ -107,6 +107,30 @@ class ArchitectureSafetyTests(unittest.TestCase):
         self.assertIn("minimum_gross=MIN_TRADE_USDT if auto else None", source_of("open_new_token"))
 
 
+    def test_rotation_executor_is_guarded_idempotent_and_handles_partial_or_uncertain_legs(self):
+        executor = source_of("auto_rotation_execute_pass")
+        for token in ("READY_REVIEW", "SELL_COMPLETE_BUY_PENDING", "SELLING",
+                      "BUY_SUBMITTING", "ORDER_UNCERTAIN", "SELL_PARTIAL",
+                      "SELL_UNCONFIRMED", "BUY_UNCERTAIN", "manual", "adopted",
+                      '"BGB"', "WATCH", "SELL", "STRONG SELL", "qualification_gate",
+                      "qualification_stages", "exit_position", "_rotation_buy_replacement"):
+            self.assertIn(token, executor)
+        self.assertIn("auto_rotation_execute_pass()", source_of("_watch_dca_loop"))
+        self.assertIn('automatic_route="rotation"', source_of("_rotation_buy_replacement"))
+        self.assertIn("MIN_TRADE_USDT", source_of("_rotation_buy_replacement"))
+        self.assertIn("risk_position_budget", source_of("_rotation_buy_replacement"))
+        self.assertIn("ensure_stop", source_of("_rotation_buy_replacement"))
+        self.assertIn("BUY_UNCERTAIN", executor)
+        self.assertNotIn("automatic_route=", source_of("execute_manual_buy"))
+
+    def test_rotation_replacement_uses_six_stage_strong_buy_and_protected_bot_entry_gate(self):
+        fn = source_of("_rotation_buy_replacement")
+        self.assertIn('qualification_gate(sym, "rotation-execution")', fn)
+        self.assertIn('fresh.get("strong")', fn)
+        self.assertIn('automatic_buy_guard(sym, "rotation")', fn)
+        self.assertIn("bot_reserve_room", fn)
+        self.assertIn("minimum_gross=MIN_TRADE_USDT", fn)
+
     def test_rotation_review_is_eight_hour_and_does_not_execute_orders(self):
         fn = source_of("auto_rotation_review_pass")
         self.assertIn("8 * 60 * 60", SOURCE)
