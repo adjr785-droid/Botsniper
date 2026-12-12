@@ -8747,10 +8747,12 @@ def _lt_source_health(symbol, source, ok, error=""):
                          status='OK',last_success=excluded.last_success,last_error='',failures=0""",
                       (symbol, source, int(time.time())))
         else:
+            err = str(error)[:300]
+            status = "UNMAPPED" if ("not mapped" in err.lower() or "mapping missing" in err.lower()) else "ERROR"
             c.execute("""INSERT INTO long_term_source_health(symbol,source,status,last_error,failures)
-                         VALUES(?,?,'ERROR',?,1) ON CONFLICT(symbol,source) DO UPDATE SET
-                         status='ERROR',last_error=excluded.last_error,failures=long_term_source_health.failures+1""",
-                      (symbol, source, str(error)[:300]))
+                         VALUES(?,?,?,?,1) ON CONFLICT(symbol,source) DO UPDATE SET
+                         status=excluded.status,last_error=excluded.last_error,failures=long_term_source_health.failures+1""",
+                      (symbol, source, status, err))
         c.commit()
     finally: c.close()
 
@@ -8893,8 +8895,8 @@ def long_term_collect_public_data(symbol):
                 c = conn(True)
                 try:
                     cached = c.execute("""SELECT value_json FROM long_term_raw_data
-                        WHERE symbol=? AND source='CoinGecko' AND field='official_homepages'
-                        ORDER BY observed_at DESC LIMIT 1""", (sym,)).fetchone()
+                        WHERE symbol=? AND source='CoinGecko' AND field='official_homepages' AND expires_at>?
+                        ORDER BY observed_at DESC LIMIT 1""", (sym, int(time.time()))).fetchone()
                 finally: c.close()
                 if cached:
                     try: official_homepages = json.loads(cached["value_json"]) or []
