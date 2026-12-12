@@ -172,3 +172,29 @@ class ExchangeReliabilityTests(unittest.TestCase):
     def test_timestamp_adjustment_is_enabled_in_exchange_options(self):
         self.assertIn("'adjustForTimeDifference': True", SOURCE)
         self.assertIn("_ENGINE_GATED, _UI_GATED, _SCAN_GATED", SOURCE)
+
+
+    def test_stop_history_uses_supported_trigger_history_method(self):
+        calls = []
+        class Exchange:
+            def fetch_canceled_and_closed_orders(self, *args, **kwargs):
+                calls.append((args, kwargs))
+                return [{
+                    "side": "sell", "status": "closed", "filled": 2.0,
+                    "average": 0.9, "price": 0.9, "info": {},
+                }]
+            def fetch_closed_orders(self, *args, **kwargs):
+                raise AssertionError("fallback should not run after supported method returns rows")
+        ns = {
+            "exchange": Exchange(),
+            "_stop_price": lambda order: 1.0,
+            "_stop_cmp_price": lambda symbol, price: 1.0,
+            "order_fee_usdt": lambda *a, **k: (0.01, False),
+            "_estimated_fee": lambda *a: 0.02,
+            "log": lambda *_: None,
+        }
+        result = load_function("closed_stop_fill", ns)({
+            "symbol": "ABC/USDT", "opened_at": 100, "stop_loss": 1.0, "quantity": 2.0,
+        })
+        self.assertEqual(result, (0.9, 2.0, 0.01, True, False))
+        self.assertTrue(calls[0][1]["params"]["trigger"])
