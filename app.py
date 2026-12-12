@@ -9099,6 +9099,7 @@ def long_term_mark_coin(symbol, chain="", contract_address="", notes="", coingec
                    int(time.time()), str(notes or "")[:500]))
         c.commit()
     finally: c.close()
+    kv_set("lt_ai_at:" + sym, 0)
     return sym
 
 def long_term_record_observation(symbol, criterion, score, evidence, source, observed_at=None,
