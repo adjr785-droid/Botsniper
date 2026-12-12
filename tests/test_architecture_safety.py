@@ -301,7 +301,7 @@ class ArchitectureSafetyTests(unittest.TestCase):
     def test_long_term_auto_loop_is_started_and_periodic(self):
         loop = source_of("long_term_paper_auto_loop")
         self.assertIn("LONG_TERM_PAPER_AUTO_INTERVAL", loop)
-        startup = source_of("start_services")
+        startup = source_of("run_bot")
         self.assertIn("long_term_paper_auto_thread", startup)
 
 if __name__ == "__main__":
