@@ -109,7 +109,7 @@ class ArchitectureSafetyTests(unittest.TestCase):
         self.assertIn('"completed_unlock_cycle"', SOURCE)
         self.assertIn('"utility_adoption"', SOURCE)
         self.assertIn('"development_sustainability"', SOURCE)
-        self.assertIn("RSI is not", SOURCE)
+        self.assertNotIn("rsi", source_of("long_term_assessment").lower())
 
 if __name__ == "__main__":
     unittest.main()
